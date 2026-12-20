@@ -392,7 +392,9 @@ impl FftAnalyzer {
             }
         }
         self.last_scan_center = center;
-        let latch_samples = (sample_rate as i64 / 4).max(4096);
+        // Brief ~62 ms latch so 30/60 FPS UI snapshots never miss a 1-sample transient over
+        // while still turning off crisply right after the hit.
+        let latch_samples = (sample_rate as i64 / 16).max(2048);
         self.clipped = self
             .last_clip_pos
             .is_some_and(|p| center >= p && (center - p) <= latch_samples);
@@ -620,19 +622,19 @@ mod tests {
         fft.compute(sr, (total - 5_000) as isize, false);
         assert!(!fft.clipped, "should not clip before transient");
 
-        // Jump past clip_idx by 50 ms (4800 samples): zero-skip scan must catch clip_idx & latch!
-        fft.compute(sr, (total - (clip_idx + 4_800)) as isize, false);
+        // Jump past clip_idx by 25 ms (2400 samples): zero-skip scan must catch clip_idx & latch!
+        fft.compute(sr, (total - (clip_idx + 2_400)) as isize, false);
         assert!(
             fft.clipped,
             "must catch odd-sample single-channel clip even between hops"
         );
 
-        // Still latched 150 ms later so 30/60 FPS UI cannot miss it
-        fft.compute(sr, (total - (clip_idx + 14_400)) as isize, false);
+        // Still latched 45 ms later so 30/60 FPS UI cannot miss it
+        fft.compute(sr, (total - (clip_idx + 4_320)) as isize, false);
         assert!(fft.clipped, "clip must stay latched across UI frame intervals");
 
-        // Clears cleanly after > 250 ms without further overs
-        fft.compute(sr, (total - (clip_idx + 35_000)) as isize, false);
-        assert!(!fft.clipped, "clip latch must clear after >250ms clean audio");
+        // Clears crisply after > 80 ms without further overs
+        fft.compute(sr, (total - (clip_idx + 12_000)) as isize, false);
+        assert!(!fft.clipped, "clip latch must clear crisply after clean audio");
     }
 }

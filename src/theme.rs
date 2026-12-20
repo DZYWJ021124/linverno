@@ -139,19 +139,9 @@ impl Palette {
     }
 }
 
-/// Synchronizes `gpui-component` global theme tokens (PopupMenu, Popover, Slider, Input, Button)
-/// with L'inverno's Midnight Deep Blue / Glacier Mist palettes so menus match the app seamlessly.
-pub fn apply_gpui_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
-    Theme::change(
-        if dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        },
-        window,
-        cx,
-    );
-    let pal = Palette::for_mode(dark);
+/// Updates all `gpui-component` global color tokens from an arbitrary (possibly mid-transition
+/// interpolated) `Palette` without triggering a sudden Light/Dark mode snap.
+pub fn apply_gpui_palette(pal: Palette, cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.font_family = crate::fonts::FONT_UI.into();
         theme.mono_font_family = crate::fonts::FONT_MONO.into();
@@ -185,4 +175,19 @@ pub fn apply_gpui_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
         c.slider_bar = pal.accent;
         c.slider_thumb = pal.accent;
     });
+}
+
+/// Synchronizes `gpui-component` global theme mode and tokens (PopupMenu, Popover, Slider, Input,
+/// Button) with L'inverno's Midnight Deep Blue / Glacier Mist palettes.
+pub fn apply_gpui_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
+    Theme::change(
+        if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        },
+        window,
+        cx,
+    );
+    apply_gpui_palette(Palette::for_mode(dark), cx);
 }

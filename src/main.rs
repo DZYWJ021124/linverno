@@ -35,7 +35,7 @@ use crate::shuffle::ShuffleRng;
 use crate::spectrum::{SpectrumState, render_window_bg_bars};
 use crate::storage::{AppSettings, load_library, load_settings, save_library, save_settings};
 use crate::tags::{TrackMeta, read_cover_art};
-use crate::theme::{Palette, apply_gpui_theme};
+use crate::theme::{Palette, apply_gpui_palette, apply_gpui_theme};
 use crate::transition::{ThemeTransition, render_theme_transition_overlay};
 use crate::win_integration::{
     IpcEvent, MediaKeyCommand, SingleInstanceGuard, SmtcBridge, is_window_rect_visible,
@@ -987,20 +987,29 @@ impl LinvernoApp {
         let wave_updated = self.snap.waveform_version != prev_wave_ver;
 
         let mut finished_dark: Option<bool> = None;
+        let mut mid_pal: Option<(Palette, bool)> = None;
         let anim_active = if let Some(anim) = self.theme_anim.as_mut() {
             if let Some(final_dark) = anim.step(dt) {
                 finished_dark = Some(final_dark);
                 self.theme_anim = None;
                 false
             } else {
+                mid_pal = Some((anim.current_palette(), anim.progress >= 0.5));
                 true
             }
         } else {
             false
         };
+        if let Some((cur_pal, past_half)) = mid_pal {
+            apply_gpui_palette(cur_pal, cx);
+            if past_half {
+                capture::sync_dwm_dark_mode(self.dark);
+            }
+        }
         if let Some(final_dark) = finished_dark {
             self.dark = final_dark;
             apply_gpui_theme(self.dark, Some(window), cx);
+            capture::sync_dwm_dark_mode(self.dark);
         }
 
         let should_paint = if self.fps_cap == 0 || wave_updated || anim_active {
@@ -1736,8 +1745,10 @@ impl LinvernoApp {
 
         let new_dark = !self.dark;
         self.dark = new_dark;
-        apply_gpui_theme(new_dark, Some(window), cx);
-        capture::sync_dwm_dark_mode(new_dark);
+        // Do NOT snap gpui-component global theme to `new_dark` immediately: keep it synced to
+        // `from_pal` at t=0 and interpolate every frame in `on_animation_frame` so transport
+        // buttons & inputs smoothly crossfade in lockstep with the linear gradient sweep!
+        apply_gpui_palette(from_pal, cx);
         self.theme_anim = Some(ThemeTransition::start(from_pal, new_dark, center));
         self.persist_settings();
         self.ensure_raf(window, cx);
@@ -2034,7 +2045,7 @@ impl Render for LinvernoApp {
                             .w_full()
                             .px(px(20.0))
                             .py(px(7.0))
-                            .bg(pal.bg.alpha(if pal.dark { 0.52 } else { 0.48 }))
+                            .bg(pal.bg.alpha(0.50))
                             .border_t_1()
                             .border_color(pal.line.alpha(0.5))
                             .justify_between()

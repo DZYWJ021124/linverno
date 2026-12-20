@@ -13,6 +13,177 @@ use crate::spectrum::ClipLevel;
 use crate::theme::Palette;
 use crate::{LinvernoApp, Page};
 
+#[inline]
+fn lerp_led_col(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let ar = a.to_rgb();
+    let br = b.to_rgb();
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: ar.r + (br.r - ar.r) * t,
+        g: ar.g + (br.g - ar.g) * t,
+        b: ar.b + (br.b - ar.b) * t,
+        a: ar.a + (br.a - ar.a) * t,
+    }
+    .into()
+}
+
+/// Renders a recessed 3D physical studio glass LED jewel inside a strictly fixed 14×14 px box
+/// (metallic socket bevel + domed glass lens + specular top-left highlight + soft ambient bloom
+/// when illuminated, guaranteeing 0 px layout shift across Off / Lit states).
+fn render_status_led(lit_color: Option<Hsla>, pal: Palette) -> impl IntoElement {
+    canvas(
+        move |bounds, _window, _cx| bounds,
+        move |bounds, _, window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let cx = ox + w * 0.5;
+            let cy = oy + h * 0.5;
+
+            let paint_disc = |window: &mut Window,
+                              x: f32,
+                              y: f32,
+                              rw: f32,
+                              rh: f32,
+                              bg: Background,
+                              bdr_w: f32,
+                              bdr_col: Hsla| {
+                window.paint_quad(PaintQuad {
+                    bounds: Bounds::new(
+                        point(px(x - rw), px(y - rh)),
+                        size(px(rw * 2.0), px(rh * 2.0)),
+                    ),
+                    corner_radii: Corners::all(px(rw.max(rh))),
+                    background: bg,
+                    border_widths: if bdr_w > 0.0 {
+                        Edges::all(px(bdr_w))
+                    } else {
+                        Edges::default()
+                    },
+                    border_color: bdr_col,
+                    border_style: BorderStyle::Solid,
+                });
+            };
+
+            // 1. Soft luminous ambient bloom when lit (contained strictly inside 14×14 px canvas)
+            if let Some(col) = lit_color {
+                paint_disc(
+                    window,
+                    cx,
+                    cy,
+                    6.8,
+                    6.8,
+                    col.alpha(if pal.dark { 0.16 } else { 0.14 }).into(),
+                    0.0,
+                    transparent_black(),
+                );
+                paint_disc(
+                    window,
+                    cx,
+                    cy,
+                    5.5,
+                    5.5,
+                    col.alpha(if pal.dark { 0.30 } else { 0.24 }).into(),
+                    0.0,
+                    transparent_black(),
+                );
+            }
+
+            // 2. Machined recessed metallic socket bezel (top shadow -> bottom catch-light)
+            let bezel_bg = linear_gradient(
+                180.0,
+                linear_color_stop(
+                    if pal.dark {
+                        Hsla::black().alpha(0.74)
+                    } else {
+                        pal.muted.alpha(0.42)
+                    },
+                    0.0,
+                ),
+                linear_color_stop(
+                    if pal.dark {
+                        pal.muted.alpha(0.42)
+                    } else {
+                        Hsla::white().alpha(0.88)
+                    },
+                    1.0,
+                ),
+            );
+            paint_disc(window, cx, cy, 4.8, 4.8, bezel_bg, 0.0, transparent_black());
+
+            // 3. 3D domed glass lens body
+            if let Some(col) = lit_color {
+                let dome_hi = lerp_led_col(col, Hsla::white(), 0.42);
+                let dome_lo = lerp_led_col(col, Hsla::black(), 0.30);
+                let dome_bg = linear_gradient(
+                    145.0,
+                    linear_color_stop(dome_hi, 0.0),
+                    linear_color_stop(dome_lo, 1.0),
+                );
+                let rim_col = lerp_led_col(col, Hsla::black(), 0.38).alpha(0.65);
+                paint_disc(window, cx, cy, 3.85, 3.85, dome_bg, 0.5, rim_col);
+
+                // Inner incandescent core shifted slightly up-left for curved-lens depth
+                let core_col = lerp_led_col(col, Hsla::white(), 0.62).alpha(0.62);
+                paint_disc(
+                    window,
+                    cx - 0.55,
+                    cy - 0.55,
+                    2.2,
+                    2.2,
+                    core_col.into(),
+                    0.0,
+                    transparent_black(),
+                );
+            } else {
+                let off_hi = if pal.dark {
+                    Hsla::from(rgb(0x111f31))
+                } else {
+                    Hsla::from(rgb(0xa3b7ca))
+                };
+                let off_lo = if pal.dark {
+                    Hsla::from(rgb(0x2b4566))
+                } else {
+                    Hsla::from(rgb(0xdbe6f0))
+                };
+                let off_bg = linear_gradient(
+                    150.0,
+                    linear_color_stop(off_hi, 0.0),
+                    linear_color_stop(off_lo, 1.0),
+                );
+                let rim_col = if pal.dark {
+                    Hsla::black().alpha(0.45)
+                } else {
+                    pal.muted.alpha(0.35)
+                };
+                paint_disc(window, cx, cy, 3.85, 3.85, off_bg, 0.5, rim_col);
+            }
+
+            // 4. Crisp specular glass reflection highlight at upper-left of the dome
+            let spec_alpha = if lit_color.is_some() {
+                0.86
+            } else if pal.dark {
+                0.22
+            } else {
+                0.58
+            };
+            paint_disc(
+                window,
+                cx - 1.25,
+                cy - 1.35,
+                1.25,
+                0.85,
+                Hsla::white().alpha(spec_alpha).into(),
+                0.0,
+                transparent_black(),
+            );
+        },
+    )
+    .size(px(14.0))
+    .flex_shrink_0()
+}
+
 impl LinvernoApp {
     pub(crate) fn render_title_bar(
         &self,
@@ -435,7 +606,7 @@ impl LinvernoApp {
             .w_full()
             .h(px(34.0))
             .pl(px(10.0))
-            .bg(pal.title_bar.alpha(if pal.dark { 0.88 } else { 0.86 }))
+            .bg(pal.title_bar.alpha(0.87))
             .border_b_1()
             .border_color(pal.line.alpha(0.65))
             .items_center()
@@ -612,7 +783,7 @@ impl LinvernoApp {
             .w_full()
             .px(px(22.0))
             .py(px(11.0))
-            .bg(pal.bg.alpha(if pal.dark { 0.45 } else { 0.42 }))
+            .bg(pal.bg.alpha(0.44))
             .justify_between()
             .items_center()
             .border_b_1()
@@ -654,41 +825,34 @@ impl LinvernoApp {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(4.0))
+                            .child(render_status_led(sig_on.then_some(pal.accent), pal))
                             .child(
                                 div()
-                                    .size(px(8.0))
-                                    .rounded_full()
-                                    .bg(if sig_on { pal.accent } else { pal.track_bg }),
-                            )
-                            .child(div().text_xs().text_color(pal.muted).child("SIG")),
+                                    .font_family(FONT_MONO)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if sig_on { pal.text } else { pal.muted })
+                                    .child("SIG"),
+                            ),
                     )
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .child({
-                                let dot_col = match clip_lvl {
-                                    ClipLevel::Clip => pal.danger,
-                                    ClipLevel::Warn => pal.amber,
-                                    ClipLevel::Off => pal.track_bg,
-                                };
-                                div()
-                                    .size(px(8.0))
-                                    .rounded_full()
-                                    .bg(dot_col)
-                                    .when(clip_lvl != ClipLevel::Off, |d| {
-                                        d.border_1().border_color(dot_col.alpha(0.55))
-                                    })
-                            })
+                            .gap(px(4.0))
+                            .child(render_status_led(
+                                match clip_lvl {
+                                    ClipLevel::Clip => Some(pal.danger),
+                                    ClipLevel::Warn => Some(pal.amber),
+                                    ClipLevel::Off => None,
+                                },
+                                pal,
+                            ))
                             .child(
                                 div()
+                                    .font_family(FONT_MONO)
                                     .text_xs()
-                                    .font_weight(if clip_lvl != ClipLevel::Off {
-                                        FontWeight::BOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(match clip_lvl {
                                         ClipLevel::Clip => pal.danger,
                                         ClipLevel::Warn => pal.amber,

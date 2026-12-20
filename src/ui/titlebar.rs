@@ -9,6 +9,7 @@ use gpui_kit::*;
 
 use crate::audio::{DsdMode, NormSource, format_gain_db};
 use crate::fonts::{FONT_BRAND, FONT_MONO};
+use crate::spectrum::ClipLevel;
 use crate::theme::Palette;
 use crate::{LinvernoApp, Page};
 
@@ -500,7 +501,7 @@ impl LinvernoApp {
         };
         let vol_slider = self.vol_slider.clone();
         let sig_on = self.spectrum.rms > 0.012;
-        let clip_on = self.spectrum.clipped;
+        let clip_lvl = self.spectrum.clip_level;
 
         let vol_trigger = Button::new("btn-vol")
             .ghost()
@@ -666,24 +667,33 @@ impl LinvernoApp {
                         h_flex()
                             .items_center()
                             .gap(px(5.0))
-                            .child(
+                            .child({
+                                let dot_col = match clip_lvl {
+                                    ClipLevel::Clip => pal.danger,
+                                    ClipLevel::Warn => pal.amber,
+                                    ClipLevel::Off => pal.track_bg,
+                                };
                                 div()
                                     .size(px(8.0))
                                     .rounded_full()
-                                    .bg(if clip_on { pal.amber } else { pal.track_bg })
-                                    .when(clip_on, |d| {
-                                        d.border_1().border_color(pal.amber.alpha(0.55))
-                                    }),
-                            )
+                                    .bg(dot_col)
+                                    .when(clip_lvl != ClipLevel::Off, |d| {
+                                        d.border_1().border_color(dot_col.alpha(0.55))
+                                    })
+                            })
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_weight(if clip_on {
+                                    .font_weight(if clip_lvl != ClipLevel::Off {
                                         FontWeight::BOLD
                                     } else {
                                         FontWeight::NORMAL
                                     })
-                                    .text_color(if clip_on { pal.amber } else { pal.muted })
+                                    .text_color(match clip_lvl {
+                                        ClipLevel::Clip => pal.danger,
+                                        ClipLevel::Warn => pal.amber,
+                                        ClipLevel::Off => pal.muted,
+                                    })
                                     .child("CLIP"),
                             ),
                     )

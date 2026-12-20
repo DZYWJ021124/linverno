@@ -20,6 +20,17 @@ pub fn f_to_x(f: f32) -> f32 {
     ((f / F_MIN).ln() / (F_MAX / F_MIN).ln()).clamp(0.0, 1.0)
 }
 
+/// Two-tier studio warning / overload LED state:
+/// - `Off`: normal headroom
+/// - `Warn` (Amber): spectrum band or RMS level reached `>= -10 dB`
+/// - `Clip` (Red): per-channel 0 dBFS peak (`>= 0.985`) or post-gain output overload (`> 0.999`)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClipLevel {
+    Off,
+    Warn,
+    Clip,
+}
+
 #[derive(Clone)]
 pub struct SpectrumState {
     pub disp: [f32; BAND_N],
@@ -31,7 +42,9 @@ pub struct SpectrumState {
     pub meter_db: f32,
     pub rms: f32,
     pub clipped: bool,
+    pub clip_level: ClipLevel,
     pub clip_hold: f32,
+    pub warn_hold: f32,
     pub frozen: bool,
     pub has_content: bool,
     pub settled: bool,
@@ -56,7 +69,9 @@ impl SpectrumState {
             meter_db: floor,
             rms: 0.0,
             clipped: false,
+            clip_level: ClipLevel::Off,
             clip_hold: 0.0,
+            warn_hold: 0.0,
             frozen: false,
             has_content: false,
             settled: true,
@@ -92,15 +107,37 @@ impl SpectrumState {
         let floor = self.db_floor;
         self.has_content = has_content;
         self.rms = if playing { rms } else { 0.0 };
+        let rms_db = 20.0 * (self.rms + 1e-9).log10();
+
         if playing && clipped {
-            // Studio-standard 1.1s CLIP LED hold so transient overs are clearly visible
+            // Studio-standard 1.1s red CLIP LED hold so transient overs are clearly visible
             self.clip_hold = 1.1;
         } else if !playing {
             self.clip_hold = 0.0;
         } else if self.clip_hold > 0.0 {
             self.clip_hold = (self.clip_hold - dt).max(0.0);
         }
+
+        let warn_now = playing
+            && (rms_db >= -10.0
+                || target_bands.iter().any(|&b| b >= -10.0)
+                || self.disp.iter().any(|&b| b >= -10.0));
+        if warn_now {
+            self.warn_hold = 0.85;
+        } else if !playing {
+            self.warn_hold = 0.0;
+        } else if self.warn_hold > 0.0 {
+            self.warn_hold = (self.warn_hold - dt).max(0.0);
+        }
+
         self.clipped = playing && self.clip_hold > 0.0;
+        self.clip_level = if self.clipped {
+            ClipLevel::Clip
+        } else if playing && self.warn_hold > 0.0 {
+            ClipLevel::Warn
+        } else {
+            ClipLevel::Off
+        };
 
         if self.frozen && playing {
             return;
@@ -119,7 +156,6 @@ impl SpectrumState {
         }
 
         // Real-time RMS level meter smoothing
-        let rms_db = 20.0 * (self.rms + 1e-9).log10();
         let km = if rms_db > self.meter_db { k_ma } else { k_mr };
         self.meter_db += (rms_db - self.meter_db) * km;
         if !has_signal && self.meter_db < -60.0 {
@@ -692,7 +728,7 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
 
 #[cfg(test)]
 mod tests {
-    use super::{BAND_N, PEAK_HOLD_SECS, SpectrumState, compute_smooth_bar_grid};
+    use super::{BAND_N, ClipLevel, PEAK_HOLD_SECS, SpectrumState, compute_smooth_bar_grid};
 
     #[test]
     fn smooth_bar_grid_fits_edge_to_edge_with_exact_uniform_pitch() {
@@ -765,5 +801,33 @@ mod tests {
             st.step(1.0 / 60.0, false, true, &silence, 0.0, false);
         }
         assert!(st.settled, "spectrum must settle cleanly to 0 FPS idle");
+    }
+
+    #[test]
+    fn clip_indicator_tiers_off_amber_and_red_priority() {
+        let mut st = SpectrumState::new(-72.0);
+        let quiet = [-24.0_f32; BAND_N];
+        st.step(1.0 / 60.0, true, true, &quiet, 0.06, false);
+        assert_eq!(st.clip_level, ClipLevel::Off);
+
+        // Single spectrum band >= -10 dB triggers Amber Warn
+        let mut hot_band = [-30.0_f32; BAND_N];
+        hot_band[25] = -8.5;
+        st.step(1.0 / 60.0, true, true, &hot_band, 0.08, false);
+        assert_eq!(st.clip_level, ClipLevel::Warn);
+
+        // 0 dBFS clip triggers Red Clip and overrides Amber Warn
+        st.step(1.0 / 60.0, true, true, &hot_band, 0.08, true);
+        assert_eq!(st.clip_level, ClipLevel::Clip);
+
+        // High RMS >= -10 dB (rms = 0.35 => -9.1 dB) triggers Amber once red latch expires
+        for _ in 0..72 {
+            st.step(1.0 / 60.0, true, true, &quiet, 0.35, false);
+        }
+        assert_eq!(st.clip_level, ClipLevel::Warn);
+
+        // Pausing immediately clears warning/clip LEDs
+        st.step(1.0 / 60.0, false, true, &quiet, 0.0, false);
+        assert_eq!(st.clip_level, ClipLevel::Off);
     }
 }

@@ -9,6 +9,12 @@ pub const DB_CEIL: f32 = 0.0;
 const F_MIN: f32 = 20.0;
 const F_MAX: f32 = 24_000.0;
 
+/// Beat-length peak freeze duration (seconds) before gravity drop begins.
+const PEAK_HOLD_SECS: f32 = 0.55;
+/// Ballistic downward acceleration (dB / s²) for crisp, rhythmic node drops.
+const PEAK_GRAVITY_DB_S2: f32 = 155.0;
+const PEAK_MAX_VEL_DB_S: f32 = 190.0;
+
 #[inline]
 pub fn f_to_x(f: f32) -> f32 {
     ((f / F_MIN).ln() / (F_MAX / F_MIN).ln()).clamp(0.0, 1.0)
@@ -19,6 +25,7 @@ pub struct SpectrumState {
     pub disp: [f32; BAND_N],
     pub peak: [f32; BAND_N],
     pub peak_hold: [f32; BAND_N],
+    pub peak_vel: [f32; BAND_N],
     pub db_floor: f32,
     pub level: f32,
     pub meter_db: f32,
@@ -42,6 +49,7 @@ impl SpectrumState {
             disp: [floor; BAND_N],
             peak: [floor; BAND_N],
             peak_hold: [0.0; BAND_N],
+            peak_vel: [0.0; BAND_N],
             db_floor: floor,
             level: 0.0,
             meter_db: floor,
@@ -61,14 +69,14 @@ impl SpectrumState {
             }
             if self.peak[i] < floor {
                 self.peak[i] = floor;
+                self.peak_vel[i] = 0.0;
             }
         }
         self.settled = false;
     }
 
-    /// Advances display smoothing & peak hold from zero-phase multi-resolution FFT band dB values.
-    /// When `playing` is false and bars/peaks finish decaying to `db_floor`, sets `settled = true`
-    /// so the animation loop stops completely (0% CPU/GPU idle).
+    /// Advances punchy display ballistics & gravity-accelerated peak-hold nodes from zero-phase
+    /// multi-resolution FFT band dB values. Sets `settled = true` once fully decayed (0% CPU/GPU idle).
     pub fn step(
         &mut self,
         dt: f32,
@@ -88,11 +96,12 @@ impl SpectrumState {
             return;
         }
 
-        // Ultra-fast attack (snaps to transient peak on the exact beat) + silky smooth release
-        let k_atk = 1.0 - (1.0 - 0.94_f32).powf(dt * 60.0);
-        let k_rel = 1.0 - (1.0 - 0.14_f32).powf(dt * 60.0);
-        let k_ma = 1.0 - (1.0 - 0.88_f32).powf(dt * 60.0);
-        let k_mr = 1.0 - (1.0 - 0.13_f32).powf(dt * 60.0);
+        // Instant transient attack (explosive snap on kicks/snares) + brisk release to open clear
+        // separation beneath the frozen peak-hold nodes.
+        let k_atk = 1.0 - (1.0 - 0.97_f32).powf(dt * 60.0);
+        let k_rel = 1.0 - (1.0 - 0.22_f32).powf(dt * 60.0);
+        let k_ma = 1.0 - (1.0 - 0.90_f32).powf(dt * 60.0);
+        let k_mr = 1.0 - (1.0 - 0.16_f32).powf(dt * 60.0);
 
         let has_signal = playing || rms > 1e-6;
         if has_signal {
@@ -124,11 +133,20 @@ impl SpectrumState {
 
             if self.disp[i] >= self.peak[i] {
                 self.peak[i] = self.disp[i];
-                self.peak_hold[i] = 3.5;
+                self.peak_hold[i] = PEAK_HOLD_SECS;
+                self.peak_vel[i] = 0.0;
             } else if self.peak_hold[i] > 0.0 {
-                self.peak_hold[i] -= dt;
+                self.peak_hold[i] = (self.peak_hold[i] - dt).max(0.0);
             } else {
-                self.peak[i] = (self.peak[i] - 22.0 * dt).max(self.disp[i]);
+                self.peak_vel[i] =
+                    (self.peak_vel[i] + PEAK_GRAVITY_DB_S2 * dt).min(PEAK_MAX_VEL_DB_S);
+                let next_pk = self.peak[i] - self.peak_vel[i] * dt;
+                if next_pk <= self.disp[i] {
+                    self.peak[i] = self.disp[i];
+                    self.peak_vel[i] = 0.0;
+                } else {
+                    self.peak[i] = next_pk;
+                }
             }
 
             if all_at_floor && (self.disp[i] > floor + 0.05 || self.peak[i] > floor + 0.05) {
@@ -175,82 +193,47 @@ fn freq_grid() -> &'static [(f32, Option<&'static str>, bool)] {
     })
 }
 
-/// Computes Fritsch-Carlson monotone cubic Hermite tangents for `pts`.
-/// Guarantees C1-smooth Catmull-Rom-style curves with strictly zero ringing or overshoot
-/// below the dB floor or above 0 dB.
-fn compute_monotone_tangents(pts: &[(f32, f32)], tangents: &mut [f32]) {
-    let n = pts.len();
-    if n < 2 {
-        if n == 1 {
-            tangents[0] = 0.0;
+#[inline]
+fn lerp_hsla_s(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let ar = a.to_rgb();
+    let br = b.to_rgb();
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: ar.r + (br.r - ar.r) * t,
+        g: ar.g + (br.g - ar.g) * t,
+        b: ar.b + (br.b - ar.b) * t,
+        a: ar.a + (br.a - ar.a) * t,
+    }
+    .into()
+}
+
+/// Samples the maximum peak dB and hold status across the `[u0, u1]` normalized band span so
+/// narrow explosive harmonics always lift their discrete peak node to full height.
+#[inline]
+fn sample_max_peak_node(
+    peak: &[f32; BAND_N],
+    peak_hold: &[f32; BAND_N],
+    u0: f32,
+    u1: f32,
+    db_floor: f32,
+) -> (f32, bool) {
+    let max_idx = BAND_N - 1;
+    let i0 = ((u0.clamp(0.0, 1.0) * max_idx as f32).floor() as usize).min(max_idx);
+    let i1 = ((u1.clamp(0.0, 1.0) * max_idx as f32).ceil() as usize).min(max_idx);
+    let mut best_db = db_floor;
+    let mut best_hold = false;
+    for i in i0..=i1.max(i0) {
+        if peak[i] > best_db {
+            best_db = peak[i];
+            best_hold = peak_hold[i] > 0.001;
         }
-        return;
     }
-    let mut prev_m = (pts[1].1 - pts[0].1) / (pts[1].0 - pts[0].0).max(1e-4);
-    tangents[0] = prev_m;
-    for i in 1..(n - 1) {
-        let next_m = (pts[i + 1].1 - pts[i].1) / (pts[i + 1].0 - pts[i].0).max(1e-4);
-        if prev_m * next_m <= 0.0 {
-            tangents[i] = 0.0;
-        } else {
-            tangents[i] = 2.0 * prev_m * next_m / (prev_m + next_m);
-        }
-        prev_m = next_m;
-    }
-    tangents[n - 1] = prev_m;
+    (best_db, best_hold)
 }
 
-/// Appends forward cubic Bézier spline segments through `pts[0..n]` (caller starts at `pts[0]`).
-fn append_smooth_spline_forward(
-    pb: &mut PathBuilder,
-    pts: &[(f32, f32)],
-    tangents: &[f32],
-    y_min: f32,
-    y_max: f32,
-) {
-    for i in 0..pts.len().saturating_sub(1) {
-        let (x0, y0) = pts[i];
-        let (x1, y1) = pts[i + 1];
-        let dx = x1 - x0;
-        let c1x = x0 + dx / 3.0;
-        let c1y = (y0 + tangents[i] * dx / 3.0).clamp(y_min, y_max);
-        let c2x = x1 - dx / 3.0;
-        let c2y = (y1 - tangents[i + 1] * dx / 3.0).clamp(y_min, y_max);
-        pb.cubic_bezier_to(
-            point(px(x1), px(y1)),
-            point(px(c1x), px(c1y)),
-            point(px(c2x), px(c2y)),
-        );
-    }
-}
-
-/// Appends reverse cubic Bézier spline segments from `pts[n-1]` back to `pts[0]`
-/// (exact geometric inverse of `append_smooth_spline_forward`, for closed envelope paths).
-fn append_smooth_spline_reverse(
-    pb: &mut PathBuilder,
-    pts: &[(f32, f32)],
-    tangents: &[f32],
-    y_min: f32,
-    y_max: f32,
-) {
-    for i in (0..pts.len().saturating_sub(1)).rev() {
-        let (x0, y0) = pts[i];
-        let (x1, y1) = pts[i + 1];
-        let dx = x1 - x0;
-        let c1x = x0 + dx / 3.0;
-        let c1y = (y0 + tangents[i] * dx / 3.0).clamp(y_min, y_max);
-        let c2x = x1 - dx / 3.0;
-        let c2y = (y1 - tangents[i + 1] * dx / 3.0).clamp(y_min, y_max);
-        pb.cubic_bezier_to(
-            point(px(x0), px(y0)),
-            point(px(c2x), px(c2y)),
-            point(px(c1x), px(c1y)),
-        );
-    }
-}
-
-/// Renders the Analyzer card spectrum purely as a precision continuous cubic Bézier spline curve
-/// with translucent area fill, subtle peak-hold envelope, and luminous primary stroke (zero bars).
+/// Renders the Analyzer card spectrum as a razor-sharp continuous polyline (preserving every
+/// transient spike and dynamic punch) paired with integer-physical-pixel-aligned discrete
+/// peak-hold nodes that freeze cleanly on beats and accelerate downward under gravity.
 pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl IntoElement {
     let db_floor = state.db_floor;
 
@@ -263,6 +246,7 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                 return;
             }
 
+            let scale = window.scale_factor();
             let pad_top = 14.0_f32;
             let pad_right = 56.0_f32;
             let pad_bottom = 26.0_f32;
@@ -387,11 +371,12 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                 cx,
             );
 
-            // 3. Build 160-point smooth display & peak-hold trajectories spanning [x0, x0 + area_w]
+            // 3. Build 160-point angular polyline & peak vertices spanning [x0, x0 + area_w]
             let mut disp_pts = [(0.0_f32, 0.0_f32); BAND_N];
             let mut peak_pts = [(0.0_f32, 0.0_f32); BAND_N];
             let mut any_disp = false;
             let mut any_peak = false;
+            let mut max_disp_db = db_floor;
             let denom = (BAND_N - 1) as f32;
             for i in 0..BAND_N {
                 let px_x = x0 + area_w * (i as f32 / denom);
@@ -403,54 +388,62 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                 if p_db > db_floor + 0.08 {
                     any_peak = true;
                 }
+                if d_db > max_disp_db {
+                    max_disp_db = d_db;
+                }
                 disp_pts[i] = (px_x, db_to_y(d_db));
                 peak_pts[i] = (px_x, db_to_y(p_db));
             }
 
-            let mut disp_tan = [0.0_f32; BAND_N];
-            let mut peak_tan = [0.0_f32; BAND_N];
-            compute_monotone_tangents(&disp_pts, &mut disp_tan);
-            if any_peak {
-                compute_monotone_tangents(&peak_pts, &mut peak_tan);
-            }
-
+            let max_norm = ((max_disp_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
             let clip_bounds = Bounds::new(
                 point(px(x0 - 2.0), px(y0 - 3.0)),
                 size(px(area_w + 4.0), px(area_h + 6.0)),
             );
 
             window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
-                // 4. Translucent peak-hold envelope between peak spline and live spline
+                // 4. Subtle angular veil between peak ceiling and live wave (keeps nodes separated)
                 if any_peak {
                     let mut env = PathBuilder::fill();
                     env.move_to(point(px(peak_pts[0].0), px(peak_pts[0].1)));
-                    append_smooth_spline_forward(&mut env, &peak_pts, &peak_tan, y0, base_y);
-                    env.line_to(point(px(disp_pts[BAND_N - 1].0), px(disp_pts[BAND_N - 1].1)));
-                    append_smooth_spline_reverse(&mut env, &disp_pts, &disp_tan, y0, base_y);
+                    for pt in &peak_pts[1..] {
+                        env.line_to(point(px(pt.0), px(pt.1)));
+                    }
+                    for pt in disp_pts.iter().rev() {
+                        env.line_to(point(px(pt.0), px(pt.1)));
+                    }
                     env.close();
                     if let Ok(path) = env.build() {
                         window.paint_path(
                             path,
-                            pal.accent.alpha(if pal.dark { 0.11 } else { 0.10 }),
+                            pal.accent.alpha(if pal.dark { 0.07 } else { 0.06 }),
                         );
                     }
                 }
 
-                // 5. Main smooth curve area fill (vertical glacial gradient)
+                // 5. Crisp angular polyline area fill (energetic glacial vertical gradient)
                 if any_disp {
                     let mut fill_pb = PathBuilder::fill();
                     fill_pb.move_to(point(px(x0), px(base_y)));
-                    fill_pb.line_to(point(px(disp_pts[0].0), px(disp_pts[0].1)));
-                    append_smooth_spline_forward(&mut fill_pb, &disp_pts, &disp_tan, y0, base_y);
+                    for pt in &disp_pts {
+                        fill_pb.line_to(point(px(pt.0), px(pt.1)));
+                    }
                     fill_pb.line_to(point(px(x0 + area_w), px(base_y)));
                     fill_pb.close();
                     if let Ok(path) = fill_pb.build() {
+                        let fill_top_base = if pal.dark {
+                            lerp_hsla_s(
+                                pal.accent,
+                                Hsla::from(rgb(0x9bf9ff)),
+                                ((max_norm - 0.65) / 0.35).clamp(0.0, 1.0) * 0.55,
+                            )
+                            .alpha(0.42)
+                        } else {
+                            pal.accent.alpha(0.30)
+                        };
                         let fill_grad = linear_gradient(
                             180.0,
-                            linear_color_stop(
-                                pal.accent.alpha(if pal.dark { 0.36 } else { 0.26 }),
-                                0.0,
-                            ),
+                            linear_color_stop(fill_top_base, 0.0),
                             linear_color_stop(
                                 pal.accent_dim.alpha(if pal.dark { 0.03 } else { 0.02 }),
                                 1.0,
@@ -460,71 +453,106 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                     }
                 }
 
-                // 6. Peak-hold delicate hairline spline
-                if any_peak {
-                    let mut pk_pb = PathBuilder::stroke(px(1.15)).with_style(PathStyle::Stroke(
-                        StrokeOptions {
-                            line_width: 1.15,
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
-                            ..Default::default()
-                        },
-                    ));
-                    pk_pb.move_to(point(px(peak_pts[0].0), px(peak_pts[0].1)));
-                    append_smooth_spline_forward(&mut pk_pb, &peak_pts, &peak_tan, y0, base_y);
-                    if let Ok(path) = pk_pb.build() {
-                        let pk_col = if pal.dark {
-                            Hsla::from(rgb(0xdff8fb)).alpha(0.48)
-                        } else {
-                            pal.amber.alpha(0.58)
-                        };
-                        window.paint_path(path, pk_col);
-                    }
-                }
-
-                // 7. Primary live spline: soft outer halo + razor-crisp luminous stroke
+                // 6. Primary razor-sharp polyline: transient outer bloom + crisp punchy stroke
                 if any_disp {
-                    let mut glow_pb = PathBuilder::stroke(px(4.5)).with_style(PathStyle::Stroke(
+                    let mut glow_pb = PathBuilder::stroke(px(3.6)).with_style(PathStyle::Stroke(
                         StrokeOptions {
-                            line_width: 4.5,
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
+                            line_width: 3.6,
+                            line_cap: LineCap::Butt,
+                            line_join: LineJoin::Bevel,
                             ..Default::default()
                         },
                     ));
                     glow_pb.move_to(point(px(disp_pts[0].0), px(disp_pts[0].1)));
-                    append_smooth_spline_forward(&mut glow_pb, &disp_pts, &disp_tan, y0, base_y);
+                    for pt in &disp_pts[1..] {
+                        glow_pb.line_to(point(px(pt.0), px(pt.1)));
+                    }
                     if let Ok(path) = glow_pb.build() {
                         window.paint_path(
                             path,
-                            pal.accent.alpha(if pal.dark { 0.22 } else { 0.14 }),
+                            pal.accent.alpha(if pal.dark { 0.24 } else { 0.14 }),
                         );
                     }
                 }
 
-                let mut line_pb = PathBuilder::stroke(px(2.0)).with_style(PathStyle::Stroke(
+                let mut line_pb = PathBuilder::stroke(px(1.85)).with_style(PathStyle::Stroke(
                     StrokeOptions {
-                        line_width: 2.0,
-                        line_cap: LineCap::Round,
-                        line_join: LineJoin::Round,
-                        ..Default::default()
+                        line_width: 1.85,
+                        line_cap: LineCap::Butt,
+                        line_join: LineJoin::Miter,
+                        miter_limit: 2.2,
                     },
                 ));
                 line_pb.move_to(point(px(disp_pts[0].0), px(disp_pts[0].1)));
-                append_smooth_spline_forward(&mut line_pb, &disp_pts, &disp_tan, y0, base_y);
+                for pt in &disp_pts[1..] {
+                    line_pb.line_to(point(px(pt.0), px(pt.1)));
+                }
                 if let Ok(path) = line_pb.build() {
-                    let stroke_bg: Background = if any_disp && pal.dark {
+                    let stroke_bg: Background = if any_disp {
+                        let hot = ((max_norm - 0.80) / 0.20).clamp(0.0, 1.0);
+                        let crest = if pal.dark {
+                            lerp_hsla_s(Hsla::from(rgb(0xd4feff)), pal.amber, hot * 0.45)
+                        } else {
+                            lerp_hsla_s(pal.accent, pal.amber, hot * 0.40)
+                        };
                         linear_gradient(
                             180.0,
-                            linear_color_stop(Hsla::from(rgb(0xa8faff)), 0.0),
-                            linear_color_stop(pal.accent, 1.0),
+                            linear_color_stop(crest, 0.0),
+                            linear_color_stop(pal.accent, 0.72),
                         )
-                    } else if any_disp {
-                        pal.accent.into()
                     } else {
                         pal.accent.alpha(if pal.dark { 0.50 } else { 0.42 }).into()
                     };
                     window.paint_path(path, stroke_bg);
+                }
+
+                // 7. Discrete integer-physical-pixel-aligned peak-hold nodes ("节点定格 -> 重力坠落")
+                //    No connecting peak ribbon so each band's node visibly locks & drops on its own beat.
+                if any_peak {
+                    if let Some(nodes) = compute_aligned_bar_layout(x0, area_w, scale, 8.0) {
+                        let bw = nodes.bw_phys / nodes.scale;
+                        let cap_h_phys = (2.0 * nodes.scale).round().max(2.0);
+                        let cap_h = cap_h_phys / nodes.scale;
+                        let n_f = nodes.count as f32;
+                        let cool_node_dark = Hsla::from(rgb(0xe8fcff));
+
+                        for k in 0..nodes.count {
+                            let u0 = k as f32 / n_f;
+                            let u1 = (k + 1) as f32 / n_f;
+                            let (pk_db, is_holding) =
+                                sample_max_peak_node(&state.peak, &state.peak_hold, u0, u1, db_floor);
+                            if pk_db <= db_floor + 0.35 {
+                                continue;
+                            }
+                            let py = db_to_y(pk_db);
+                            if py >= base_y - 1.5 {
+                                continue;
+                            }
+                            let norm = ((pk_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
+                            let hot = ((norm - 0.78) / 0.22).clamp(0.0, 1.0);
+                            let alpha = if is_holding {
+                                if pal.dark { 0.95 } else { 0.92 }
+                            } else if pal.dark {
+                                0.68
+                            } else {
+                                0.66
+                            };
+                            let col = if pal.dark {
+                                lerp_hsla_s(cool_node_dark, pal.amber, hot).alpha(alpha)
+                            } else {
+                                pal.amber.alpha(alpha)
+                            };
+
+                            let bx = (nodes.x0_phys + k as f32 * nodes.step_phys) / nodes.scale;
+                            let py_snap = ((py * nodes.scale).round() - cap_h_phys * 0.5)
+                                .max(y0 * nodes.scale)
+                                / nodes.scale;
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(bx), px(py_snap)), size(px(bw), px(cap_h))),
+                                col,
+                            ));
+                        }
+                    }
                 }
             });
 
@@ -593,8 +621,8 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
     .size_full()
 }
 
-/// Exact integer physical-pixel horizontal grid for ambient background spectrum bars.
-/// Every bar has identical physical width `bw_phys` and identical physical gap `gap_phys`
+/// Exact integer physical-pixel horizontal grid for aligned bars & discrete peak-hold nodes.
+/// Every bar/node has identical physical width `bw_phys` and identical physical gap `gap_phys`
 /// across all DPI scales (`100%`, `125%`, `150%`, `175%`, `200%`), completely eliminating
 /// subpixel rounding Moiré artifacts.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -652,8 +680,8 @@ fn sample_band_norm(disp: &[f32; BAND_N], db_floor: f32, u: f32) -> f32 {
     ((db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0)
 }
 
-/// Full-window ambient spectrum bars rendered on the base window layer behind frosted cards.
-/// Every bar edge and gap snaps to exact integer physical pixels for razor-uniform spacing.
+/// Full-window ambient spectrum bars + subtle matching peak-hold caps rendered on the base window
+/// layer behind frosted cards. Every bar edge and gap snaps to exact integer physical pixels.
 pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl IntoElement {
     canvas(
         move |bounds, _window, _cx| bounds,
@@ -673,9 +701,10 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
 
             let db_floor = state.db_floor;
             let base_y_phys = ((oy + h) * layout.scale).round();
-            // Rise gently from window bottom up to ~78% window height (staying cleanly below titlebar)
             let max_h_phys = ((h * 0.78) * layout.scale).floor().max(16.0);
             let bw = layout.bw_phys / layout.scale;
+            let cap_h_phys = (1.5 * layout.scale).round().max(1.0);
+            let cap_h = cap_h_phys / layout.scale;
             let top_radius = if bw >= 3.5 { px(1.5) } else { px(0.0) };
 
             let top_alpha_max = if pal.dark { 0.30 } else { 0.24 };
@@ -686,55 +715,79 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
                 pal.accent
             };
 
+            let n_f = layout.count as f32;
             let denom = (layout.count - 1).max(1) as f32;
             for k in 0..layout.count {
                 let u = k as f32 / denom;
                 let norm = sample_band_norm(&state.disp, db_floor, u);
-                if norm <= 0.004 {
-                    continue;
-                }
-                // Subtle perceptual curve so quiet passages breathe softly while strong peaks rise smoothly
-                let shaped = norm.powf(1.12);
-                let bh_phys = (shaped * max_h_phys).round().max(1.0);
                 let bx_phys = layout.x0_phys + k as f32 * layout.step_phys;
-                let by_phys = base_y_phys - bh_phys;
-
                 let bx = bx_phys / layout.scale;
-                let by = by_phys / layout.scale;
-                let bh = bh_phys / layout.scale;
 
-                let top_col = if norm > 0.72 && pal.dark {
-                    let t = ((norm - 0.72) / 0.28).clamp(0.0, 1.0);
-                    let ar = pal.accent.to_rgb();
-                    let br = bright_tip.to_rgb();
-                    Hsla::from(Rgba {
-                        r: ar.r + (br.r - ar.r) * t,
-                        g: ar.g + (br.g - ar.g) * t,
-                        b: ar.b + (br.b - ar.b) * t,
-                        a: top_alpha_max * (0.45 + 0.55 * norm),
-                    })
-                } else {
-                    pal.accent.alpha(top_alpha_max * (0.45 + 0.55 * norm))
-                };
+                if norm > 0.004 {
+                    let shaped = norm.powf(1.08);
+                    let bh_phys = (shaped * max_h_phys).round().max(1.0);
+                    let by_phys = base_y_phys - bh_phys;
 
-                let bar_grad = linear_gradient(
-                    180.0,
-                    linear_color_stop(top_col, 0.0),
-                    linear_color_stop(pal.accent_dim.alpha(bot_alpha), 1.0),
+                    let by = by_phys / layout.scale;
+                    let bh = bh_phys / layout.scale;
+
+                    let top_col = if norm > 0.72 && pal.dark {
+                        let t = ((norm - 0.72) / 0.28).clamp(0.0, 1.0);
+                        lerp_hsla_s(pal.accent, bright_tip, t)
+                            .alpha(top_alpha_max * (0.45 + 0.55 * norm))
+                    } else {
+                        pal.accent.alpha(top_alpha_max * (0.45 + 0.55 * norm))
+                    };
+
+                    let bar_grad = linear_gradient(
+                        180.0,
+                        linear_color_stop(top_col, 0.0),
+                        linear_color_stop(pal.accent_dim.alpha(bot_alpha), 1.0),
+                    );
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds::new(point(px(bx), px(by)), size(px(bw), px(bh))),
+                        corner_radii: Corners {
+                            top_left: top_radius,
+                            top_right: top_radius,
+                            bottom_right: px(0.0),
+                            bottom_left: px(0.0),
+                        },
+                        background: bar_grad,
+                        border_widths: Edges::default(),
+                        border_color: transparent_black(),
+                        border_style: BorderStyle::Solid,
+                    });
+                }
+
+                // Subtle aligned peak cap echoing the foreground hold-and-drop cadence
+                let (pk_db, is_holding) = sample_max_peak_node(
+                    &state.peak,
+                    &state.peak_hold,
+                    k as f32 / n_f,
+                    (k + 1) as f32 / n_f,
+                    db_floor,
                 );
-                window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(point(px(bx), px(by)), size(px(bw), px(bh))),
-                    corner_radii: Corners {
-                        top_left: top_radius,
-                        top_right: top_radius,
-                        bottom_right: px(0.0),
-                        bottom_left: px(0.0),
-                    },
-                    background: bar_grad,
-                    border_widths: Edges::default(),
-                    border_color: transparent_black(),
-                    border_style: BorderStyle::Solid,
-                });
+                let pk_norm = ((pk_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
+                if pk_norm > 0.015 {
+                    let pk_h_phys = (pk_norm.powf(1.08) * max_h_phys).round().max(2.0);
+                    let py = (base_y_phys - pk_h_phys - cap_h_phys) / layout.scale;
+                    let cap_alpha = if is_holding {
+                        if pal.dark { 0.34 } else { 0.28 }
+                    } else if pal.dark {
+                        0.20
+                    } else {
+                        0.16
+                    };
+                    let cap_col = if pal.dark {
+                        bright_tip.alpha(cap_alpha)
+                    } else {
+                        pal.accent.alpha(cap_alpha)
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(bx), px(py)), size(px(bw), px(cap_h))),
+                        cap_col,
+                    ));
+                }
             }
         },
     )
@@ -743,49 +796,85 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_aligned_bar_layout, compute_monotone_tangents};
+    use super::{BAND_N, PEAK_HOLD_SECS, SpectrumState, compute_aligned_bar_layout};
 
     #[test]
     fn aligned_bg_bars_have_zero_subpixel_drift_across_dpi_scales() {
         for &scale in &[1.0_f32, 1.25, 1.5, 1.75, 2.0] {
             for &width in &[900.0_f32, 1100.0, 1440.0, 1920.0] {
-                let lay = compute_aligned_bar_layout(0.0, width, scale, 7.0)
-                    .expect("valid layout");
-                assert_eq!(lay.step_phys.fract(), 0.0, "step must be integer physical px");
-                assert_eq!(lay.bw_phys.fract(), 0.0, "width must be integer physical px");
-                assert_eq!(lay.gap_phys.fract(), 0.0, "gap must be integer physical px");
-                assert_eq!(lay.x0_phys.fract(), 0.0, "origin must be integer physical px");
-                assert_eq!(lay.bw_phys + lay.gap_phys, lay.step_phys);
+                for &pitch in &[7.0_f32, 8.0] {
+                    let lay = compute_aligned_bar_layout(0.0, width, scale, pitch)
+                        .expect("valid layout");
+                    assert_eq!(lay.step_phys.fract(), 0.0, "step must be integer physical px");
+                    assert_eq!(lay.bw_phys.fract(), 0.0, "width must be integer physical px");
+                    assert_eq!(lay.gap_phys.fract(), 0.0, "gap must be integer physical px");
+                    assert_eq!(lay.x0_phys.fract(), 0.0, "origin must be integer physical px");
+                    assert_eq!(lay.bw_phys + lay.gap_phys, lay.step_phys);
 
-                // Verify every single adjacent bar gap is bit-for-bit identical in physical pixels
-                let mut prev_right = lay.x0_phys + lay.bw_phys;
-                for k in 1..lay.count {
-                    let left = lay.x0_phys + k as f32 * lay.step_phys;
-                    let gap = left - prev_right;
-                    assert!(
-                        (gap - lay.gap_phys).abs() < 1e-5,
-                        "bar {k} gap drift at scale={scale} w={width}: got {gap}, expected {}",
-                        lay.gap_phys
-                    );
-                    prev_right = left + lay.bw_phys;
+                    let mut prev_right = lay.x0_phys + lay.bw_phys;
+                    for k in 1..lay.count {
+                        let left = lay.x0_phys + k as f32 * lay.step_phys;
+                        let gap = left - prev_right;
+                        assert!(
+                            (gap - lay.gap_phys).abs() < 1e-5,
+                            "bar {k} gap drift at scale={scale} w={width}: got {gap}, expected {}",
+                            lay.gap_phys
+                        );
+                        prev_right = left + lay.bw_phys;
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn monotone_tangents_have_zero_slope_at_isolated_peak_and_flat_floor() {
-        let pts = [
-            (0.0_f32, 100.0_f32),
-            (10.0, 100.0),
-            (20.0, 20.0),
-            (30.0, 100.0),
-            (40.0, 100.0),
-        ];
-        let mut tan = [0.0_f32; 5];
-        compute_monotone_tangents(&pts, &mut tan);
-        assert_eq!(tan[1], 0.0, "valley before peak must not dip below floor");
-        assert_eq!(tan[2], 0.0, "peak crest must have horizontal tangent");
-        assert_eq!(tan[3], 0.0, "valley after peak must not dip below floor");
+    fn peak_hold_freezes_then_accelerates_under_gravity() {
+        let mut st = SpectrumState::new(-72.0);
+        let mut hit = [-72.0_f32; BAND_N];
+        hit[40] = -6.0;
+        st.step(1.0 / 60.0, true, true, &hit, 0.5, false);
+        let locked_peak = st.peak[40];
+        assert!(locked_peak > -9.0, "instant attack should snap peak high");
+
+        // Drop signal to silence: peak must stay frozen for ~PEAK_HOLD_SECS while disp falls away
+        let silence = [-72.0_f32; BAND_N];
+        let hold_frames = ((PEAK_HOLD_SECS * 60.0) as usize).saturating_sub(2);
+        for _ in 0..hold_frames {
+            st.step(1.0 / 60.0, false, true, &silence, 0.0, false);
+        }
+        assert!(
+            (st.peak[40] - locked_peak).abs() < 1e-4,
+            "peak node must remain locked during hold window"
+        );
+        assert!(
+            st.disp[40] < locked_peak - 35.0,
+            "live curve must snap briskly below locked peak to open clear visual separation"
+        );
+
+        // Advance past hold window and confirm gravity acceleration (each 50ms drop > previous)
+        for _ in 0..5 {
+            st.step(1.0 / 60.0, false, true, &silence, 0.0, false);
+        }
+        let p0 = st.peak[40];
+        for _ in 0..4 {
+            st.step(1.0 / 60.0, false, true, &silence, 0.0, false);
+        }
+        let p1 = st.peak[40];
+        for _ in 0..4 {
+            st.step(1.0 / 60.0, false, true, &silence, 0.0, false);
+        }
+        let p2 = st.peak[40];
+        let drop1 = p0 - p1;
+        let drop2 = p1 - p2;
+        assert!(
+            drop1 > 0.2 && drop2 > drop1 * 1.15,
+            "peak drop must accelerate under gravity: drop1={drop1:.2}, drop2={drop2:.2}"
+        );
+
+        // Must fully settle to 0 FPS idle once dropped to floor
+        for _ in 0..180 {
+            st.step(1.0 / 60.0, false, true, &silence, 0.0, false);
+        }
+        assert!(st.settled, "spectrum must settle cleanly to 0 FPS idle");
     }
 }

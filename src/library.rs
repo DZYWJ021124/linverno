@@ -10,6 +10,7 @@ pub struct TrackEntry {
     pub meta: TrackMeta,
     pub spec: String,
     pub path_key: String,
+    pub offline: bool,
 }
 
 impl TrackEntry {
@@ -21,6 +22,7 @@ impl TrackEntry {
             meta,
             spec,
             path_key,
+            offline: false,
         }
     }
 }
@@ -160,12 +162,153 @@ fn walk_dir_sorted(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn MultiByteToWideChar(
+        code_page: u32,
+        dw_flags: u32,
+        lp_multi_byte_str: *const u8,
+        cb_multi_byte: i32,
+        lp_wide_char_str: *mut u16,
+        cch_wide_char: i32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn decode_windows_codepage(bytes: &[u8], code_page: u32) -> Option<String> {
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let wide_len = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if wide_len <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; wide_len as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            wide_len,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    String::from_utf16(&wide[..written as usize]).ok()
+}
+
+/// Scores a decoded CJK/Latin candidate string to disambiguate Shift-JIS vs GB18030/GBK.
+#[cfg(windows)]
+fn score_decoded_text(s: &str, is_shift_jis: bool) -> i64 {
+    let mut score = 0_i64;
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if ch.is_ascii() {
+            if ch.is_ascii_control() && ch != '\n' && ch != '\r' && ch != '\t' {
+                score -= 20;
+            }
+            continue;
+        }
+        if (0x3040..=0x309F).contains(&cp) || (0x30A0..=0x30FF).contains(&cp) {
+            // Full-width Japanese Hiragana / Katakana strongly signals Shift-JIS
+            score += if is_shift_jis { 8 } else { 3 };
+        } else if (0xFF61..=0xFF9F).contains(&cp) {
+            // Half-width Katakana (0xA1..0xDF) is the #1 signature of Chinese GBK mis-decoded as Shift-JIS!
+            score -= 6;
+        } else if (0x4E00..=0x9FFF).contains(&cp) {
+            // CJK Unified Ideographs
+            score += 3;
+        } else if matches!(
+            ch,
+            '・' | 'ー' | '「' | '」' | '『' | '』' | '（' | '）' | '《' | '》' | '【' | '】'
+                | '、' | '。' | '：' | '！' | '？' | '～' | '♪' | '☆' | '★' | '†'
+        ) {
+            score += 4;
+        } else if (0x00A0..=0x024F).contains(&cp) {
+            // Latin accented (European classical titles)
+            score += 2;
+        } else if (0xE000..=0xF8FF).contains(&cp) || ch == '\u{FFFD}' {
+            score -= 25;
+        } else {
+            // Box drawing, Greek/Cyrillic noise from wrong CJK codepage decode
+            score -= 5;
+        }
+    }
+    score
+}
+
+/// Decodes playlist / CUE sheet bytes with automatic encoding detection:
+/// UTF-8 BOM → UTF-16 LE/BE BOM → strict UTF-8 → Shift-JIS (CP932) / GB18030 (CP54936) /
+/// GBK (CP936) / Windows-1252 → lossy UTF-8 fallback.
+pub fn decode_text_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_string();
+    }
+
+    #[cfg(windows)]
+    {
+        let sjis = decode_windows_codepage(bytes, 932);
+        let gb = decode_windows_codepage(bytes, 54936)
+            .or_else(|| decode_windows_codepage(bytes, 936));
+        match (sjis, gb) {
+            (Some(j), Some(g)) => {
+                if score_decoded_text(&j, true) >= score_decoded_text(&g, false) {
+                    return j;
+                } else {
+                    return g;
+                }
+            }
+            (Some(j), None) => return j,
+            (None, Some(g)) => return g,
+            (None, None) => {
+                if let Some(lat) = decode_windows_codepage(bytes, 1252) {
+                    return lat;
+                }
+            }
+        }
+    }
+
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 /// Parses an `.m3u` or `.m3u8` playlist file into resolved local `PathBuf`s.
 pub fn parse_m3u_file(path: &Path) -> Vec<PathBuf> {
     let Ok(bytes) = fs::read(path) else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&bytes);
+    let text = decode_text_bytes(&bytes);
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     parse_m3u_str(&text, base_dir)
 }
@@ -201,12 +344,12 @@ fn parse_m3u_str(text: &str, base_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Parses a `.cue` sheet (single-image FLAC/WAV/APE + CUE or multi-file CUE) into `TrackMeta` entries.
+/// Parses a `.cue` sheet (single-image FLAC/WAV + CUE or multi-file CUE) into `TrackMeta` entries.
 pub fn parse_cue_file(cue_path: &Path) -> Vec<TrackMeta> {
     let Ok(bytes) = fs::read(cue_path) else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&bytes);
+    let text = decode_text_bytes(&bytes);
     let base_dir = cue_path.parent().unwrap_or_else(|| Path::new("."));
     parse_cue_str(&text, base_dir)
 }
@@ -245,6 +388,7 @@ fn extract_cue_arg(rest: &str) -> String {
 fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
     let mut album_title = String::new();
     let mut album_performer = String::new();
+    let mut disc_number: u32 = 0;
     let mut cur_file: Option<PathBuf> = None;
     let mut raw_tracks: Vec<RawCueTrack> = Vec::new();
     let mut in_track = false;
@@ -259,6 +403,11 @@ fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
         }
         let upper = line.to_ascii_uppercase();
         if upper.starts_with("REM ") {
+            if let Some(rest) = upper.strip_prefix("REM DISCNUMBER ") {
+                if let Ok(d) = rest.trim().trim_matches('"').parse::<u32>() {
+                    disc_number = d;
+                }
+            }
             continue;
         } else if upper.starts_with("FILE ") {
             let fname = extract_cue_arg(&line[5..]);
@@ -274,7 +423,7 @@ fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
                     resolved
                 } else if let Some(stem) = resolved.file_stem() {
                     let mut alt = resolved.clone();
-                    for ext in ["flac", "wav", "ape", "wv", "m4a", "mp3", "dsf"] {
+                    for ext in ["flac", "wav", "m4a", "mp3", "dsf"] {
                         let cand = base_dir.join(format!("{}.{ext}", stem.to_string_lossy()));
                         if cand.exists() {
                             alt = cand;
@@ -388,6 +537,9 @@ fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
         }
         if !album_title.is_empty() {
             meta.album = album_title.clone();
+        }
+        if disc_number > 0 {
+            meta.disc_number = disc_number;
         }
         if tr.track_no > 0 {
             meta.track_number = tr.track_no;
@@ -537,5 +689,43 @@ FILE "FourSeasons.wav" WAVE
         assert_eq!(tracks[2].title, "Allegro");
         assert_eq!(tracks[2].cue_end_secs, None);
         assert_ne!(track_key(&tracks[0]), track_key(&tracks[1]));
+    }
+
+    #[test]
+    fn text_encoding_autodetects_utf8_utf16_shift_jis_and_gbk() {
+        // 1. UTF-8
+        assert_eq!(decode_text_bytes("四季・冬".as_bytes()), "四季・冬");
+
+        // 2. UTF-16 LE with BOM
+        let mut utf16le = vec![0xFF, 0xFE];
+        for u in "ヴィヴァルディ".encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_text_bytes(&utf16le), "ヴィヴァルディ");
+
+        // 3. UTF-16 BE with BOM
+        let mut utf16be = vec![0xFE, 0xFF];
+        for u in "四季".encode_utf16() {
+            utf16be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_text_bytes(&utf16be), "四季");
+
+        // 4. Japanese Shift-JIS: `TITLE "冬の協奏曲・アリア"` (contains Katakana アリア -> Shift-JIS)
+        // 冬=0x93,0x7E  の=0x82,0xCC  ア=0x83,0x41  リ=0x83,0x8A  ア=0x83,0x41
+        let sjis_bytes: &[u8] = &[
+            b'T', b'I', b'T', b'L', b'E', b' ', b'"',
+            0x93, 0x7E, 0x82, 0xCC, 0x83, 0x41, 0x83, 0x8A, 0x83, 0x41,
+            b'"',
+        ];
+        assert_eq!(decode_text_bytes(sjis_bytes), "TITLE \"冬のアリア\"");
+
+        // 5. Chinese GBK: `TITLE "维瓦尔第四季"`
+        // 维=0xCE,0xAC  瓦=0xCD,0xDF  尔=0xB6,0xFB  第=0xB5,0xDA  四=0xCB,0xC4  季=0xBC,0xBE
+        let gbk_bytes: &[u8] = &[
+            b'T', b'I', b'T', b'L', b'E', b' ', b'"',
+            0xCE, 0xAC, 0xCD, 0xDF, 0xB6, 0xFB, 0xB5, 0xDA, 0xCB, 0xC4, 0xBC, 0xBE,
+            b'"',
+        ];
+        assert_eq!(decode_text_bytes(gbk_bytes), "TITLE \"维瓦尔第四季\"");
     }
 }

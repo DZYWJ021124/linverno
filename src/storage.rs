@@ -20,6 +20,8 @@ pub struct AppSettings {
     pub exclusive: bool,
     pub dsd_mode: String,
     pub norm_on: bool,
+    #[serde(default)]
+    pub norm_album_mode: bool,
     #[serde(default = "default_norm_target")]
     pub norm_target_lufs: f64,
     pub av_sync_offset_ms: i32,
@@ -48,6 +50,7 @@ impl Default for AppSettings {
             exclusive: false,
             dsd_mode: "DoP".to_string(),
             norm_on: false,
+            norm_album_mode: false,
             norm_target_lufs: DEFAULT_TARGET_LUFS,
             av_sync_offset_ms: 0,
             order_idx: 0,
@@ -95,9 +98,6 @@ pub fn load_library() -> Vec<TrackMeta> {
         .ok()
         .and_then(|s| serde_json::from_str::<Vec<TrackMeta>>(&s).ok())
         .unwrap_or_default()
-        .into_iter()
-        .filter(|t| t.path.exists())
-        .collect()
 }
 
 pub fn save_library(tracks: &[TrackMeta]) {

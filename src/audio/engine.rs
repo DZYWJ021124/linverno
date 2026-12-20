@@ -207,6 +207,23 @@ pub struct AudioDeviceInfo {
     pub name: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SignalPathInfo {
+    pub source_rate: u32,
+    pub source_channels: usize,
+    pub source_is_dsd: bool,
+    pub source_dsd_tier: Option<String>,
+    pub wasapi_mode: String,
+    pub output_rate: u32,
+    pub output_format: String,
+    pub buffer_frames: usize,
+    pub period_ms: f32,
+    pub device_name: String,
+    pub resampler_active: bool,
+    pub bit_perfect_dsd: bool,
+    pub fallback_note: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct AudioSnapshot {
     pub applied_gen: u64,
@@ -219,6 +236,7 @@ pub struct AudioSnapshot {
     pub clipped: bool,
     pub bands_db: [f32; BAND_N],
     pub chain_label: String,
+    pub signal_path: Option<SignalPathInfo>,
     pub is_bit_perfect: bool,
     pub norm_gain_db: f32,
     pub norm_source: NormSource,
@@ -245,6 +263,7 @@ impl Default for AudioSnapshot {
             clipped: false,
             bands_db: [-120.0; BAND_N],
             chain_label: "SHARED · DEFAULT".to_string(),
+            signal_path: None,
             is_bit_perfect: false,
             norm_gain_db: 0.0,
             norm_source: NormSource::Off,
@@ -280,6 +299,7 @@ enum Cmd {
         start_secs: f64,
         end_secs: Option<f64>,
     },
+    PreloadedReady(u64, Box<PreloadedTrack>),
     ClearPreload,
     Play(u64),
     Pause(u64),
@@ -570,6 +590,8 @@ struct ActiveStream {
     out_float: bool,
     block_align: usize,
     chain_label: String,
+    device_name: String,
+    wasapi_mode: &'static str,
     // Bit-perfect DSD passthrough state (`None` for PCM output)
     dsd_wire: Option<DsdWire>,
     dop_marker_phase: bool,
@@ -599,6 +621,8 @@ impl ActiveStream {
         out_float: bool,
         block_align: usize,
         chain_label: String,
+        device_name: String,
+        wasapi_mode: &'static str,
         dsd_wire: Option<DsdWire>,
         preamble_frames: usize,
     ) -> Self {
@@ -620,6 +644,8 @@ impl ActiveStream {
             out_float,
             block_align,
             chain_label,
+            device_name,
+            wasapi_mode,
             dsd_wire,
             dop_marker_phase: false,
             preamble_frames,
@@ -942,6 +968,11 @@ impl ActiveStream {
             Self::init_exclusive_client(device, &wf)?;
         let preamble_frames = ((carrier_rate as f64) * 0.025).round() as usize;
 
+        let wasapi_mode = if is_excl_events {
+            "WASAPI Exclusive (Event)"
+        } else {
+            "WASAPI Exclusive (Polling)"
+        };
         Ok(Self::make_base(
             audio_client,
             render_client,
@@ -955,6 +986,8 @@ impl ActiveStream {
             false,
             block_align,
             format!("EXCL · NATIVE {tier} ({u_tag}) · BIT-PERFECT · {dev_name}"),
+            dev_name.to_string(),
+            wasapi_mode,
             Some(wire),
             preamble_frames,
         ))
@@ -1000,6 +1033,11 @@ impl ActiveStream {
             Self::init_exclusive_client(device, &wf)?;
         let preamble_frames = ((out_rate as f64) * 0.025).round() as usize;
 
+        let wasapi_mode = if is_excl_events {
+            "WASAPI Exclusive (Event)"
+        } else {
+            "WASAPI Exclusive (Polling)"
+        };
         Ok(Self::make_base(
             audio_client,
             render_client,
@@ -1016,6 +1054,8 @@ impl ActiveStream {
                 "EXCL · DoP {tier} · {:.1} kHz · BIT-PERFECT · {dev_name}",
                 out_rate as f64 / 1000.0
             ),
+            dev_name.to_string(),
+            wasapi_mode,
             Some(wire),
             preamble_frames,
         ))
@@ -1076,6 +1116,11 @@ impl ActiveStream {
             format!("EXCL · SINC {rate_str} · {dev_name}")
         };
 
+        let wasapi_mode = if is_excl_events {
+            "WASAPI Exclusive (Event)"
+        } else {
+            "WASAPI Exclusive (Polling)"
+        };
         Ok(Self::make_base(
             client,
             render_client,
@@ -1089,6 +1134,8 @@ impl ActiveStream {
             out_float,
             block_align,
             tag,
+            dev_name.to_string(),
+            wasapi_mode,
             None,
             0,
         ))
@@ -1181,6 +1228,8 @@ impl ActiveStream {
                 true,
                 block_align,
                 label,
+                dev_name.to_string(),
+                "WASAPI Shared (Event)",
                 None,
                 0,
             ));
@@ -1220,9 +1269,52 @@ impl ActiveStream {
             true,
             block_align,
             chain_label,
+            dev_name.to_string(),
+            "WASAPI Shared (Event)",
             None,
             0,
         ))
+    }
+
+    fn signal_path_info(
+        &self,
+        src: &AudioSource,
+        fallback_note: &Option<String>,
+    ) -> SignalPathInfo {
+        let output_format = match self.dsd_wire {
+            Some(DsdWire::Dop24In32) => format!("DoP 1.1 ({}/{}-bit PCM)", self.out_valid_bits, self.out_bits),
+            Some(DsdWire::Dop24) => "DoP 1.1 (24-bit Packed)".to_string(),
+            Some(DsdWire::Native32) => "Native DSD (U32_LE)".to_string(),
+            Some(DsdWire::Native16) => "Native DSD (U16_LE)".to_string(),
+            None if self.out_float => format!("{}-bit IEEE Float", self.out_bits),
+            None if self.out_valid_bits != self.out_bits => {
+                format!("{}/{}-bit Int PCM", self.out_valid_bits, self.out_bits)
+            }
+            None => format!("{}-bit Int PCM", self.out_bits),
+        };
+        let period_ms = if self.out_rate > 0 && self.buffer_frames > 0 {
+            (self.buffer_frames as f64 * 1000.0 / self.out_rate as f64) as f32
+        } else {
+            0.0
+        };
+        let dsd_info = src.dsd_info();
+        let src_rate = dsd_info.map(|(r, _)| r).unwrap_or_else(|| src.sample_rate());
+        let resampler_active = self.dsd_wire.is_none() && src.sample_rate() != self.out_rate;
+        SignalPathInfo {
+            source_rate: src_rate,
+            source_channels: src.channels(),
+            source_is_dsd: src.is_dsd(),
+            source_dsd_tier: dsd_info.map(|(_, t)| t.to_string()),
+            wasapi_mode: self.wasapi_mode.to_string(),
+            output_rate: self.out_rate,
+            output_format,
+            buffer_frames: self.buffer_frames,
+            period_ms,
+            device_name: self.device_name.clone(),
+            resampler_active,
+            bit_perfect_dsd: self.dsd_wire.is_some(),
+            fallback_note: fallback_note.clone(),
+        }
     }
 
     fn arm_preamble(&mut self) {
@@ -1805,6 +1897,7 @@ fn loudness_cache_key(path: &PathBuf, start_secs: f64, end_secs: Option<f64>) ->
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_waveform_scan(
     path: PathBuf,
     start_secs: f64,
@@ -1813,10 +1906,79 @@ fn spawn_waveform_scan(
     scan_gen: Arc<AtomicU64>,
     tx: mpsc::Sender<Cmd>,
     no_save: bool,
+    need_loudness_scan: bool,
 ) {
     let my_gen = scan_gen.fetch_add(1, Ordering::Relaxed) + 1;
     let cache_key = loudness_cache_key(&path, start_secs, end_secs);
+    let cache_key_str = cache_key.to_string_lossy().to_string();
     let is_cue_slice = start_secs > 0.0 || end_secs.is_some();
+
+    // Instant 0 ms hit from persisted `waveforms.bin` cache (saves ~10 s re-decode on DSD256!)
+    let cached_wave = if !no_save {
+        crate::waveform::cache_get(&path, &cache_key_str)
+    } else {
+        None
+    };
+
+    if let Some(wave) = cached_wave {
+        if let Ok(mut g) = shared.lock() {
+            g.waveform = Arc::new(wave);
+            g.waveform_version = g.waveform_version.wrapping_add(1);
+            g.wave_scanning = false;
+        }
+        if !need_loudness_scan {
+            return;
+        }
+        // Still compute EBU R128 loudness silently in background without clearing the cached waveform
+        thread::Builder::new()
+            .name("linverno-lufs-scan".into())
+            .spawn(move || {
+                let Ok(mut src) = AudioSource::open(&path) else {
+                    return;
+                };
+                if start_secs > 0.0 {
+                    src.seek(start_secs);
+                }
+                let ch = src.channels().max(1);
+                let sr_u32 = src.sample_rate().max(1);
+                let max_frames = end_secs
+                    .map(|e| ((e - start_secs).max(0.0) * sr_u32 as f64).ceil() as u64);
+                let mut buf = vec![0.0_f32; 4096 * ch];
+                let mut lufs_meter = LoudnessMeter::new(sr_u32, ch);
+                let mut cursor = 0_u64;
+                loop {
+                    if scan_gen.load(Ordering::Relaxed) != my_gen {
+                        return;
+                    }
+                    let mut limit = 4096_usize;
+                    if let Some(mf) = max_frames {
+                        if cursor >= mf {
+                            break;
+                        }
+                        limit = limit.min((mf - cursor) as usize);
+                    }
+                    let got = src.read_frames(&mut buf[..limit * ch]);
+                    if got == 0 {
+                        break;
+                    }
+                    lufs_meter.process_interleaved(&buf, got);
+                    cursor += got as u64;
+                }
+                lufs_meter.finish();
+                let lufs = lufs_meter.integrated_lufs();
+                let peak_db = lufs_meter.peak_db();
+                if !no_save && !is_cue_slice && lufs > -69.5 {
+                    loudness::cache_put(&path, lufs, peak_db);
+                }
+                let _ = tx.send(Cmd::LoudnessReady {
+                    cache_key,
+                    lufs,
+                    peak_db,
+                });
+            })
+            .ok();
+        return;
+    }
 
     if let Ok(mut g) = shared.lock() {
         g.waveform = Arc::new(WaveformData::empty());
@@ -1958,12 +2120,16 @@ fn spawn_waveform_scan(
                     peak = res_pk;
                     rms = res_rm;
                 }
+                let final_wave = WaveformData {
+                    peak,
+                    rms,
+                    valid_bins: WAVE_BINS,
+                };
+                if !no_save {
+                    crate::waveform::cache_put(&path, &cache_key_str, &final_wave);
+                }
                 if let Ok(mut g) = shared.lock() {
-                    g.waveform = Arc::new(WaveformData {
-                        peak,
-                        rms,
-                        valid_bins: WAVE_BINS,
-                    });
+                    g.waveform = Arc::new(final_wave);
                     g.waveform_version = g.waveform_version.wrapping_add(1);
                     g.wave_scanning = false;
                 }
@@ -2002,6 +2168,7 @@ fn audio_thread_main(
     let mut cur_end_secs: Option<f64> = None;
     let mut stream: Option<ActiveStream> = None;
     let mut preloaded: Option<PreloadedTrack> = None;
+    let preload_gen = Arc::new(AtomicU64::new(0));
     let mut pending_gapless: Option<PendingGapless> = None;
     let mut playing = false;
     let mut device_lost = false;
@@ -2137,6 +2304,10 @@ fn audio_thread_main(
                 g.bands_db.fill(-120.0);
             }
             g.chain_label = chain.to_string();
+            g.signal_path = match (stream.as_ref(), source.as_ref()) {
+                (Some(s), Some(src)) => Some(s.signal_path_info(src, err)),
+                _ => None,
+            };
             g.is_bit_perfect = bit_perfect;
             g.norm_gain_db = norm_gain_db;
             g.norm_source = norm_source;
@@ -2460,23 +2631,47 @@ fn audio_thread_main(
                         .as_ref()
                         .is_some_and(|p| p.track_seq == track_seq && p.path == path);
                     if !already {
-                        if let Ok(mut next_src) = AudioSource::open(&path) {
-                            if start_secs > 0.0 {
-                                next_src.seek(start_secs);
-                            }
-                            preloaded = Some(PreloadedTrack {
-                                track_seq,
-                                path,
-                                source: next_src,
-                                rg_gain_db,
-                                rg_peak,
-                                start_secs,
-                                end_secs,
-                            });
-                        }
+                        // Open & seek next track off the real-time audio thread to avoid
+                        // stalling a 10 ms Exclusive hardware period on slow disks / large files.
+                        let my_gen = preload_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                        let pg_flag = preload_gen.clone();
+                        let tx_bg = tx.clone();
+                        thread::Builder::new()
+                            .name("linverno-preload".into())
+                            .spawn(move || {
+                                if pg_flag.load(Ordering::Acquire) != my_gen {
+                                    return;
+                                }
+                                if let Ok(mut next_src) = AudioSource::open(&path) {
+                                    if start_secs > 0.0 {
+                                        next_src.seek(start_secs);
+                                    }
+                                    if pg_flag.load(Ordering::Acquire) == my_gen {
+                                        let _ = tx_bg.send(Cmd::PreloadedReady(
+                                            my_gen,
+                                            Box::new(PreloadedTrack {
+                                                track_seq,
+                                                path,
+                                                source: next_src,
+                                                rg_gain_db,
+                                                rg_peak,
+                                                start_secs,
+                                                end_secs,
+                                            }),
+                                        ));
+                                    }
+                                }
+                            })
+                            .ok();
+                    }
+                }
+                Cmd::PreloadedReady(req_gen, track) => {
+                    if preload_gen.load(Ordering::Acquire) == req_gen {
+                        preloaded = Some(*track);
                     }
                 }
                 Cmd::ClearPreload => {
+                    preload_gen.fetch_add(1, Ordering::AcqRel);
                     preloaded = None;
                 }
                 Cmd::Load {
@@ -2495,6 +2690,7 @@ fn audio_thread_main(
                         let _ = s.audio_client.stop_stream();
                     }
                     stream = None;
+                    preload_gen.fetch_add(1, Ordering::AcqRel);
                     preloaded = None;
                     pending_gapless = None;
                     playing = false;
@@ -2516,15 +2712,6 @@ fn audio_thread_main(
                             }
                             current_path = Some(path.clone());
                             source = Some(src);
-                            spawn_waveform_scan(
-                                path,
-                                cur_start_secs,
-                                cur_end_secs,
-                                shared.clone(),
-                                scan_gen.clone(),
-                                tx.clone(),
-                                no_save,
-                            );
                             let (s_opt, chain, bp, err) =
                                 open_stream_for(&source, &device_id, exclusive, dsd_mode);
                             last_chain = chain;
@@ -2553,6 +2740,20 @@ fn audio_thread_main(
                             norm_source = src_tag;
                             norm_gain_target = target_lin;
                             norm_gain_cur = target_lin;
+
+                            let need_lufs = !last_bit_perfect
+                                && cur_rg_gain.is_none()
+                                && (is_cue || cur_scanned_lufs.is_none());
+                            spawn_waveform_scan(
+                                path,
+                                cur_start_secs,
+                                cur_end_secs,
+                                shared.clone(),
+                                scan_gen.clone(),
+                                tx.clone(),
+                                no_save,
+                                need_lufs,
+                            );
 
                             if auto_play {
                                 let seg_dur = current_dur_secs(&source, cur_start_secs, cur_end_secs);
@@ -2729,6 +2930,7 @@ fn audio_thread_main(
                     playing = false;
                     device_lost = false;
                     was_playing_before_loss = false;
+                    preload_gen.fetch_add(1, Ordering::AcqRel);
                     preloaded = None;
                     pending_gapless = None;
                     if let Some(ref s) = stream {
@@ -3142,6 +3344,9 @@ fn audio_thread_main(
                                                 norm_source = src_tag;
                                                 // Slews smoothly over 5 ms (no jump click!)
                                                 norm_gain_target = target_lin;
+                                                let need_lufs = !last_bit_perfect
+                                                    && cur_rg_gain.is_none()
+                                                    && (is_cue || cur_scanned_lufs.is_none());
                                                 spawn_waveform_scan(
                                                     pg.path,
                                                     cur_start_secs,
@@ -3150,6 +3355,7 @@ fn audio_thread_main(
                                                     scan_gen.clone(),
                                                     tx.clone(),
                                                     no_save,
+                                                    need_lufs,
                                                 );
                                                 gapless_committed = Some(pg.track_seq);
                                             }

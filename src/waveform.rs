@@ -1,7 +1,16 @@
-use gpui_kit::*;
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
+
+use flate2::Compression;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
+use gpui_kit::*;
 
 use crate::fonts::FONT_MONO;
 use crate::library::fmt_time;
@@ -23,6 +32,195 @@ impl WaveformData {
             peak: vec![0.0; WAVE_BINS],
             rms: vec![0.0; WAVE_BINS],
             valid_bins: 0,
+        }
+    }
+}
+
+// ── Persisted Waveform Envelope Disk Cache (`waveforms.bin`, deflate-compressed) ──
+
+const WAVE_CACHE_MAGIC: &[u8; 4] = b"LVWV";
+const WAVE_CACHE_VER: u32 = 1;
+
+#[derive(Clone)]
+struct WaveCacheEntry {
+    mtime_secs: u64,
+    size: u64,
+    peak_u8: Vec<u8>,
+    rms_u8: Vec<u8>,
+}
+
+struct WaveCacheState {
+    loaded: bool,
+    map: HashMap<String, WaveCacheEntry>,
+}
+
+static WAVE_CACHE: OnceLock<Mutex<WaveCacheState>> = OnceLock::new();
+
+fn wave_cache_lock() -> &'static Mutex<WaveCacheState> {
+    WAVE_CACHE.get_or_init(|| {
+        Mutex::new(WaveCacheState {
+            loaded: false,
+            map: HashMap::new(),
+        })
+    })
+}
+
+fn wave_cache_path() -> PathBuf {
+    let base = dirs::config_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Linverno").join("waveforms.bin")
+}
+
+fn wave_file_sig(path: &Path) -> Option<(u64, u64)> {
+    let md = fs::metadata(path).ok()?;
+    let mtime = md
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((mtime, md.len()))
+}
+
+fn serialize_wave_cache(map: &HashMap<String, WaveCacheEntry>) -> Option<Vec<u8>> {
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(WAVE_CACHE_MAGIC).ok()?;
+    enc.write_all(&WAVE_CACHE_VER.to_le_bytes()).ok()?;
+    enc.write_all(&(map.len() as u32).to_le_bytes()).ok()?;
+    for (key, entry) in map {
+        if entry.peak_u8.len() != WAVE_BINS || entry.rms_u8.len() != WAVE_BINS {
+            continue;
+        }
+        let kb = key.as_bytes();
+        enc.write_all(&(kb.len() as u32).to_le_bytes()).ok()?;
+        enc.write_all(kb).ok()?;
+        enc.write_all(&entry.mtime_secs.to_le_bytes()).ok()?;
+        enc.write_all(&entry.size.to_le_bytes()).ok()?;
+        enc.write_all(&entry.peak_u8).ok()?;
+        enc.write_all(&entry.rms_u8).ok()?;
+    }
+    enc.finish().ok()
+}
+
+fn deserialize_wave_cache(compressed: &[u8]) -> Option<HashMap<String, WaveCacheEntry>> {
+    let mut dec = DeflateDecoder::new(compressed);
+    let mut raw = Vec::new();
+    dec.read_to_end(&mut raw).ok()?;
+    if raw.len() < 12 || &raw[0..4] != WAVE_CACHE_MAGIC {
+        return None;
+    }
+    let ver = u32::from_le_bytes(raw[4..8].try_into().ok()?);
+    if ver != WAVE_CACHE_VER {
+        return None;
+    }
+    let count = u32::from_le_bytes(raw[8..12].try_into().ok()?) as usize;
+    let mut pos = 12_usize;
+    let mut map = HashMap::with_capacity(count.min(16_384));
+    for _ in 0..count {
+        if pos + 4 > raw.len() {
+            break;
+        }
+        let klen = u32::from_le_bytes(raw[pos..pos + 4].try_into().ok()?) as usize;
+        pos += 4;
+        if pos + klen + 16 + WAVE_BINS * 2 > raw.len() {
+            break;
+        }
+        let key = String::from_utf8(raw[pos..pos + klen].to_vec()).ok()?;
+        pos += klen;
+        let mtime_secs = u64::from_le_bytes(raw[pos..pos + 8].try_into().ok()?);
+        pos += 8;
+        let size = u64::from_le_bytes(raw[pos..pos + 8].try_into().ok()?);
+        pos += 8;
+        let peak_u8 = raw[pos..pos + WAVE_BINS].to_vec();
+        pos += WAVE_BINS;
+        let rms_u8 = raw[pos..pos + WAVE_BINS].to_vec();
+        pos += WAVE_BINS;
+        map.insert(
+            key,
+            WaveCacheEntry {
+                mtime_secs,
+                size,
+                peak_u8,
+                rms_u8,
+            },
+        );
+    }
+    Some(map)
+}
+
+fn ensure_wave_cache_loaded(state: &mut WaveCacheState) {
+    if state.loaded {
+        return;
+    }
+    state.loaded = true;
+    if let Ok(bytes) = fs::read(wave_cache_path()) {
+        if let Some(m) = deserialize_wave_cache(&bytes) {
+            state.map = m;
+        }
+    }
+}
+
+pub fn cache_get(backing_path: &Path, cache_key: &str) -> Option<WaveformData> {
+    let (mtime, size) = wave_file_sig(backing_path)?;
+    let key = cache_key.to_ascii_lowercase();
+    let mut g = wave_cache_lock().lock().ok()?;
+    ensure_wave_cache_loaded(&mut g);
+    let e = g.map.get(&key)?;
+    if e.mtime_secs != mtime
+        || e.size != size
+        || e.peak_u8.len() != WAVE_BINS
+        || e.rms_u8.len() != WAVE_BINS
+    {
+        return None;
+    }
+    let peak = e.peak_u8.iter().map(|&b| b as f32 / 255.0).collect();
+    let rms = e.rms_u8.iter().map(|&b| b as f32 / 255.0).collect();
+    Some(WaveformData {
+        peak,
+        rms,
+        valid_bins: WAVE_BINS,
+    })
+}
+
+pub fn cache_put(backing_path: &Path, cache_key: &str, data: &WaveformData) {
+    if data.valid_bins < WAVE_BINS
+        || data.peak.len() != WAVE_BINS
+        || data.rms.len() != WAVE_BINS
+    {
+        return;
+    }
+    let Some((mtime_secs, size)) = wave_file_sig(backing_path) else {
+        return;
+    };
+    let peak_u8: Vec<u8> = data
+        .peak
+        .iter()
+        .map(|&v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect();
+    let rms_u8: Vec<u8> = data
+        .rms
+        .iter()
+        .map(|&v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect();
+    let key = cache_key.to_ascii_lowercase();
+    if let Ok(mut g) = wave_cache_lock().lock() {
+        ensure_wave_cache_loaded(&mut g);
+        g.map.insert(
+            key,
+            WaveCacheEntry {
+                mtime_secs,
+                size,
+                peak_u8,
+                rms_u8,
+            },
+        );
+        let p = wave_cache_path();
+        if let Some(dir) = p.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        if let Some(bytes) = serialize_wave_cache(&g.map) {
+            let _ = fs::write(&p, bytes);
         }
     }
 }
@@ -549,5 +747,36 @@ pub fn paint_level_meter_with_waves(
                 border_style: BorderStyle::Solid,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WAVE_BINS, WaveCacheEntry, deserialize_wave_cache, serialize_wave_cache};
+    use std::collections::HashMap;
+
+    #[test]
+    fn waveform_cache_roundtrip_preserves_bins_within_quantization_step() {
+        let mut map = HashMap::new();
+        let peak_u8: Vec<u8> = (0..WAVE_BINS).map(|i| ((i * 37) % 256) as u8).collect();
+        let rms_u8: Vec<u8> = (0..WAVE_BINS).map(|i| ((i * 17) % 200) as u8).collect();
+        map.insert(
+            "e:\\music\\vivaldi\\winter.dsf".to_string(),
+            WaveCacheEntry {
+                mtime_secs: 1_756_017_962,
+                size: 1_534_641_767,
+                peak_u8: peak_u8.clone(),
+                rms_u8: rms_u8.clone(),
+            },
+        );
+        let blob = serialize_wave_cache(&map).expect("serialize");
+        let parsed = deserialize_wave_cache(&blob).expect("deserialize");
+        let entry = parsed
+            .get("e:\\music\\vivaldi\\winter.dsf")
+            .expect("entry present");
+        assert_eq!(entry.mtime_secs, 1_756_017_962);
+        assert_eq!(entry.size, 1_534_641_767);
+        assert_eq!(entry.peak_u8, peak_u8);
+        assert_eq!(entry.rms_u8, rms_u8);
     }
 }

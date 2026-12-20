@@ -2,8 +2,9 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -11,7 +12,7 @@ use gpui_kit::*;
 
 use crate::LinvernoApp;
 use crate::fonts::FONT_MONO;
-use crate::library::{SortMode, TrackEntry};
+use crate::library::{SortMode, TrackEntry, fmt_time};
 use crate::theme::Palette;
 
 impl LinvernoApp {
@@ -101,6 +102,8 @@ impl LinvernoApp {
             let current_seq = self.current_seq;
             let selected_seq = self.selected_seq;
             let selected_seqs: Rc<HashSet<usize>> = Rc::new(self.selected_seqs.clone());
+            let queued_seqs: Rc<HashSet<usize>> = Rc::new(self.up_next.iter().copied().collect());
+            let show_track_num = matches!(sort_mode, SortMode::AlbumAsc | SortMode::AlbumDesc);
             let is_playing = self.snap.is_playing;
             let rows_data = sorted.clone();
 
@@ -114,10 +117,14 @@ impl LinvernoApp {
                     let seq = track.seq;
                     let is_cur = current_seq == Some(seq);
                     let is_sel = selected_seqs.contains(&seq) || selected_seq == Some(seq);
+                    let is_queued = queued_seqs.contains(&seq);
+                    let is_offline = track.offline;
+                    let tr_num = track.meta.track_number;
                     let title = track.meta.title.clone();
                     let artist = track.meta.artist.clone();
                     let album = track.meta.album.clone();
                     let spec = track.spec.clone();
+                    let path_for_menu = track.meta.path.clone();
 
                     let row_bg = if is_sel {
                         pal.accent_soft
@@ -136,6 +143,7 @@ impl LinvernoApp {
                     };
 
                     let e_click = entity.clone();
+                    let e_ctx = entity.clone();
                     out.push(
                         h_flex()
                             .id(("track-row", seq))
@@ -145,6 +153,7 @@ impl LinvernoApp {
                             .flex_shrink_0()
                             .items_center()
                             .bg(row_bg)
+                            .when(is_offline, |r| r.opacity(0.55))
                             .hover(move |s| {
                                 s.bg(if is_sel {
                                     pal.accent_soft
@@ -196,6 +205,57 @@ impl LinvernoApp {
                                     cx.notify();
                                 });
                             })
+                            .context_menu(move |menu, _, _| {
+                                let e_play = e_ctx.clone();
+                                let e_next = e_ctx.clone();
+                                let e_add = e_ctx.clone();
+                                let e_rev = e_ctx.clone();
+                                let e_info = e_ctx.clone();
+                                let e_rem = e_ctx.clone();
+                                let p_rev = path_for_menu.clone();
+                                menu.min_w(px(190.0))
+                                    .item(PopupMenuItem::new("Play Now").on_click(
+                                        move |_, win, app| {
+                                            e_play.update(app, |t, cx| t.play_seq(seq, true, win, cx));
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Play Next").on_click(
+                                        move |_, _, app| {
+                                            e_next.update(app, |t, cx| t.queue_play_next(seq, cx));
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Add to Up Next Queue").on_click(
+                                        move |_, _, app| {
+                                            e_add.update(app, |t, cx| t.queue_add_back(seq, cx));
+                                        },
+                                    ))
+                                    .separator()
+                                    .item(PopupMenuItem::new("Reveal in Explorer").on_click(
+                                        move |_, _, app| {
+                                            let p = p_rev.clone();
+                                            e_rev.update(app, |t, _| t.reveal_in_explorer(&p));
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Track Info…").on_click(
+                                        move |_, _, app| {
+                                            e_info.update(app, |t, cx| {
+                                                t.track_info_seq = Some(seq);
+                                                cx.notify();
+                                            });
+                                        },
+                                    ))
+                                    .separator()
+                                    .item(PopupMenuItem::new("Remove from Library").on_click(
+                                        move |_, win, app| {
+                                            e_rem.update(app, |t, cx| {
+                                                if !t.selected_seqs.contains(&seq) {
+                                                    t.select_single(seq);
+                                                }
+                                                t.remove_selected_track(win, cx);
+                                            });
+                                        },
+                                    ))
+                            })
                             .child(div().w(px(3.0)).h_full().flex_shrink_0().bg(left_bar_col))
                             .child(
                                 h_flex()
@@ -216,6 +276,16 @@ impl LinvernoApp {
                                             .text_color(pal.amber),
                                         )
                                     })
+                                    .when(!is_cur && show_track_num && tr_num > 0, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(11.0))
+                                                .text_color(pal.muted.alpha(0.8))
+                                                .child(format!("{tr_num:02}")),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .min_w(px(0.0))
@@ -230,6 +300,40 @@ impl LinvernoApp {
                                             .text_color(if is_cur { pal.amber } else { pal.text })
                                             .child(title),
                                     )
+                                    .when(is_offline, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .bg(pal.panel_alt)
+                                                .border_1()
+                                                .border_color(pal.line)
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(pal.muted)
+                                                .child("OFFLINE"),
+                                        )
+                                    })
+                                    .when(is_queued && !is_cur, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .bg(pal.accent_soft)
+                                                .border_1()
+                                                .border_color(pal.accent.alpha(0.45))
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(pal.accent)
+                                                .child("NEXT"),
+                                        )
+                                    })
                                     .when(is_cur, |this| {
                                         this.child(
                                             div()
@@ -300,6 +404,15 @@ impl LinvernoApp {
         } else {
             "Remove".to_string()
         };
+        let clear_confirm = self.is_clear_confirm_active();
+        let clear_confirm_style = ButtonCustomVariant::new(cx)
+            .color(pal.amber.alpha(0.85))
+            .foreground(pal.amber)
+            .hover(pal.amber.alpha(if pal.dark { 0.30 } else { 0.24 }))
+            .hover_foreground(pal.amber)
+            .active(pal.amber.alpha(if pal.dark { 0.40 } else { 0.34 }))
+            .shadow(false);
+        let q_count = self.up_next.len();
         let stats = if sel_count > 1 {
             format!("{} TRACKS  ·  {} SELECTED", self.tracks.len(), sel_count)
         } else if let Some(ref hint) = self.status_hint {
@@ -398,17 +511,51 @@ impl LinvernoApp {
                                     .rounded(px(4.0))
                                     .h(px(30.0))
                                     .px(px(11.0))
+                                    .when(clear_confirm, |b| b.custom(clear_confirm_style))
                                     .on_click(cx.listener(|this, _, win, cx| {
-                                        this.clear_library(win, cx);
+                                        this.request_clear_library(win, cx);
                                     }))
                                     .child(
                                         div()
                                             .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal.muted)
-                                            .child("Clear"),
+                                            .font_weight(if clear_confirm {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if clear_confirm {
+                                                pal.amber
+                                            } else {
+                                                pal.muted
+                                            })
+                                            .child(if clear_confirm {
+                                                "Confirm Clear?"
+                                            } else {
+                                                "Clear"
+                                            }),
                                     ),
                             )
+                            .when(q_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .id("lib-queue-clear")
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(4.0))
+                                        .bg(pal.accent_soft)
+                                        .border_1()
+                                        .border_color(pal.accent.alpha(0.45))
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(pal.accent)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_up_next(cx);
+                                        }))
+                                        .child(format!("NEXT {q_count} ×")),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_xs()
@@ -492,6 +639,173 @@ impl LinvernoApp {
                             .flex_col()
                             .child(list_body)
                             .child(Scrollbar::vertical(&self.lib_scroll)),
+                    ),
+            )
+    }
+
+    pub(crate) fn render_track_info_modal(
+        &self,
+        entry: &TrackEntry,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let m = &entry.meta;
+        let path_str = m.path.display().to_string();
+        let path_open = m.path.clone();
+        let size_str = if m.file_size >= 1024 * 1024 * 1024 {
+            format!("{:.2} GB", m.file_size as f64 / (1024.0 * 1024.0 * 1024.0))
+        } else if m.file_size >= 1024 * 1024 {
+            format!("{:.2} MB", m.file_size as f64 / (1024.0 * 1024.0))
+        } else if m.file_size >= 1024 {
+            format!("{:.1} KB", m.file_size as f64 / 1024.0)
+        } else {
+            format!("{} B", m.file_size)
+        };
+        let disc_trk = match (m.disc_number, m.track_number) {
+            (d, t) if d > 0 && t > 0 => format!("Disc {d} · Track {t:02}"),
+            (0, t) if t > 0 => format!("Track {t:02}"),
+            _ => "—".to_string(),
+        };
+        let rg_track = match (m.rg_gain_db, m.rg_peak) {
+            (Some(g), Some(p)) => format!("{g:+.2} dB (peak {p:.4})"),
+            (Some(g), None) => format!("{g:+.2} dB"),
+            _ => "None".to_string(),
+        };
+        let rg_album = match (m.rg_album_gain_db, m.rg_album_peak) {
+            (Some(g), Some(p)) => format!("{g:+.2} dB (peak {p:.4})"),
+            (Some(g), None) => format!("{g:+.2} dB"),
+            _ => "None".to_string(),
+        };
+
+        let info_row = |label: &'static str, val: String, mono: bool| {
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .w(px(110.0))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(pal.muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .when(mono, |d| d.font_family(FONT_MONO))
+                        .text_xs()
+                        .text_color(pal.text)
+                        .child(val),
+                )
+        };
+
+        div()
+            .id("track-info-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(Hsla::black().alpha(if pal.dark { 0.58 } else { 0.35 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.track_info_seq = None;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("track-info-card")
+                    .w(px(520.0))
+                    .p(px(18.0))
+                    .gap(px(8.0))
+                    .bg(pal.panel)
+                    .border_1()
+                    .border_color(pal.line)
+                    .rounded(px(8.0))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .pb(px(6.0))
+                            .border_b_1()
+                            .border_color(pal.line.alpha(0.7))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.accent)
+                                    .child("TRACK INFORMATION"),
+                            )
+                            .child(
+                                div()
+                                    .id("track-info-x")
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(pal.muted)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.track_info_seq = None;
+                                        cx.notify();
+                                    }))
+                                    .child("ESC"),
+                            ),
+                    )
+                    .child(info_row("Title", m.title.clone(), false))
+                    .child(info_row(
+                        "Artist",
+                        if m.artist.is_empty() { "—".into() } else { m.artist.clone() },
+                        false,
+                    ))
+                    .child(info_row(
+                        "Album",
+                        if m.album.is_empty() { "—".into() } else { m.album.clone() },
+                        false,
+                    ))
+                    .child(info_row("Disc / Track", disc_trk, true))
+                    .child(info_row("Audio Spec", entry.spec.clone(), true))
+                    .child(info_row(
+                        "Duration / Size",
+                        format!("{}  ·  {}", fmt_time(m.duration_secs), size_str),
+                        true,
+                    ))
+                    .child(info_row("RG Track", rg_track, true))
+                    .child(info_row("RG Album", rg_album, true))
+                    .child(info_row("File Path", path_str, true))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pt(px(8.0))
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("info-reveal")
+                                    .rounded(px(4.0))
+                                    .h(px(28.0))
+                                    .px(px(12.0))
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.reveal_in_explorer(&path_open);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.text)
+                                            .child("Reveal in Explorer"),
+                                    ),
+                            )
+                            .child(
+                                Button::new("info-close")
+                                    .rounded(px(4.0))
+                                    .h(px(28.0))
+                                    .px(px(12.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.track_info_seq = None;
+                                        cx.notify();
+                                    }))
+                                    .child(div().text_xs().text_color(pal.accent).child("Close")),
+                            ),
                     ),
             )
     }

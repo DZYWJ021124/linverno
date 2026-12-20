@@ -24,6 +24,7 @@ impl LinvernoApp {
         let exclusive = self.exclusive;
         let dsd_mode = self.dsd_mode;
         let norm_on = self.norm_on;
+        let norm_album_mode = self.norm_album_mode;
         let norm_target_lufs = self.norm_target_lufs;
         let av_sync_offset_ms = self.av_sync_offset_ms;
         let norm_menu_val = if !norm_on {
@@ -283,10 +284,7 @@ impl LinvernoApp {
                                         .on_click(move |_, win, app| {
                                             e_off.update(app, |t, cx| {
                                                 t.norm_on = false;
-                                                let (g, p) = t
-                                                    .current_track()
-                                                    .map(|tr| (tr.meta.rg_gain_db, tr.meta.rg_peak))
-                                                    .unwrap_or((None, None));
+                                                let (g, p) = t.current_track_rg();
                                                 t.engine.set_norm_gain(g, p, false);
                                                 t.persist_settings();
                                                 t.ensure_raf(win, cx);
@@ -309,10 +307,7 @@ impl LinvernoApp {
                                             er.update(app, |t, cx| {
                                                 t.norm_on = true;
                                                 t.norm_target_lufs = lufs;
-                                                let (g, p) = t
-                                                    .current_track()
-                                                    .map(|tr| (tr.meta.rg_gain_db, tr.meta.rg_peak))
-                                                    .unwrap_or((None, None));
+                                                let (g, p) = t.current_track_rg();
                                                 t.engine.set_norm_target_lufs(lufs);
                                                 t.engine.set_norm_gain(g, p, true);
                                                 t.persist_settings();
@@ -322,7 +317,37 @@ impl LinvernoApp {
                                         }),
                                 );
                             }
-                            sub
+                            let e_trk = e_rg.clone();
+                            let e_alb = e_rg.clone();
+                            sub.separator()
+                                .item(
+                                    PopupMenuItem::new("ReplayGain: Track Mode")
+                                        .checked(!norm_album_mode)
+                                        .on_click(move |_, win, app| {
+                                            e_trk.update(app, |t, cx| {
+                                                t.norm_album_mode = false;
+                                                let (g, p) = t.current_track_rg();
+                                                t.engine.set_norm_gain(g, p, t.norm_on);
+                                                t.persist_settings();
+                                                t.ensure_raf(win, cx);
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("ReplayGain: Album Mode")
+                                        .checked(norm_album_mode)
+                                        .on_click(move |_, win, app| {
+                                            e_alb.update(app, |t, cx| {
+                                                t.norm_album_mode = true;
+                                                let (g, p) = t.current_track_rg();
+                                                t.engine.set_norm_gain(g, p, t.norm_on);
+                                                t.persist_settings();
+                                                t.ensure_raf(win, cx);
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
                         },
                     )
                     .submenu(

@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::audio::{NormSource, format_gain_db};
+use crate::audio::{NormSource, SignalPathInfo, format_gain_db};
 use crate::fonts::{FONT_MONO, FONT_TITLE};
 use crate::library::fmt_time;
 use crate::spectrum::render_spectrum_canvas;
@@ -183,6 +184,258 @@ impl LinvernoApp {
         if let Some(ref err) = self.snap.error {
             chain_text = format!("{chain_text}  ·  {err}");
         }
+
+        let sp_info: Option<SignalPathInfo> = self.snap.signal_path.clone();
+        let sp_src_codec = cur
+            .map(|t| t.spec.clone())
+            .unwrap_or_else(|| "No active source".to_string());
+        let sp_norm_text = if !self.norm_on {
+            "Off".to_string()
+        } else if self.snap.is_bit_perfect {
+            "Bypass (DSD Bitstream)".to_string()
+        } else if self.snap.norm_source.has_gain() {
+            let mode_lbl = if self.norm_album_mode { "Album" } else { "Track" };
+            format!(
+                "{} ({} · {} · {} LUFS)",
+                format_gain_db(self.snap.norm_gain_db),
+                self.snap.norm_source.short_label(),
+                mode_lbl,
+                self.norm_target_lufs as i32
+            )
+        } else if self.snap.norm_source == NormSource::Scanning {
+            "Scanning EBU R128…".to_string()
+        } else {
+            format!("On ({} LUFS)", self.norm_target_lufs as i32)
+        };
+        let sp_vol_text = if self.snap.is_bit_perfect {
+            "Direct (Hardware DAC)".to_string()
+        } else {
+            format!("{} ({:.0}%)", self.volume_db_text(), self.volume_pct)
+        };
+        let sp_err_fallback = self.snap.error.clone();
+        let chain_has_warn = self.snap.error.is_some();
+
+        let signal_path_trigger = Button::new("signal-path-trigger")
+            .ghost()
+            .xsmall()
+            .h(px(22.0))
+            .px(px(6.0))
+            .rounded(px(4.0))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(if chain_has_warn {
+                                pal.amber
+                            } else if sp_info
+                                .as_ref()
+                                .is_some_and(|p| p.wasapi_mode.contains("Exclusive"))
+                            {
+                                pal.accent
+                            } else {
+                                pal.muted.alpha(0.6)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(345.0))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .line_height(px(18.0))
+                            .text_color(if chain_has_warn { pal.amber } else { pal.muted })
+                            .child(chain_text),
+                    ),
+            );
+
+        let signal_path_popover = Popover::new("signal-path-pop")
+            .anchor(Anchor::BottomRight)
+            .appearance(false)
+            .trigger(signal_path_trigger)
+            .content(move |_, _, _| {
+                let row_line = |k: &'static str, v: String, accent: bool| {
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_start()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(pal.muted)
+                                .child(k),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_xs()
+                                .font_weight(if accent {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if accent { pal.accent } else { pal.text })
+                                .text_right()
+                                .child(v),
+                        )
+                };
+
+                let src_line = if let Some(ref info) = sp_info {
+                    let ch_lbl = match info.source_channels {
+                        1 => "Mono".to_string(),
+                        2 => "2 ch".to_string(),
+                        n => format!("{n} ch"),
+                    };
+                    if info.source_is_dsd {
+                        let tier = info.source_dsd_tier.as_deref().unwrap_or("DSD");
+                        format!(
+                            "{tier} · {:.2} MHz · 1-bit ({ch_lbl})",
+                            info.source_rate as f64 / 1_000_000.0
+                        )
+                    } else {
+                        let sr_s = if info.source_rate % 1000 == 0 {
+                            format!("{} kHz", info.source_rate / 1000)
+                        } else {
+                            format!("{:.1} kHz", info.source_rate as f64 / 1000.0)
+                        };
+                        format!("{} ({sr_s} · {ch_lbl})", sp_src_codec)
+                    }
+                } else {
+                    sp_src_codec.clone()
+                };
+
+                let mut body = v_flex()
+                    .w(px(360.0))
+                    .p(px(14.0))
+                    .gap(px(7.0))
+                    .bg(pal.panel)
+                    .border_1()
+                    .border_color(pal.line)
+                    .rounded(px(6.0))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .pb(px(5.0))
+                            .border_b_1()
+                            .border_color(pal.line.alpha(0.6))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.accent)
+                                    .child("SIGNAL PATH DIAGNOSTICS"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .text_color(pal.muted)
+                                    .child(
+                                        if sp_info.as_ref().is_some_and(|p| p.bit_perfect_dsd) {
+                                            "BIT-PERFECT DSD"
+                                        } else if sp_info
+                                            .as_ref()
+                                            .is_some_and(|p| p.wasapi_mode.contains("Exclusive"))
+                                        {
+                                            "EXCLUSIVE"
+                                        } else {
+                                            "SHARED"
+                                        },
+                                    ),
+                            ),
+                    )
+                    .child(row_line("Source", src_line, false));
+
+                if let Some(ref info) = sp_info {
+                    let out_rate_s = if info.output_rate % 1000 == 0 {
+                        format!("{} kHz", info.output_rate / 1000)
+                    } else {
+                        format!("{:.1} kHz", info.output_rate as f64 / 1000.0)
+                    };
+                    let buf_s = if info.buffer_frames > 0 {
+                        format!("{} frames · {:.2} ms", info.buffer_frames, info.period_ms)
+                    } else {
+                        "—".to_string()
+                    };
+                    let rs_s = if info.bit_perfect_dsd {
+                        "Bypass (1-bit Bitstream)".to_string()
+                    } else if info.resampler_active {
+                        format!("64-tap Kaiser Sinc → {out_rate_s}")
+                    } else {
+                        "Bypass (1:1 Native Rate)".to_string()
+                    };
+                    body = body
+                        .child(row_line("Driver", info.wasapi_mode.clone(), true))
+                        .child(row_line(
+                            "Output Format",
+                            format!("{out_rate_s} · {}", info.output_format),
+                            false,
+                        ))
+                        .child(row_line("Buffer / Period", buf_s, false))
+                        .child(row_line("Resampler", rs_s, !info.resampler_active))
+                        .child(row_line("Loudness Norm", sp_norm_text.clone(), false))
+                        .child(row_line("Software Vol", sp_vol_text.clone(), false))
+                        .child(row_line("Endpoint", info.device_name.clone(), false));
+                    if let Some(ref note) = info.fallback_note {
+                        body = body.child(
+                            div()
+                                .mt(px(3.0))
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .bg(pal.amber_soft)
+                                .border_1()
+                                .border_color(pal.amber.alpha(0.5))
+                                .text_xs()
+                                .text_color(pal.amber)
+                                .child(format!("Note: {note}")),
+                        );
+                    }
+                } else {
+                    body = body.child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child("Start playback to inspect the active WASAPI output stream."),
+                    );
+                    if let Some(ref err) = sp_err_fallback {
+                        body = body.child(
+                            div()
+                                .mt(px(3.0))
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .bg(pal.amber_soft)
+                                .text_xs()
+                                .text_color(pal.amber)
+                                .child(err.clone()),
+                        );
+                    }
+                }
+                body
+            });
+
+        let up_next_count = self.up_next.len();
+        let up_next_titles: Vec<(usize, String)> = self
+            .up_next
+            .iter()
+            .take(8)
+            .filter_map(|&seq| {
+                self.tracks
+                    .iter()
+                    .find(|t| t.seq == seq)
+                    .map(|t| (seq, t.meta.title.clone()))
+            })
+            .collect();
+        let e_q = cx.entity().clone();
 
         let play_fg = if self.snap.is_playing {
             pal.amber
@@ -441,15 +694,106 @@ impl LinvernoApp {
                                                                 .child(badge_txt),
                                                         )
                                                     })
-                                                    .child(
-                                                        div()
-                                                            .max_w(px(360.0))
-                                                            .truncate()
-                                                            .text_size(px(11.5))
-                                                            .line_height(px(18.0))
-                                                            .text_color(pal.muted)
-                                                            .child(chain_text),
-                                                    ),
+                                                    .when(up_next_count > 0, |row| {
+                                                        let q_list = up_next_titles.clone();
+                                                        let e_q_clr = e_q.clone();
+                                                        row.child(
+                                                            Popover::new("up-next-pop")
+                                                                .anchor(Anchor::BottomRight)
+                                                                .appearance(false)
+                                                                .trigger(
+                                                                    Button::new("up-next-badge")
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .h(px(20.0))
+                                                                        .px(px(6.0))
+                                                                        .rounded(px(3.0))
+                                                                        .bg(pal.accent_soft)
+                                                                        .border_1()
+                                                                        .border_color(pal.accent.alpha(0.45))
+                                                                        .child(
+                                                                            div()
+                                                                                .font_family(FONT_MONO)
+                                                                                .text_size(px(10.5))
+                                                                                .font_weight(FontWeight::BOLD)
+                                                                                .text_color(pal.accent)
+                                                                                .child(format!("NEXT {up_next_count}")),
+                                                                        ),
+                                                                )
+                                                                .content(move |_, _, _| {
+                                                                    let e_clr = e_q_clr.clone();
+                                                                    let mut box_v = v_flex()
+                                                                        .w(px(280.0))
+                                                                        .p(px(12.0))
+                                                                        .gap(px(6.0))
+                                                                        .bg(pal.panel)
+                                                                        .border_1()
+                                                                        .border_color(pal.line)
+                                                                        .rounded(px(6.0))
+                                                                        .child(
+                                                                            h_flex()
+                                                                                .w_full()
+                                                                                .justify_between()
+                                                                                .items_center()
+                                                                                .pb(px(4.0))
+                                                                                .border_b_1()
+                                                                                .border_color(pal.line.alpha(0.6))
+                                                                                .child(
+                                                                                    div()
+                                                                                        .font_family(FONT_MONO)
+                                                                                        .text_xs()
+                                                                                        .font_weight(FontWeight::BOLD)
+                                                                                        .text_color(pal.accent)
+                                                                                        .child(format!("UP NEXT ({up_next_count})")),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .id("up-next-clear")
+                                                                                        .cursor_pointer()
+                                                                                        .text_xs()
+                                                                                        .text_color(pal.amber)
+                                                                                        .on_click(move |_, _, app| {
+                                                                                            e_clr.update(app, |t, cx| t.clear_up_next(cx));
+                                                                                        })
+                                                                                        .child("Clear"),
+                                                                                ),
+                                                                        );
+                                                                    for (idx, (_, title_q)) in q_list.iter().enumerate() {
+                                                                        box_v = box_v.child(
+                                                                            h_flex()
+                                                                                .w_full()
+                                                                                .gap(px(6.0))
+                                                                                .items_center()
+                                                                                .child(
+                                                                                    div()
+                                                                                        .font_family(FONT_MONO)
+                                                                                        .text_xs()
+                                                                                        .text_color(pal.muted)
+                                                                                        .child(format!("{}.", idx + 1)),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .flex_1()
+                                                                                        .truncate()
+                                                                                        .text_xs()
+                                                                                        .text_color(pal.text)
+                                                                                        .child(title_q.clone()),
+                                                                                ),
+                                                                        );
+                                                                    }
+                                                                    if up_next_count > q_list.len() {
+                                                                        box_v = box_v.child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(pal.muted)
+                                                                                .child(format!("+{} more queued…", up_next_count - q_list.len())),
+                                                                        );
+                                                                    }
+                                                                    box_v
+                                                                }),
+                                                        )
+                                                    })
+                                                    .child(signal_path_popover),
                                             ),
                                     )
                                     // Waveform scrub bar (pixel-accurate hover preview + click/drag seek)

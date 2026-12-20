@@ -15,7 +15,7 @@ mod waveform;
 mod win_integration;
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -113,10 +113,12 @@ pub(crate) struct LinvernoApp {
     pub(crate) exclusive: bool,
     pub(crate) dsd_mode: DsdMode,
     pub(crate) norm_on: bool,
+    pub(crate) norm_album_mode: bool,
     pub(crate) norm_target_lufs: f64,
     pub(crate) av_sync_offset_ms: i32,
     pub(crate) fps_cap: u32,
     pub(crate) volume_pct: f32,
+    pub(crate) muted_prev_vol: Option<f32>,
     pub(crate) last_dir: Option<PathBuf>,
     pub(crate) no_save: bool,
 
@@ -145,6 +147,9 @@ pub(crate) struct LinvernoApp {
     cover_png: Option<Vec<u8>>,
     cover_gen: u64,
     pub(crate) status_hint: Option<String>,
+    pub(crate) up_next: VecDeque<usize>,
+    pub(crate) clear_confirm_until: Option<Instant>,
+    pub(crate) track_info_seq: Option<usize>,
 
     // Interactive waveform hover/scrub + overflowing long-title marquee
     pub(crate) wave_hover_ratio: Option<f32>,
@@ -336,10 +341,12 @@ impl LinvernoApp {
             exclusive: settings.exclusive,
             dsd_mode,
             norm_on: settings.norm_on,
+            norm_album_mode: settings.norm_album_mode,
             norm_target_lufs: settings.norm_target_lufs,
             av_sync_offset_ms: settings.av_sync_offset_ms,
             fps_cap: settings.fps_cap,
             volume_pct: settings.volume_pct,
+            muted_prev_vol: None,
             last_dir: settings.last_dir,
             no_save,
             win_x: settings.win_x,
@@ -362,6 +369,9 @@ impl LinvernoApp {
             cover_png: None,
             cover_gen: 0,
             status_hint: None,
+            up_next: VecDeque::new(),
+            clear_confirm_until: None,
+            track_info_seq: None,
             wave_hover_ratio: None,
             wave_scrubbing: false,
             title_marquee_secs: 0.0,
@@ -432,8 +442,46 @@ impl LinvernoApp {
         // (stays 0.0% CPU and zero repaints while idle; wakes UI immediately on real OS events!)
         app.start_os_event_pump(window, cx);
 
+        // Verify persisted library file availability asynchronously (never blocks cold startup
+        // and never silently deletes tracks from temporarily disconnected external drives).
+        app.start_async_availability_check(cx);
+
         window.focus(&app.focus_handle, cx);
         app
+    }
+
+    fn start_async_availability_check(&self, cx: &mut Context<Self>) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        let paths: Vec<(usize, PathBuf)> = self
+            .tracks
+            .iter()
+            .map(|t| (t.seq, t.meta.path.clone()))
+            .collect();
+        cx.spawn(async move |weak, cx| {
+            let missing: HashSet<usize> = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .filter_map(|(seq, p)| if p.exists() { None } else { Some(seq) })
+                        .collect()
+                })
+                .await;
+            if missing.is_empty() {
+                return;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                for t in &mut this.tracks {
+                    if missing.contains(&t.seq) {
+                        t.offline = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn record_window_bounds(&mut self, window: &Window) {
@@ -611,6 +659,7 @@ impl LinvernoApp {
             exclusive: self.exclusive,
             dsd_mode: self.dsd_mode.as_str().to_string(),
             norm_on: self.norm_on,
+            norm_album_mode: self.norm_album_mode,
             norm_target_lufs: self.norm_target_lufs,
             av_sync_offset_ms: self.av_sync_offset_ms,
             order_idx: self.order.to_idx(),
@@ -633,6 +682,105 @@ impl LinvernoApp {
         }
         let metas: Vec<TrackMeta> = self.tracks.iter().map(|t| t.meta.clone()).collect();
         save_library(&metas);
+    }
+
+    pub(crate) fn effective_rg_for(&self, meta: &TrackMeta) -> (Option<f32>, Option<f32>) {
+        if self.norm_album_mode && meta.rg_album_gain_db.is_some() {
+            (meta.rg_album_gain_db, meta.rg_album_peak.or(meta.rg_peak))
+        } else {
+            (meta.rg_gain_db, meta.rg_peak)
+        }
+    }
+
+    pub(crate) fn current_track_rg(&self) -> (Option<f32>, Option<f32>) {
+        self.current_track()
+            .map(|tr| self.effective_rg_for(&tr.meta))
+            .unwrap_or((None, None))
+    }
+
+    pub(crate) fn set_volume_with_slider(
+        &mut self,
+        next: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = next.clamp(0.0, 100.0);
+        if clamped > 0.5 {
+            self.muted_prev_vol = None;
+        }
+        self.volume_pct = clamped;
+        self.vol_slider
+            .update(cx, |s, cx| s.set_value(clamped, window, cx));
+        self.engine.set_volume_pct(clamped);
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_mute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snap.is_bit_perfect {
+            return;
+        }
+        if self.volume_pct > 0.5 {
+            self.muted_prev_vol = Some(self.volume_pct);
+            self.volume_pct = 0.0;
+        } else {
+            let restore = self.muted_prev_vol.take().unwrap_or(80.0).clamp(5.0, 100.0);
+            self.volume_pct = restore;
+        }
+        let v = self.volume_pct;
+        self.vol_slider
+            .update(cx, |s, cx| s.set_value(v, window, cx));
+        self.engine.set_volume_pct(v);
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn queue_play_next(&mut self, seq: usize, cx: &mut Context<Self>) {
+        if !self.tracks.iter().any(|t| t.seq == seq) {
+            return;
+        }
+        self.up_next.retain(|&s| s != seq);
+        self.up_next.push_front(seq);
+        self.preloaded_for_seq = None;
+        self.engine.clear_preload();
+        if let Some(t) = self.tracks.iter().find(|t| t.seq == seq) {
+            self.status_hint = Some(format!("Play next: {}", t.meta.title));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn queue_add_back(&mut self, seq: usize, cx: &mut Context<Self>) {
+        if !self.tracks.iter().any(|t| t.seq == seq) {
+            return;
+        }
+        self.up_next.push_back(seq);
+        if self.up_next.len() == 1 {
+            self.preloaded_for_seq = None;
+            self.engine.clear_preload();
+        }
+        self.status_hint = Some(format!("Up Next: {} queued", self.up_next.len()));
+        cx.notify();
+    }
+
+    pub(crate) fn clear_up_next(&mut self, cx: &mut Context<Self>) {
+        self.up_next.clear();
+        self.preloaded_for_seq = None;
+        self.engine.clear_preload();
+        self.status_hint = Some("Up Next queue cleared".into());
+        cx.notify();
+    }
+
+    pub(crate) fn reveal_in_explorer(&self, path: &std::path::Path) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let arg = format!("/select,\"{}\"", path.display());
+            let _ = std::process::Command::new("explorer.exe")
+                .raw_arg(arg)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
     }
 
     pub(crate) fn current_track(&self) -> Option<&TrackEntry> {
@@ -687,12 +835,28 @@ impl LinvernoApp {
                     .album
                     .to_lowercase()
                     .cmp(&b.meta.album.to_lowercase())
+                    .then_with(|| a.meta.disc_number.cmp(&b.meta.disc_number))
+                    .then_with(|| a.meta.track_number.cmp(&b.meta.track_number))
+                    .then_with(|| {
+                        a.meta
+                            .title
+                            .to_lowercase()
+                            .cmp(&b.meta.title.to_lowercase())
+                    })
             }),
             SortMode::AlbumDesc => list.sort_by(|a, b| {
                 b.meta
                     .album
                     .to_lowercase()
                     .cmp(&a.meta.album.to_lowercase())
+                    .then_with(|| a.meta.disc_number.cmp(&b.meta.disc_number))
+                    .then_with(|| a.meta.track_number.cmp(&b.meta.track_number))
+                    .then_with(|| {
+                        a.meta
+                            .title
+                            .to_lowercase()
+                            .cmp(&b.meta.title.to_lowercase())
+                    })
             }),
         }
         list
@@ -790,11 +954,12 @@ impl LinvernoApp {
                 if let Some(next_seq) = self.peek_next_seq_for_gapless() {
                     if let Some(next_tr) = self.tracks.iter().find(|t| t.seq == next_seq) {
                         if !next_tr.meta.is_dsd {
+                            let (rg_g, rg_p) = self.effective_rg_for(&next_tr.meta);
                             self.engine.preload_next(
                                 next_seq,
                                 next_tr.meta.path.clone(),
-                                next_tr.meta.rg_gain_db,
-                                next_tr.meta.rg_peak,
+                                rg_g,
+                                rg_p,
                                 next_tr.meta.cue_start_secs.unwrap_or(0.0),
                                 next_tr.meta.cue_end_secs,
                             );
@@ -893,6 +1058,13 @@ impl LinvernoApp {
         if self.order == PlayOrder::RepeatOne {
             return Some(cur_seq);
         }
+        if let Some(&queued) = self
+            .up_next
+            .iter()
+            .find(|&&s| self.tracks.iter().any(|t| t.seq == s))
+        {
+            return Some(queued);
+        }
         let list: Vec<(usize, String)> = self
             .filtered_sorted_tracks()
             .into_iter()
@@ -933,6 +1105,9 @@ impl LinvernoApp {
         let Some(track) = self.tracks.iter().find(|t| t.seq == next_seq).cloned() else {
             return;
         };
+        if self.up_next.front() == Some(&next_seq) {
+            self.up_next.pop_front();
+        }
         if self.order == PlayOrder::Shuffle {
             if let Some(pos) = self.shuffle_deck.iter().position(|&s| s == next_seq) {
                 self.shuffle_pos = pos;
@@ -968,6 +1143,13 @@ impl LinvernoApp {
     }
 
     fn pick_next_seq(&mut self, delta: isize, auto: bool) -> Option<usize> {
+        if delta > 0 {
+            while let Some(queued) = self.up_next.pop_front() {
+                if self.tracks.iter().any(|t| t.seq == queued) {
+                    return Some(queued);
+                }
+            }
+        }
         let list: Vec<(usize, String)> = self
             .filtered_sorted_tracks()
             .into_iter()
@@ -1084,11 +1266,12 @@ impl LinvernoApp {
         self.preloaded_for_seq = None;
         self.title_marquee_secs = 0.0;
         self.status_hint = None;
+        let (rg_g, rg_p) = self.effective_rg_for(&track.meta);
         self.engine.load_file(
             track.meta.path.clone(),
             auto_play,
-            track.meta.rg_gain_db,
-            track.meta.rg_peak,
+            rg_g,
+            rg_p,
             self.norm_on,
             track.meta.cue_start_secs.unwrap_or(0.0),
             track.meta.cue_end_secs,
@@ -1310,8 +1493,8 @@ impl LinvernoApp {
                         .add_filter(
                             "Audio & Playlists",
                             &[
-                                "flac", "wav", "mp3", "m4a", "alac", "aac", "ogg", "opus", "aiff",
-                                "aif", "dsf", "dff", "wma", "m3u", "m3u8", "cue",
+                                "flac", "wav", "mp3", "m4a", "alac", "aac", "ogg", "aiff", "aif",
+                                "dsf", "dff", "m3u", "m3u8", "cue",
                             ],
                         )
                         .add_filter("Playlists & CUE", &["m3u", "m3u8", "cue"]);
@@ -1474,6 +1657,10 @@ impl LinvernoApp {
 
         let before_len = self.tracks.len();
         self.tracks.retain(|t| !to_remove.contains(&t.seq));
+        self.up_next.retain(|s| !to_remove.contains(s));
+        if self.track_info_seq.is_some_and(|s| to_remove.contains(&s)) {
+            self.track_info_seq = None;
+        }
         let removed_count = before_len.saturating_sub(self.tracks.len());
 
         let visible_after: Vec<usize> = self
@@ -1503,9 +1690,43 @@ impl LinvernoApp {
         cx.notify();
     }
 
+    pub(crate) fn is_clear_confirm_active(&self) -> bool {
+        self.clear_confirm_until
+            .is_some_and(|deadline| Instant::now() < deadline)
+    }
+
+    pub(crate) fn request_clear_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        if self.is_clear_confirm_active() {
+            self.clear_confirm_until = None;
+            self.clear_library(window, cx);
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        self.clear_confirm_until = Some(deadline);
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(3100))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.clear_confirm_until == Some(deadline) {
+                    this.clear_confirm_until = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(crate) fn clear_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop(window, cx);
         self.tracks.clear();
+        self.up_next.clear();
+        self.clear_confirm_until = None;
+        self.track_info_seq = None;
         self.current_seq = None;
         self.selected_seq = None;
         self.selected_seqs.clear();
@@ -1663,34 +1884,67 @@ impl LinvernoApp {
         let shift = mods.shift;
         let alt = mods.alt;
 
-        if self.page == Page::Library {
-            if ctrl && !alt {
-                match key {
-                    "a" => {
-                        let visible: Vec<usize> = self
-                            .filtered_sorted_tracks()
-                            .into_iter()
-                            .map(|t| t.seq)
-                            .collect();
-                        self.selected_seqs.clear();
-                        for &s in &visible {
-                            self.selected_seqs.insert(s);
-                        }
-                        if self.selected_seq.is_none() {
-                            self.selected_seq = visible.first().copied();
-                        }
-                        self.selection_anchor = visible.first().copied();
-                        cx.notify();
-                        return;
+        // Global Esc: close Track Info modal first
+        if key == "escape" && !ctrl && !alt && self.track_info_seq.is_some() {
+            self.track_info_seq = None;
+            cx.notify();
+            return;
+        }
+
+        // Global Ctrl shortcuts (work on both Analyzer and Library pages)
+        if ctrl && !alt {
+            match key {
+                "f" => {
+                    if self.page != Page::Library {
+                        self.page = Page::Library;
+                        self.engine.set_fft_active(false);
                     }
-                    "f" => {
-                        let fh = self.search_input.focus_handle(cx);
-                        window.focus(&fh, cx);
-                        cx.notify();
-                        return;
-                    }
-                    _ => {}
+                    let fh = self.search_input.focus_handle(cx);
+                    window.focus(&fh, cx);
+                    cx.notify();
+                    return;
                 }
+                "left" => {
+                    self.step_track(-1, window, cx);
+                    return;
+                }
+                "right" => {
+                    self.step_track(1, window, cx);
+                    return;
+                }
+                "up" => {
+                    if !self.snap.is_bit_perfect {
+                        self.set_volume_with_slider(self.volume_pct + 5.0, window, cx);
+                    }
+                    return;
+                }
+                "down" => {
+                    if !self.snap.is_bit_perfect {
+                        self.set_volume_with_slider(self.volume_pct - 5.0, window, cx);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if self.page == Page::Library {
+            if ctrl && !alt && key == "a" {
+                let visible: Vec<usize> = self
+                    .filtered_sorted_tracks()
+                    .into_iter()
+                    .map(|t| t.seq)
+                    .collect();
+                self.selected_seqs.clear();
+                for &s in &visible {
+                    self.selected_seqs.insert(s);
+                }
+                if self.selected_seq.is_none() {
+                    self.selected_seq = visible.first().copied();
+                }
+                self.selection_anchor = visible.first().copied();
+                cx.notify();
+                return;
             }
 
             if !ctrl && !alt {
@@ -1730,7 +1984,11 @@ impl LinvernoApp {
                         return;
                     }
                     "escape" => {
-                        if self.selected_seqs.len() > 1 {
+                        if !self.search_query.is_empty() {
+                            self.search_query.clear();
+                            self.search_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                        } else if self.selected_seqs.len() > 1 {
                             if let Some(seq) = self.selected_seq {
                                 self.select_single(seq);
                             }
@@ -1753,6 +2011,17 @@ impl LinvernoApp {
 
         match key {
             "space" => self.toggle_play(window, cx),
+            "m" => self.toggle_mute(window, cx),
+            "up" if self.page == Page::Analyzer => {
+                if !self.snap.is_bit_perfect {
+                    self.set_volume_with_slider(self.volume_pct + 5.0, window, cx);
+                }
+            }
+            "down" if self.page == Page::Analyzer => {
+                if !self.snap.is_bit_perfect {
+                    self.set_volume_with_slider(self.volume_pct - 5.0, window, cx);
+                }
+            }
             "left" => {
                 if self.snap.is_loaded {
                     let target = (self.snap.position_secs - 5.0).max(0.0) as f64;
@@ -1808,10 +2077,7 @@ impl LinvernoApp {
             }
             "n" => {
                 self.norm_on = !self.norm_on;
-                let (g, p) = self
-                    .current_track()
-                    .map(|tr| (tr.meta.rg_gain_db, tr.meta.rg_peak))
-                    .unwrap_or((None, None));
+                let (g, p) = self.current_track_rg();
                 self.engine.set_norm_gain(g, p, self.norm_on);
                 self.persist_settings();
                 self.ensure_raf(window, cx);
@@ -1903,10 +2169,10 @@ impl Render for LinvernoApp {
                             .text_color(pal.muted)
                             .child(match self.page {
                                 Page::Analyzer => {
-                                    "L'inverno  ·  WASAPI · SINC · GAPLESS · DSD · SMTC  ·  SPACE PLAY · T THEME · R RANGE · N NORM · F HOLD · 1/2 PAGES"
+                                    "L'inverno  ·  SPACE PLAY · M MUTE · ↑/↓ VOL · CTRL+←/→ TRACK · T THEME · R RANGE · N NORM · F HOLD · CTRL+F SEARCH"
                                 }
                                 Page::Library => {
-                                    "L'inverno  ·  ↑/↓ SELECT · SHIFT/CTRL MULTI · ENTER PLAY · DEL REMOVE · CTRL+A ALL · CTRL+F SEARCH · 1/2 PAGES"
+                                    "L'inverno  ·  ↑/↓ SELECT · RIGHT-CLICK MENU · ENTER PLAY · DEL REMOVE · CTRL+A ALL · CTRL+F SEARCH · ESC CLEAR"
                                 }
                             })
                             .child(if self.snap.is_playing {
@@ -1921,6 +2187,11 @@ impl Render for LinvernoApp {
                                 "DECAYING".to_string()
                             }),
                     ),
+            )
+            .when_some(
+                self.track_info_seq
+                    .and_then(|s| self.tracks.iter().find(|t| t.seq == s).cloned()),
+                |this, entry| this.child(self.render_track_info_modal(&entry, pal, cx)),
             )
             .when_some(theme_overlay, |this, overlay| this.child(overlay))
     }

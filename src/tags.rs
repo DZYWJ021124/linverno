@@ -11,7 +11,7 @@ use lofty::tag::{Accessor, ItemKey};
 use serde::{Deserialize, Serialize};
 
 pub const AUDIO_EXTS: &[&str] = &[
-    "flac", "wav", "mp3", "m4a", "alac", "aac", "ogg", "opus", "aiff", "aif", "dsf", "dff", "wma",
+    "flac", "wav", "mp3", "m4a", "alac", "aac", "ogg", "aiff", "aif", "dsf", "dff",
 ];
 
 pub const PLAYLIST_EXTS: &[&str] = &["m3u", "m3u8", "cue"];
@@ -36,6 +36,8 @@ pub struct TrackMeta {
     pub title: String,
     pub artist: String,
     pub album: String,
+    #[serde(default)]
+    pub disc_number: u32,
     pub track_number: u32,
     pub format: String,
     pub sample_rate: u32,
@@ -45,6 +47,10 @@ pub struct TrackMeta {
     pub is_dsd: bool,
     pub rg_gain_db: Option<f32>,
     pub rg_peak: Option<f32>,
+    #[serde(default)]
+    pub rg_album_gain_db: Option<f32>,
+    #[serde(default)]
+    pub rg_album_peak: Option<f32>,
     pub mtime_secs: u64,
     pub file_size: u64,
     #[serde(default)]
@@ -125,6 +131,7 @@ pub fn read_track_meta(path: &Path) -> TrackMeta {
         title: TrackMeta::fallback_title(path),
         artist: String::new(),
         album: String::new(),
+        disc_number: 0,
         track_number: 0,
         format: ext.to_ascii_uppercase(),
         sample_rate: 0,
@@ -134,6 +141,8 @@ pub fn read_track_meta(path: &Path) -> TrackMeta {
         is_dsd: ext == "dsf" || ext == "dff",
         rg_gain_db: None,
         rg_peak: None,
+        rg_album_gain_db: None,
+        rg_album_peak: None,
         mtime_secs,
         file_size,
         cue_start_secs: None,
@@ -208,6 +217,11 @@ pub fn read_track_meta(path: &Path) -> TrackMeta {
                             }
                         }
                     }
+                    if meta.disc_number == 0 {
+                        if let Some(d) = tag.disk() {
+                            meta.disc_number = d;
+                        }
+                    }
                     if meta.track_number == 0 {
                         if let Some(tr) = tag.track() {
                             meta.track_number = tr;
@@ -221,6 +235,16 @@ pub fn read_track_meta(path: &Path) -> TrackMeta {
                     if meta.rg_peak.is_none() {
                         if let Some(v) = tag.get_string(ItemKey::ReplayGainTrackPeak) {
                             meta.rg_peak = parse_peak_str(v);
+                        }
+                    }
+                    if meta.rg_album_gain_db.is_none() {
+                        if let Some(v) = tag.get_string(ItemKey::ReplayGainAlbumGain) {
+                            meta.rg_album_gain_db = parse_db_str(v);
+                        }
+                    }
+                    if meta.rg_album_peak.is_none() {
+                        if let Some(v) = tag.get_string(ItemKey::ReplayGainAlbumPeak) {
+                            meta.rg_album_peak = parse_peak_str(v);
                         }
                     }
                 }
@@ -410,6 +434,9 @@ fn read_dsf_id3_meta(path: &Path, meta: &mut TrackMeta) {
                 if !al.trim().is_empty() {
                     meta.album = al.trim().to_string();
                 }
+            }
+            if let Some(d) = tag.disk() {
+                meta.disc_number = d;
             }
             if let Some(tr) = tag.track() {
                 meta.track_number = tr;

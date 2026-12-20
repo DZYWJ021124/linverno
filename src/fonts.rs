@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::io::Read;
 
 use flate2::read::DeflateDecoder;
-use gpui_kit::App;
+use gpui_kit::{App, FontFallbacks};
 
 /// App brand wordmark ("L'inverno"): Cormorant Garamond Bold Italic.
 pub const FONT_BRAND: &str = "Cormorant Garamond";
@@ -12,6 +12,23 @@ pub const FONT_TITLE: &str = "Pa1 Serif SC";
 pub const FONT_UI: &str = "Noto Sans SC";
 /// Crisp tabular monospace telemetry (dB volume, timecodes, NORM gain badge, SPEC column): Roboto Mono.
 pub const FONT_MONO: &str = "Roboto Mono";
+
+/// Serif fallback chain for `FONT_TITLE` (`Pa1 Serif SC`) so characters outside the CJK/ASCII
+/// subset (e.g. Greek `Λ Ω Δ Σ`, Cyrillic, Extended Latin, math symbols `∧`) stay in matching
+/// high-contrast bold serif instead of falling back to Windows sans-serif `Segoe UI`.
+pub fn title_font_fallbacks() -> FontFallbacks {
+    static FALLBACKS: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
+    FALLBACKS
+        .get_or_init(|| {
+            FontFallbacks::from_fonts(vec![
+                "Georgia".to_string(),
+                "Times New Roman".to_string(),
+                "Cambria".to_string(),
+                "Palatino Linotype".to_string(),
+            ])
+        })
+        .clone()
+}
 
 static BRAND_BOLD_ITALIC_Z: &[u8] =
     include_bytes!("../assets/fonts/CormorantGaramond-BoldItalic.ttf.deflate");

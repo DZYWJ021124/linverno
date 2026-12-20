@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::audio::{NormSource, SignalPathInfo, format_gain_db};
-use crate::fonts::{FONT_MONO, FONT_TITLE};
+use crate::fonts::{FONT_MONO, FONT_TITLE, title_font_fallbacks};
 use crate::library::fmt_time;
 use crate::spectrum::render_spectrum_canvas;
 use crate::theme::Palette;
@@ -36,6 +36,7 @@ fn render_title_marquee(
             let mut font = window.text_style().font();
             font.family = FONT_TITLE.into();
             font.weight = FontWeight::EXTRA_BOLD;
+            font.fallbacks = Some(title_font_fallbacks());
 
             let run = TextRun {
                 len: title.len(),

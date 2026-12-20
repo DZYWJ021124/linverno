@@ -1,0 +1,518 @@
+//! Native Windows system integration for L'inverno:
+//! 1. **SMTC (System Media Transport Controls)**: Global hardware media keys, Bluetooth headphone
+//!    controls, and Windows 10/11 taskbar/lock-screen media flyout (title, artist, album, cover art).
+//! 2. **Single Instance + Named-Pipe IPC**: Prevents duplicate launches and forwards double-clicked
+//!    or CLI audio files to the running primary window while restoring/focusing it.
+//! 3. **Window Bounds Validation**: Ensures restored window coordinates lie on an active monitor.
+
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKeyCommand {
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
+}
+
+#[derive(Clone, Debug)]
+pub enum IpcEvent {
+    Activate,
+    OpenPaths(Vec<PathBuf>),
+}
+
+#[cfg(target_os = "windows")]
+mod win {
+    use super::{IpcEvent, MediaKeyCommand};
+    use std::ffi::c_void;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+
+    use windows::Foundation::TypedEventHandler;
+    use windows::Media::{
+        MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
+        SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
+    };
+    use windows::Storage::Streams::{
+        DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
+    };
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HWND, POINT,
+        RECT,
+    };
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+    use windows::Win32::Storage::FileSystem::{PIPE_ACCESS_INBOUND, ReadFile};
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    use windows::core::{HSTRING, PCWSTR};
+
+    const MUTEX_NAME: &str = "Local\\Linverno_SingleInstance_v1";
+    const PIPE_NAME: &str = r"\\.\pipe\Linverno_IPC_v1";
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub struct SingleInstanceGuard {
+        _mutex_handle: HANDLE,
+        pub rx: mpsc::Receiver<IpcEvent>,
+        pub wake_flag: Arc<AtomicBool>,
+    }
+
+    // HANDLE is only owned by the main thread for lifetime duration.
+    unsafe impl Send for SingleInstanceGuard {}
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self._mutex_handle.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self._mutex_handle);
+                }
+            }
+        }
+    }
+
+    /// Attempts to become the primary L'inverno instance.
+    /// - If another instance is running, forwards `forward_paths` over the Named Pipe and returns `Ok(None)`
+    ///   (caller should exit immediately).
+    /// - If this is the primary instance, starts the background IPC listener thread and returns `Ok(Some(guard))`.
+    pub fn try_acquire_single_instance(
+        forward_paths: &[PathBuf],
+    ) -> Result<Option<SingleInstanceGuard>, ()> {
+        let wide_mutex = to_wide_null(MUTEX_NAME);
+        let handle = unsafe { CreateMutexW(None, true, PCWSTR(wide_mutex.as_ptr())) };
+        let Ok(handle) = handle else {
+            return Err(());
+        };
+        let last_err = unsafe { GetLastError() };
+        if last_err == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            if forward_to_primary(forward_paths) {
+                return Ok(None);
+            }
+            // Primary pipe unreachable (stale exit): allow launch without guard
+            return Err(());
+        }
+
+        let (tx, rx) = mpsc::channel::<IpcEvent>();
+        let wake_flag = Arc::new(AtomicBool::new(false));
+        let wake_bg = wake_flag.clone();
+        thread::Builder::new()
+            .name("linverno-ipc".into())
+            .spawn(move || ipc_pipe_server(tx, wake_bg))
+            .ok();
+
+        Ok(Some(SingleInstanceGuard {
+            _mutex_handle: handle,
+            rx,
+            wake_flag,
+        }))
+    }
+
+    fn forward_to_primary(paths: &[PathBuf]) -> bool {
+        // Retry briefly in case the primary is currently resetting its pipe instance
+        for _ in 0..8 {
+            if let Ok(mut f) = OpenOptions::new().write(true).open(PIPE_NAME) {
+                let mut payload = String::from("ACTIVATE\n");
+                for p in paths {
+                    payload.push_str("PATH\t");
+                    payload.push_str(&p.to_string_lossy());
+                    payload.push('\n');
+                }
+                if f.write_all(payload.as_bytes()).is_ok() {
+                    let _ = f.flush();
+                    return true;
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(60));
+        }
+        false
+    }
+
+    fn ipc_pipe_server(tx: mpsc::Sender<IpcEvent>, wake_flag: Arc<AtomicBool>) {
+        let wide_pipe = to_wide_null(PIPE_NAME);
+        loop {
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(wide_pipe.as_ptr()),
+                    PIPE_ACCESS_INBOUND,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    4,
+                    4096,
+                    16384,
+                    0,
+                    None,
+                )
+            };
+            if pipe.is_invalid() {
+                thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+
+            let connected = unsafe {
+                match ConnectNamedPipe(pipe, None) {
+                    Ok(()) => true,
+                    Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
+                }
+            };
+
+            if connected {
+                let mut data = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let mut read_n = 0u32;
+                    let ok = unsafe { ReadFile(pipe, Some(&mut chunk), Some(&mut read_n), None) };
+                    if ok.is_err() || read_n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&chunk[..read_n as usize]);
+                    if data.len() > 1024 * 1024 {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&data);
+                let mut paths = Vec::new();
+                let mut activate = false;
+                for line in text.lines() {
+                    if line == "ACTIVATE" {
+                        activate = true;
+                    } else if let Some(rest) = line.strip_prefix("PATH\t") {
+                        let p = PathBuf::from(rest.trim());
+                        if p.exists() {
+                            paths.push(p);
+                        }
+                    }
+                }
+                if !paths.is_empty() {
+                    if tx.send(IpcEvent::OpenPaths(paths)).is_err() {
+                        unsafe {
+                            let _ = DisconnectNamedPipe(pipe);
+                            let _ = CloseHandle(pipe);
+                        }
+                        break;
+                    }
+                    wake_flag.store(true, Ordering::Release);
+                } else if activate {
+                    if tx.send(IpcEvent::Activate).is_err() {
+                        unsafe {
+                            let _ = DisconnectNamedPipe(pipe);
+                            let _ = CloseHandle(pipe);
+                        }
+                        break;
+                    }
+                    wake_flag.store(true, Ordering::Release);
+                }
+                unsafe {
+                    let _ = DisconnectNamedPipe(pipe);
+                }
+            }
+
+            unsafe {
+                let _ = CloseHandle(pipe);
+            }
+        }
+    }
+
+    /// Restores (if minimized) and brings the app window to the foreground.
+    pub fn restore_and_focus_window() {
+        let Some(raw) = crate::capture::find_app_hwnd_raw() else {
+            return;
+        };
+        let hwnd = HWND(raw as *mut c_void);
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// Checks whether a candidate window rectangle's titlebar center lies on any active monitor.
+    pub fn is_window_rect_visible(x: f32, y: f32, w: f32, h: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+            return false;
+        }
+        if w < 600.0 || h < 420.0 || w > 8000.0 || h > 5000.0 {
+            return false;
+        }
+        let cx = (x + w * 0.5).round() as i32;
+        let cy = (y + 32.0).round() as i32;
+        let hmon = unsafe { MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONULL) };
+        !hmon.is_invalid()
+    }
+
+    /// Native Windows 10/11 System Media Transport Controls bridge.
+    pub struct SmtcBridge {
+        smtc: Option<SystemMediaTransportControls>,
+        token: Option<i64>,
+        pub rx: mpsc::Receiver<MediaKeyCommand>,
+        tx: mpsc::Sender<MediaKeyCommand>,
+        pub wake_flag: Arc<AtomicBool>,
+        last_status: Option<i32>,
+        last_meta_key: String,
+    }
+
+    impl SmtcBridge {
+        pub fn new() -> Self {
+            let (tx, rx) = mpsc::channel();
+            Self {
+                smtc: None,
+                token: None,
+                rx,
+                tx,
+                wake_flag: Arc::new(AtomicBool::new(false)),
+                last_status: None,
+                last_meta_key: String::new(),
+            }
+        }
+
+        #[allow(dead_code)]
+        pub fn is_attached(&self) -> bool {
+            self.smtc.is_some()
+        }
+
+        /// Lazily binds SMTC to the app HWND once the GPUI window is created.
+        pub fn try_attach(&mut self) {
+            if self.smtc.is_some() {
+                return;
+            }
+            let Some(raw) = crate::capture::find_app_hwnd_raw() else {
+                return;
+            };
+            let hwnd = HWND(raw as *mut c_void);
+            let Ok(interop) = windows::core::factory::<
+                SystemMediaTransportControls,
+                ISystemMediaTransportControlsInterop,
+            >() else {
+                return;
+            };
+            let Ok(smtc): windows::core::Result<SystemMediaTransportControls> =
+                (unsafe { interop.GetForWindow(hwnd) })
+            else {
+                return;
+            };
+
+            let _ = smtc.SetIsEnabled(true);
+            let _ = smtc.SetIsPlayEnabled(true);
+            let _ = smtc.SetIsPauseEnabled(true);
+            let _ = smtc.SetIsStopEnabled(true);
+            let _ = smtc.SetIsNextEnabled(true);
+            let _ = smtc.SetIsPreviousEnabled(true);
+            let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Stopped);
+
+            let tx = self.tx.clone();
+            let wake = self.wake_flag.clone();
+            let handler = TypedEventHandler::new(
+                move |_sender: windows::core::Ref<SystemMediaTransportControls>,
+                      args: windows::core::Ref<
+                    SystemMediaTransportControlsButtonPressedEventArgs,
+                >| {
+                    if let Some(ev) = args.as_ref() {
+                        if let Ok(btn) = ev.Button() {
+                            let cmd = match btn {
+                                SystemMediaTransportControlsButton::Play => {
+                                    Some(MediaKeyCommand::Play)
+                                }
+                                SystemMediaTransportControlsButton::Pause => {
+                                    Some(MediaKeyCommand::Pause)
+                                }
+                                SystemMediaTransportControlsButton::Stop => {
+                                    Some(MediaKeyCommand::Stop)
+                                }
+                                SystemMediaTransportControlsButton::Next => {
+                                    Some(MediaKeyCommand::Next)
+                                }
+                                SystemMediaTransportControlsButton::Previous => {
+                                    Some(MediaKeyCommand::Previous)
+                                }
+                                _ => None,
+                            };
+                            if let Some(c) = cmd {
+                                if tx.send(c).is_ok() {
+                                    wake.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            if let Ok(tok) = smtc.ButtonPressed(&handler) {
+                self.token = Some(tok);
+            }
+            self.smtc = Some(smtc);
+        }
+
+        pub fn update_status(&mut self, is_loaded: bool, is_playing: bool) {
+            if self.smtc.is_none() {
+                self.try_attach();
+            }
+            let Some(ref smtc) = self.smtc else { return };
+            let status = if !is_loaded {
+                MediaPlaybackStatus::Stopped
+            } else if is_playing {
+                MediaPlaybackStatus::Playing
+            } else {
+                MediaPlaybackStatus::Paused
+            };
+            if self.last_status != Some(status.0) {
+                let _ = smtc.SetPlaybackStatus(status);
+                self.last_status = Some(status.0);
+            }
+        }
+
+        pub fn update_metadata(
+            &mut self,
+            title: &str,
+            artist: &str,
+            album: &str,
+            cover_bytes: Option<&[u8]>,
+        ) {
+            if self.smtc.is_none() {
+                self.try_attach();
+            }
+            let Some(ref smtc) = self.smtc else { return };
+            let has_cover = cover_bytes.map(|b| b.len()).unwrap_or(0);
+            let key = format!("{title}\0{artist}\0{album}\0{has_cover}");
+            if key == self.last_meta_key {
+                return;
+            }
+            self.last_meta_key = key;
+
+            let Ok(updater) = smtc.DisplayUpdater() else {
+                return;
+            };
+            let _ = updater.SetType(MediaPlaybackType::Music);
+            if let Ok(props) = updater.MusicProperties() {
+                let _ = props.SetTitle(&HSTRING::from(title));
+                let _ = props.SetArtist(&HSTRING::from(artist));
+                let _ = props.SetAlbumTitle(&HSTRING::from(album));
+            }
+            if let Some(bytes) = cover_bytes {
+                if !bytes.is_empty() {
+                    if let Ok(stream) = InMemoryRandomAccessStream::new() {
+                        if let Ok(writer) = DataWriter::CreateDataWriter(&stream) {
+                            if writer.WriteBytes(bytes).is_ok() {
+                                if let Ok(op) = writer.StoreAsync() {
+                                    let _ = op.join();
+                                }
+                                if let Ok(fl) = writer.FlushAsync() {
+                                    let _ = fl.join();
+                                }
+                                let _ = writer.DetachStream();
+                                let _ = stream.Seek(0);
+                                if let Ok(thumb) =
+                                    RandomAccessStreamReference::CreateFromStream(&stream)
+                                {
+                                    let _ = updater.SetThumbnail(&thumb);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let _ = updater.SetThumbnail(None);
+            }
+            let _ = updater.Update();
+        }
+    }
+
+    impl Drop for SmtcBridge {
+        fn drop(&mut self) {
+            if let Some(ref smtc) = self.smtc {
+                if let Some(tok) = self.token.take() {
+                    let _ = smtc.RemoveButtonPressed(tok);
+                }
+                let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed);
+                let _ = smtc.SetIsEnabled(false);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn _unused_rect_ref(_: RECT) {}
+}
+
+#[cfg(target_os = "windows")]
+pub use win::{
+    SingleInstanceGuard, SmtcBridge, is_window_rect_visible, restore_and_focus_window,
+    try_acquire_single_instance,
+};
+
+#[cfg(not(target_os = "windows"))]
+mod fallback {
+    use super::{IpcEvent, MediaKeyCommand};
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, mpsc};
+
+    pub struct SingleInstanceGuard {
+        pub rx: mpsc::Receiver<IpcEvent>,
+        pub wake_flag: Arc<AtomicBool>,
+    }
+
+    pub fn try_acquire_single_instance(
+        _forward_paths: &[PathBuf],
+    ) -> Result<Option<SingleInstanceGuard>, ()> {
+        let (_tx, rx) = mpsc::channel();
+        Ok(Some(SingleInstanceGuard {
+            rx,
+            wake_flag: Arc::new(AtomicBool::new(false)),
+        }))
+    }
+
+    pub fn restore_and_focus_window() {}
+
+    pub fn is_window_rect_visible(_x: f32, _y: f32, _w: f32, _h: f32) -> bool {
+        true
+    }
+
+    pub struct SmtcBridge {
+        pub rx: mpsc::Receiver<MediaKeyCommand>,
+        pub wake_flag: Arc<AtomicBool>,
+    }
+
+    impl SmtcBridge {
+        pub fn new() -> Self {
+            let (_tx, rx) = mpsc::channel();
+            Self {
+                rx,
+                wake_flag: Arc::new(AtomicBool::new(false)),
+            }
+        }
+        #[allow(dead_code)]
+        pub fn is_attached(&self) -> bool {
+            false
+        }
+        pub fn try_attach(&mut self) {}
+        pub fn update_status(&mut self, _is_loaded: bool, _is_playing: bool) {}
+        pub fn update_metadata(
+            &mut self,
+            _title: &str,
+            _artist: &str,
+            _album: &str,
+            _cover_bytes: Option<&[u8]>,
+        ) {
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub use fallback::{
+    SingleInstanceGuard, SmtcBridge, is_window_rect_visible, restore_and_focus_window,
+    try_acquire_single_instance,
+};

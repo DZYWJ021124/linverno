@@ -1,0 +1,447 @@
+use std::fs::File;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui_kit::RenderImage;
+use lofty::config::ParseOptions;
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::probe::Probe;
+use lofty::tag::{Accessor, ItemKey};
+use serde::{Deserialize, Serialize};
+
+pub const AUDIO_EXTS: &[&str] = &[
+    "flac", "wav", "mp3", "m4a", "alac", "aac", "ogg", "opus", "aiff", "aif", "dsf", "dff", "wma",
+];
+
+pub const PLAYLIST_EXTS: &[&str] = &["m3u", "m3u8", "cue"];
+
+pub fn is_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| AUDIO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+pub fn is_playlist_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| PLAYLIST_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrackMeta {
+    pub path: PathBuf,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub track_number: u32,
+    pub format: String,
+    pub sample_rate: u32,
+    pub bit_depth: u32,
+    pub channels: u32,
+    pub duration_secs: f32,
+    pub is_dsd: bool,
+    pub rg_gain_db: Option<f32>,
+    pub rg_peak: Option<f32>,
+    pub mtime_secs: u64,
+    pub file_size: u64,
+    #[serde(default)]
+    pub cue_start_secs: Option<f64>,
+    #[serde(default)]
+    pub cue_end_secs: Option<f64>,
+}
+
+impl TrackMeta {
+    pub fn spec_label(&self) -> String {
+        if self.is_dsd {
+            let mult = match self.sample_rate {
+                r if r >= 22_000_000 => "DSD512",
+                r if r >= 11_000_000 => "DSD256",
+                r if r >= 5_500_000 => "DSD128",
+                _ => "DSD64",
+            };
+            format!("{} · {:.1} MHz · 1-bit", mult, self.sample_rate as f64 / 1_000_000.0)
+        } else if self.sample_rate > 0 {
+            let khz = if self.sample_rate % 1000 == 0 {
+                format!("{} kHz", self.sample_rate / 1000)
+            } else {
+                format!("{:.1} kHz", self.sample_rate as f64 / 1000.0)
+            };
+            if self.bit_depth > 0 {
+                format!("{} · {} · {}-bit", self.format, khz, self.bit_depth)
+            } else {
+                format!("{} · {}", self.format, khz)
+            }
+        } else {
+            self.format.clone()
+        }
+    }
+
+    pub fn fallback_title(path: &Path) -> String {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Unknown Track")
+            .to_string()
+    }
+}
+
+pub fn file_stat(path: &Path) -> (u64, u64) {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (mtime, m.len())
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+fn parse_db_str(s: &str) -> Option<f32> {
+    let cleaned = s.trim().trim_end_matches("dB").trim_end_matches("db").trim();
+    cleaned.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_peak_str(s: &str) -> Option<f32> {
+    s.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// Reads metadata + audio properties cleanly without retaining huge cover blobs in memory.
+pub fn read_track_meta(path: &Path) -> TrackMeta {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (mtime_secs, file_size) = file_stat(path);
+
+    let mut meta = TrackMeta {
+        path: path.to_path_buf(),
+        title: TrackMeta::fallback_title(path),
+        artist: String::new(),
+        album: String::new(),
+        track_number: 0,
+        format: ext.to_ascii_uppercase(),
+        sample_rate: 0,
+        bit_depth: 0,
+        channels: 2,
+        duration_secs: 0.0,
+        is_dsd: ext == "dsf" || ext == "dff",
+        rg_gain_db: None,
+        rg_peak: None,
+        mtime_secs,
+        file_size,
+        cue_start_secs: None,
+        cue_end_secs: None,
+    };
+
+    if meta.is_dsd {
+        if let Some((rate, ch, dur)) = probe_dsd_header(path, ext == "dsf") {
+            meta.sample_rate = rate;
+            meta.channels = ch;
+            meta.bit_depth = 1;
+            meta.duration_secs = dur;
+        }
+        if ext == "dsf" {
+            read_dsf_id3_meta(path, &mut meta);
+        }
+        return meta;
+    }
+
+    // Read metadata via lofty (skipping picture decoding during library scan for instant load)
+    let opts = ParseOptions::new().read_cover_art(false);
+    if let Ok(probe) = Probe::open(path) {
+        if let Ok(probe) = probe.guess_file_type() {
+            if let Ok(tagged) = probe.options(opts).read() {
+                let props = tagged.properties();
+                if let Some(sr) = props.sample_rate() {
+                    meta.sample_rate = sr;
+                }
+                if let Some(bd) = props.bit_depth() {
+                    meta.bit_depth = bd as u32;
+                }
+                if let Some(ch) = props.channels() {
+                    meta.channels = ch as u32;
+                }
+                let dur = props.duration().as_secs_f32();
+                if dur > 0.0 {
+                    meta.duration_secs = dur;
+                }
+
+                // Check all tags (primary first, then fallback tags e.g. WAV LIST/INFO + ID3v2)
+                let mut tags: Vec<&lofty::tag::Tag> = Vec::new();
+                if let Some(p) = tagged.primary_tag() {
+                    tags.push(p);
+                }
+                for t in tagged.tags() {
+                    if !tags.iter().any(|existing| std::ptr::eq(*existing, t)) {
+                        tags.push(t);
+                    }
+                }
+                for tag in tags {
+                    if meta.title == TrackMeta::fallback_title(path) {
+                        if let Some(t) = tag.title() {
+                            let s = t.trim();
+                            if !s.is_empty() {
+                                meta.title = s.to_string();
+                            }
+                        }
+                    }
+                    if meta.artist.is_empty() {
+                        if let Some(a) = tag.artist() {
+                            let s = a.trim();
+                            if !s.is_empty() {
+                                meta.artist = s.to_string();
+                            }
+                        }
+                    }
+                    if meta.album.is_empty() {
+                        if let Some(al) = tag.album() {
+                            let s = al.trim();
+                            if !s.is_empty() {
+                                meta.album = s.to_string();
+                            }
+                        }
+                    }
+                    if meta.track_number == 0 {
+                        if let Some(tr) = tag.track() {
+                            meta.track_number = tr;
+                        }
+                    }
+                    if meta.rg_gain_db.is_none() {
+                        if let Some(v) = tag.get_string(ItemKey::ReplayGainTrackGain) {
+                            meta.rg_gain_db = parse_db_str(v);
+                        }
+                    }
+                    if meta.rg_peak.is_none() {
+                        if let Some(v) = tag.get_string(ItemKey::ReplayGainTrackPeak) {
+                            meta.rg_peak = parse_peak_str(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Refine format label for M4A (ALAC vs AAC)
+    if ext == "m4a" && meta.bit_depth >= 16 {
+        meta.format = "ALAC".to_string();
+    }
+
+    meta
+}
+
+/// Extracts embedded album cover art for the currently playing track:
+/// - Downscaled 256×256 BGRA `RenderImage` for GPUI (~256 KB RAM, renders immediately on frame 1)
+/// - Compact PNG-encoded thumbnail bytes for Windows SMTC media flyout (reuses the same decode!)
+pub fn read_cover_art(path: &Path) -> Option<(Arc<RenderImage>, Vec<u8>)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let raw_bytes: Vec<u8> = if ext == "dsf" {
+        extract_dsf_cover_bytes(path)?
+    } else {
+        let probe = Probe::open(path).ok()?.guess_file_type().ok()?;
+        let tagged = probe
+            .options(ParseOptions::new().read_cover_art(true))
+            .read()
+            .ok()?;
+        let pic = tagged
+            .primary_tag()
+            .and_then(|t| t.pictures().first())
+            .or_else(|| tagged.tags().iter().find_map(|t| t.pictures().first()))?;
+        pic.data().to_vec()
+    };
+
+    if raw_bytes.is_empty() {
+        return None;
+    }
+
+    let dyn_img = image::load_from_memory(&raw_bytes).ok()?;
+    let thumb = if dyn_img.width() > 256 || dyn_img.height() > 256 {
+        dyn_img.resize_to_fill(256, 256, image::imageops::FilterType::Triangle)
+    } else {
+        dyn_img
+    };
+
+    // Encode a compact 256×256 PNG for SMTC (avoids handing multi-MB raw embeds to WinRT)
+    let mut smtc_bytes = Vec::new();
+    let _ = thumb.write_to(&mut Cursor::new(&mut smtc_bytes), image::ImageFormat::Png);
+
+    let mut bgra = thumb.to_rgba8();
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+
+    let render_img = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
+    Some((
+        render_img,
+        if smtc_bytes.is_empty() {
+            raw_bytes
+        } else {
+            smtc_bytes
+        },
+    ))
+}
+
+/// Probes DSF or DFF container header for (dsd_rate, channels, duration_secs).
+pub fn probe_dsd_header(path: &Path, is_dsf: bool) -> Option<(u32, u32, f32)> {
+    let mut f = File::open(path).ok()?;
+    if is_dsf {
+        let mut hdr = [0u8; 80];
+        f.read_exact(&mut hdr).ok()?;
+        if &hdr[0..4] != b"DSD " || &hdr[28..32] != b"fmt " {
+            return None;
+        }
+        let channels = u32::from_le_bytes(hdr[52..56].try_into().ok()?);
+        let rate = u32::from_le_bytes(hdr[56..60].try_into().ok()?);
+        let sample_count = u64::from_le_bytes(hdr[64..72].try_into().ok()?);
+        let dur = if rate > 0 {
+            sample_count as f32 / rate as f32
+        } else {
+            0.0
+        };
+        Some((rate, channels.max(1), dur))
+    } else {
+        // DSDIFF (FRM8)
+        let mut hdr = [0u8; 16];
+        f.read_exact(&mut hdr).ok()?;
+        if &hdr[0..4] != b"FRM8" || &hdr[12..16] != b"DSD " {
+            return None;
+        }
+        let mut rate = 2_822_400_u32;
+        let mut channels = 2_u32;
+        let mut dsd_bytes = 0_u64;
+        let file_len = f.metadata().ok()?.len();
+        while f.stream_position().ok()? + 12 <= file_len {
+            let mut ch = [0u8; 12];
+            if f.read_exact(&mut ch).is_err() {
+                break;
+            }
+            let id = &ch[0..4];
+            let sz = u64::from_be_bytes(ch[4..12].try_into().ok()?);
+            let pos = f.stream_position().ok()?;
+            if id == b"PROP" && sz >= 4 {
+                let mut ptype = [0u8; 4];
+                let _ = f.read_exact(&mut ptype);
+                let end = pos + sz;
+                while f.stream_position().ok()? + 12 <= end {
+                    let mut sub = [0u8; 12];
+                    if f.read_exact(&mut sub).is_err() {
+                        break;
+                    }
+                    let sid = &sub[0..4];
+                    let ssz = u64::from_be_bytes(sub[4..12].try_into().ok()?);
+                    let spos = f.stream_position().ok()?;
+                    if sid == b"FS  " && ssz >= 4 {
+                        let mut b = [0u8; 4];
+                        if f.read_exact(&mut b).is_ok() {
+                            rate = u32::from_be_bytes(b);
+                        }
+                    } else if sid == b"CHNL" && ssz >= 2 {
+                        let mut b = [0u8; 2];
+                        if f.read_exact(&mut b).is_ok() {
+                            channels = u16::from_be_bytes(b) as u32;
+                        }
+                    }
+                    let _ = f.seek(SeekFrom::Start(spos + ssz + (ssz & 1)));
+                }
+                let _ = f.seek(SeekFrom::Start(end + (sz & 1)));
+            } else if id == b"DSD " {
+                dsd_bytes = sz;
+                break;
+            } else {
+                let _ = f.seek(SeekFrom::Start(pos + sz + (sz & 1)));
+            }
+        }
+        let samples_per_ch = if channels > 0 {
+            (dsd_bytes / channels as u64) * 8
+        } else {
+            0
+        };
+        let dur = if rate > 0 {
+            samples_per_ch as f32 / rate as f32
+        } else {
+            0.0
+        };
+        Some((rate, channels.max(1), dur))
+    }
+}
+
+fn read_dsf_id3_meta(path: &Path, meta: &mut TrackMeta) {
+    let Ok(mut f) = File::open(path) else { return };
+    let mut hdr = [0u8; 28];
+    if f.read_exact(&mut hdr).is_err() || &hdr[0..4] != b"DSD " {
+        return;
+    }
+    let meta_ptr = u64::from_le_bytes(hdr[20..28].try_into().unwrap_or([0; 8]));
+    if meta_ptr == 0 || f.seek(SeekFrom::Start(meta_ptr)).is_err() {
+        return;
+    }
+    let mut id3_bytes = Vec::new();
+    if f.read_to_end(&mut id3_bytes).is_err() || id3_bytes.len() < 10 || &id3_bytes[0..3] != b"ID3"
+    {
+        return;
+    }
+    if let Ok(tagged) = Probe::with_file_type(Cursor::new(id3_bytes), lofty::file::FileType::Mpeg)
+        .options(ParseOptions::new().read_cover_art(false).read_properties(false))
+        .read()
+    {
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            if let Some(t) = tag.title() {
+                if !t.trim().is_empty() {
+                    meta.title = t.trim().to_string();
+                }
+            }
+            if let Some(a) = tag.artist() {
+                if !a.trim().is_empty() {
+                    meta.artist = a.trim().to_string();
+                }
+            }
+            if let Some(al) = tag.album() {
+                if !al.trim().is_empty() {
+                    meta.album = al.trim().to_string();
+                }
+            }
+            if let Some(tr) = tag.track() {
+                meta.track_number = tr;
+            }
+        }
+    }
+}
+
+fn extract_dsf_cover_bytes(path: &Path) -> Option<Vec<u8>> {
+    let mut f = File::open(path).ok()?;
+    let mut hdr = [0u8; 28];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"DSD " {
+        return None;
+    }
+    let meta_ptr = u64::from_le_bytes(hdr[20..28].try_into().ok()?);
+    if meta_ptr == 0 {
+        return None;
+    }
+    f.seek(SeekFrom::Start(meta_ptr)).ok()?;
+    let mut id3_bytes = Vec::new();
+    f.read_to_end(&mut id3_bytes).ok()?;
+    if id3_bytes.len() < 10 || &id3_bytes[0..3] != b"ID3" {
+        return None;
+    }
+    let tagged = Probe::with_file_type(Cursor::new(id3_bytes), lofty::file::FileType::Mpeg)
+        .options(ParseOptions::new().read_cover_art(true).read_properties(false))
+        .read()
+        .ok()?;
+    tagged
+        .primary_tag()
+        .and_then(|t| t.pictures().first())
+        .or_else(|| tagged.tags().iter().find_map(|t| t.pictures().first()))
+        .map(|p| p.data().to_vec())
+}

@@ -207,33 +207,101 @@ fn lerp_hsla_s(a: Hsla, b: Hsla, t: f32) -> Hsla {
     .into()
 }
 
-/// Samples the maximum peak dB and hold status across the `[u0, u1]` normalized band span so
-/// narrow explosive harmonics always lift their discrete peak node to full height.
-#[inline]
-fn sample_max_peak_node(
-    peak: &[f32; BAND_N],
-    peak_hold: &[f32; BAND_N],
-    u0: f32,
-    u1: f32,
-    db_floor: f32,
-) -> (f32, bool) {
-    let max_idx = BAND_N - 1;
-    let i0 = ((u0.clamp(0.0, 1.0) * max_idx as f32).floor() as usize).min(max_idx);
-    let i1 = ((u1.clamp(0.0, 1.0) * max_idx as f32).ceil() as usize).min(max_idx);
-    let mut best_db = db_floor;
-    let mut best_hold = false;
-    for i in i0..=i1.max(i0) {
-        if peak[i] > best_db {
-            best_db = peak[i];
-            best_hold = peak_hold[i] > 0.001;
-        }
-    }
-    (best_db, best_hold)
+/// Exact integer physical-pixel horizontal grid for spectrum bars & peak-hold caps.
+/// Every bar has identical physical width `bw_phys` and identical physical gap `gap_phys`
+/// across all DPI scales (`100%`, `125%`, `150%`, `175%`, `200%`), completely eliminating
+/// periodic subpixel rounding Moiré gaps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlignedBarLayout {
+    pub x0_phys: f32,
+    pub step_phys: f32,
+    pub bw_phys: f32,
+    pub gap_phys: f32,
+    pub used_phys: f32,
+    pub count: usize,
+    pub scale: f32,
 }
 
-/// Renders the Analyzer card spectrum as a razor-sharp continuous polyline (preserving every
-/// transient spike and dynamic punch) paired with integer-physical-pixel-aligned discrete
-/// peak-hold nodes that freeze cleanly on beats and accelerate downward under gravity.
+/// Computes an exact integer physical-pixel grid for a FIXED number of bars (`count`, e.g. 160)
+/// inside `[ox, ox + w]`, centered horizontally with zero subpixel drift.
+pub fn compute_fixed_count_bar_layout(
+    ox: f32,
+    w: f32,
+    scale: f32,
+    count: usize,
+) -> Option<AlignedBarLayout> {
+    if count == 0 {
+        return None;
+    }
+    let scale = if scale.is_finite() && scale > 0.25 {
+        scale
+    } else {
+        1.0
+    };
+    let total_w_phys = (w * scale).floor();
+    if total_w_phys < (count as f32 * 2.0) {
+        return None;
+    }
+    let step_phys = (total_w_phys / count as f32).floor().max(2.0);
+    let gap_phys = (step_phys * 0.24)
+        .round()
+        .max(1.0)
+        .min((step_phys - 1.0).max(1.0));
+    let bw_phys = (step_phys - gap_phys).max(1.0);
+    let used_phys = count as f32 * step_phys - gap_phys;
+    let x0_phys = (ox * scale).round() + ((total_w_phys - used_phys) * 0.5).floor();
+    Some(AlignedBarLayout {
+        x0_phys,
+        step_phys,
+        bw_phys,
+        gap_phys,
+        used_phys,
+        count,
+        scale,
+    })
+}
+
+/// Computes an edge-to-edge integer physical-pixel grid filling `[ox, ox + w]` at approximately
+/// `target_logical_pitch` logical pixels per bar (used for the full-window ambient background).
+pub fn compute_aligned_bar_layout(
+    ox: f32,
+    w: f32,
+    scale: f32,
+    target_logical_pitch: f32,
+) -> Option<AlignedBarLayout> {
+    let scale = if scale.is_finite() && scale > 0.25 {
+        scale
+    } else {
+        1.0
+    };
+    let total_w_phys = (w * scale).floor();
+    if total_w_phys < 32.0 {
+        return None;
+    }
+    let step_phys = (target_logical_pitch * scale).round().max(4.0);
+    let gap_phys = (step_phys * 0.26).round().max(1.0).min(step_phys - 2.0);
+    let bw_phys = step_phys - gap_phys;
+    let avail_phys = (total_w_phys - 2.0 * gap_phys).max(step_phys);
+    let count = ((avail_phys + gap_phys) / step_phys).floor() as usize;
+    if count < 4 {
+        return None;
+    }
+    let used_phys = count as f32 * step_phys - gap_phys;
+    let x0_phys = (ox * scale).round() + ((total_w_phys - used_phys) * 0.5).floor();
+    Some(AlignedBarLayout {
+        x0_phys,
+        step_phys,
+        bw_phys,
+        gap_phys,
+        used_phys,
+        count,
+        scale,
+    })
+}
+
+/// Renders the Analyzer card with 160 integer-physical-pixel-aligned spectrum bars (zero periodic
+/// 4-bar Moiré gap at any DPI) paired with crisp 1:1 discrete peak-hold nodes that freeze on beats
+/// and accelerate downward under gravity.
 pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl IntoElement {
     let db_floor = state.db_floor;
 
@@ -254,11 +322,20 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
 
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
-            let area_w = (w - pad_left - pad_right).max(10.0);
+            let avail_w = (w - pad_left - pad_right).max(10.0);
             let area_h = (h - pad_top - pad_bottom).max(10.0);
-            let x0 = ox + pad_left;
+            let raw_x0 = ox + pad_left;
             let y0 = oy + pad_top;
             let base_y = y0 + area_h;
+
+            // Snap the 160-bar plot box to exact integer physical pixels so bar #0 sits flush on
+            // the 20Hz left line, bar #159 sits flush on the right edge, and every single gap is identical.
+            let bar_layout = compute_fixed_count_bar_layout(raw_x0, avail_w, scale, BAND_N);
+            let (x0, area_w) = if let Some(lay) = bar_layout {
+                (lay.x0_phys / lay.scale, lay.used_phys / lay.scale)
+            } else {
+                (raw_x0, avail_w)
+            };
 
             let db_to_y = |db: f32| -> f32 {
                 let t = ((db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
@@ -272,7 +349,7 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
 
             // 1. Vertical logarithmic frequency grid + labels
             for &(f, label, major) in freq_grid() {
-                let gx = (x0 + f_to_x(f) * area_w).floor();
+                let gx = ((x0 + f_to_x(f) * area_w) * scale).floor() / scale;
                 window.paint_quad(fill(
                     Bounds::new(point(px(gx), px(y0)), size(px(1.0), px(area_h + 4.0))),
                     if major { pal.grid_major } else { pal.grid },
@@ -311,7 +388,7 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
             };
             let mut db = 0_i32;
             while (db as f32) > db_floor + 5.0 {
-                let gy = db_to_y(db as f32).floor();
+                let gy = (db_to_y(db as f32) * scale).floor() / scale;
                 window.paint_quad(fill(
                     Bounds::new(point(px(x0), px(gy)), size(px(area_w + 4.0), px(1.0))),
                     if db == 0 { pal.grid_major } else { pal.grid },
@@ -344,7 +421,7 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                 db -= db_step;
             }
             // Floor baseline
-            let gy = base_y.floor();
+            let gy = (base_y * scale).floor() / scale;
             window.paint_quad(fill(
                 Bounds::new(point(px(x0), px(gy)), size(px(area_w + 4.0), px(1.0))),
                 pal.grid_major,
@@ -371,192 +448,133 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                 cx,
             );
 
-            // 3. Build 160-point angular polyline & peak vertices spanning [x0, x0 + area_w]
-            let mut disp_pts = [(0.0_f32, 0.0_f32); BAND_N];
-            let mut peak_pts = [(0.0_f32, 0.0_f32); BAND_N];
-            let mut any_disp = false;
             let mut any_peak = false;
-            let mut max_disp_db = db_floor;
-            let denom = (BAND_N - 1) as f32;
             for i in 0..BAND_N {
-                let px_x = x0 + area_w * (i as f32 / denom);
-                let d_db = state.disp[i];
-                let p_db = state.peak[i];
-                if d_db > db_floor + 0.08 {
-                    any_disp = true;
-                }
-                if p_db > db_floor + 0.08 {
+                if state.peak[i] > db_floor + 0.1 {
                     any_peak = true;
+                    break;
                 }
-                if d_db > max_disp_db {
-                    max_disp_db = d_db;
-                }
-                disp_pts[i] = (px_x, db_to_y(d_db));
-                peak_pts[i] = (px_x, db_to_y(p_db));
             }
 
-            let max_norm = ((max_disp_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
-            let clip_bounds = Bounds::new(
-                point(px(x0 - 2.0), px(y0 - 3.0)),
-                size(px(area_w + 4.0), px(area_h + 6.0)),
-            );
+            if let Some(lay) = bar_layout {
+                let bw = lay.bw_phys / lay.scale;
+                let base_y_phys = (base_y * lay.scale).round();
+                let min_bar_h_phys = (2.0 * lay.scale).round().max(2.0);
+                let cap_h_phys = (2.0 * lay.scale).round().max(2.0);
+                let cap_h = cap_h_phys / lay.scale;
 
-            window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
-                // 4. Subtle angular veil between peak ceiling and live wave (keeps nodes separated)
+                // 3. Subtle translucent peak envelope fill between live bar tops and frozen peaks
                 if any_peak {
                     let mut env = PathBuilder::fill();
-                    env.move_to(point(px(peak_pts[0].0), px(peak_pts[0].1)));
-                    for pt in &peak_pts[1..] {
-                        env.line_to(point(px(pt.0), px(pt.1)));
+                    let cx_i = |i: usize| -> f32 {
+                        (lay.x0_phys + i as f32 * lay.step_phys + lay.bw_phys * 0.5) / lay.scale
+                    };
+                    env.move_to(point(px(x0), px(db_to_y(state.disp[0]))));
+                    for i in 0..BAND_N {
+                        env.line_to(point(px(cx_i(i)), px(db_to_y(state.disp[i]))));
                     }
-                    for pt in disp_pts.iter().rev() {
-                        env.line_to(point(px(pt.0), px(pt.1)));
+                    env.line_to(point(px(x0 + area_w), px(db_to_y(state.disp[BAND_N - 1]))));
+                    env.line_to(point(px(x0 + area_w), px(db_to_y(state.peak[BAND_N - 1]))));
+                    for i in (0..BAND_N).rev() {
+                        env.line_to(point(px(cx_i(i)), px(db_to_y(state.peak[i]))));
                     }
+                    env.line_to(point(px(x0), px(db_to_y(state.peak[0]))));
                     env.close();
                     if let Ok(path) = env.build() {
                         window.paint_path(
                             path,
-                            pal.accent.alpha(if pal.dark { 0.07 } else { 0.06 }),
+                            pal.accent.alpha(if pal.dark { 0.10 } else { 0.09 }),
                         );
                     }
                 }
 
-                // 5. Crisp angular polyline area fill (energetic glacial vertical gradient)
-                if any_disp {
-                    let mut fill_pb = PathBuilder::fill();
-                    fill_pb.move_to(point(px(x0), px(base_y)));
-                    for pt in &disp_pts {
-                        fill_pb.line_to(point(px(pt.0), px(pt.1)));
-                    }
-                    fill_pb.line_to(point(px(x0 + area_w), px(base_y)));
-                    fill_pb.close();
-                    if let Ok(path) = fill_pb.build() {
-                        let fill_top_base = if pal.dark {
-                            lerp_hsla_s(
-                                pal.accent,
-                                Hsla::from(rgb(0x9bf9ff)),
-                                ((max_norm - 0.65) / 0.35).clamp(0.0, 1.0) * 0.55,
-                            )
-                            .alpha(0.42)
-                        } else {
-                            pal.accent.alpha(0.30)
-                        };
-                        let fill_grad = linear_gradient(
-                            180.0,
-                            linear_color_stop(fill_top_base, 0.0),
-                            linear_color_stop(
-                                pal.accent_dim.alpha(if pal.dark { 0.03 } else { 0.02 }),
-                                1.0,
-                            ),
-                        );
-                        window.paint_path(path, fill_grad);
-                    }
-                }
+                // 4. 160 integer-physical-pixel-aligned spectrum bars (high visual punch, zero Moiré)
+                let top_bright = if pal.dark {
+                    Hsla::from(rgb(0xa4faff))
+                } else {
+                    pal.accent
+                };
+                let bar_bot = pal.accent_dim.alpha(if pal.dark { 0.45 } else { 0.55 });
+                let radius = if bw >= 3.0 {
+                    px((bw * 0.25).min(1.5))
+                } else {
+                    px(0.0)
+                };
 
-                // 6. Primary razor-sharp polyline: transient outer bloom + crisp punchy stroke
-                if any_disp {
-                    let mut glow_pb = PathBuilder::stroke(px(3.6)).with_style(PathStyle::Stroke(
-                        StrokeOptions {
-                            line_width: 3.6,
-                            line_cap: LineCap::Butt,
-                            line_join: LineJoin::Bevel,
-                            ..Default::default()
-                        },
-                    ));
-                    glow_pb.move_to(point(px(disp_pts[0].0), px(disp_pts[0].1)));
-                    for pt in &disp_pts[1..] {
-                        glow_pb.line_to(point(px(pt.0), px(pt.1)));
-                    }
-                    if let Ok(path) = glow_pb.build() {
-                        window.paint_path(
-                            path,
-                            pal.accent.alpha(if pal.dark { 0.24 } else { 0.14 }),
-                        );
-                    }
-                }
+                for i in 0..BAND_N {
+                    let db = state.disp[i];
+                    let by_raw = db_to_y(db);
+                    let bh_phys = ((base_y - by_raw) * lay.scale).round().max(min_bar_h_phys);
+                    let by = (base_y_phys - bh_phys) / lay.scale;
+                    let bh = bh_phys / lay.scale;
+                    let bx = (lay.x0_phys + i as f32 * lay.step_phys) / lay.scale;
 
-                let mut line_pb = PathBuilder::stroke(px(1.85)).with_style(PathStyle::Stroke(
-                    StrokeOptions {
-                        line_width: 1.85,
-                        line_cap: LineCap::Butt,
-                        line_join: LineJoin::Miter,
-                        miter_limit: 2.2,
-                    },
-                ));
-                line_pb.move_to(point(px(disp_pts[0].0), px(disp_pts[0].1)));
-                for pt in &disp_pts[1..] {
-                    line_pb.line_to(point(px(pt.0), px(pt.1)));
-                }
-                if let Ok(path) = line_pb.build() {
-                    let stroke_bg: Background = if any_disp {
-                        let hot = ((max_norm - 0.80) / 0.20).clamp(0.0, 1.0);
-                        let crest = if pal.dark {
-                            lerp_hsla_s(Hsla::from(rgb(0xd4feff)), pal.amber, hot * 0.45)
-                        } else {
-                            lerp_hsla_s(pal.accent, pal.amber, hot * 0.40)
-                        };
-                        linear_gradient(
-                            180.0,
-                            linear_color_stop(crest, 0.0),
-                            linear_color_stop(pal.accent, 0.72),
-                        )
+                    let norm_h = ((db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
+                    let bar_top = if norm_h > 0.72 && pal.dark {
+                        let t = ((norm_h - 0.72) / 0.28).clamp(0.0, 1.0);
+                        lerp_hsla_s(pal.accent, top_bright, t)
                     } else {
-                        pal.accent.alpha(if pal.dark { 0.50 } else { 0.42 }).into()
+                        pal.accent
                     };
-                    window.paint_path(path, stroke_bg);
+                    let bar_grad = linear_gradient(
+                        180.0,
+                        linear_color_stop(bar_top, 0.0),
+                        linear_color_stop(bar_bot, 1.0),
+                    );
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds::new(point(px(bx), px(by)), size(px(bw), px(bh))),
+                        corner_radii: Corners {
+                            top_left: radius,
+                            top_right: radius,
+                            bottom_right: px(0.0),
+                            bottom_left: px(0.0),
+                        },
+                        background: bar_grad,
+                        border_widths: Edges::default(),
+                        border_color: transparent_black(),
+                        border_style: BorderStyle::Solid,
+                    });
                 }
 
-                // 7. Discrete integer-physical-pixel-aligned peak-hold nodes ("节点定格 -> 重力坠落")
-                //    No connecting peak ribbon so each band's node visibly locks & drops on its own beat.
+                // 5. 160 discrete peak-hold caps aligned 1:1 over every bar ("节点定格 -> 重力坠落")
                 if any_peak {
-                    if let Some(nodes) = compute_aligned_bar_layout(x0, area_w, scale, 8.0) {
-                        let bw = nodes.bw_phys / nodes.scale;
-                        let cap_h_phys = (2.0 * nodes.scale).round().max(2.0);
-                        let cap_h = cap_h_phys / nodes.scale;
-                        let n_f = nodes.count as f32;
-                        let cool_node_dark = Hsla::from(rgb(0xe8fcff));
-
-                        for k in 0..nodes.count {
-                            let u0 = k as f32 / n_f;
-                            let u1 = (k + 1) as f32 / n_f;
-                            let (pk_db, is_holding) =
-                                sample_max_peak_node(&state.peak, &state.peak_hold, u0, u1, db_floor);
-                            if pk_db <= db_floor + 0.35 {
-                                continue;
-                            }
-                            let py = db_to_y(pk_db);
-                            if py >= base_y - 1.5 {
-                                continue;
-                            }
-                            let norm = ((pk_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
-                            let hot = ((norm - 0.78) / 0.22).clamp(0.0, 1.0);
-                            let alpha = if is_holding {
-                                if pal.dark { 0.95 } else { 0.92 }
-                            } else if pal.dark {
-                                0.68
-                            } else {
-                                0.66
-                            };
-                            let col = if pal.dark {
-                                lerp_hsla_s(cool_node_dark, pal.amber, hot).alpha(alpha)
-                            } else {
-                                pal.amber.alpha(alpha)
-                            };
-
-                            let bx = (nodes.x0_phys + k as f32 * nodes.step_phys) / nodes.scale;
-                            let py_snap = ((py * nodes.scale).round() - cap_h_phys * 0.5)
-                                .max(y0 * nodes.scale)
-                                / nodes.scale;
-                            window.paint_quad(fill(
-                                Bounds::new(point(px(bx), px(py_snap)), size(px(bw), px(cap_h))),
-                                col,
-                            ));
+                    let cool_cap_dark = Hsla::from(rgb(0xe8fcff));
+                    for i in 0..BAND_N {
+                        let pk_db = state.peak[i];
+                        if pk_db <= db_floor + 0.25 {
+                            continue;
                         }
+                        let py = db_to_y(pk_db);
+                        if py >= base_y - 2.0 {
+                            continue;
+                        }
+                        let is_holding = state.peak_hold[i] > 0.001;
+                        let norm = ((pk_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
+                        let hot = ((norm - 0.78) / 0.22).clamp(0.0, 1.0);
+                        let alpha = if is_holding {
+                            if pal.dark { 0.94 } else { 0.90 }
+                        } else if pal.dark {
+                            0.66
+                        } else {
+                            0.64
+                        };
+                        let col = if pal.dark {
+                            lerp_hsla_s(cool_cap_dark, pal.amber, hot).alpha(alpha)
+                        } else {
+                            pal.amber.alpha(alpha)
+                        };
+                        let bx = (lay.x0_phys + i as f32 * lay.step_phys) / lay.scale;
+                        let py_snap =
+                            ((py * lay.scale).round().max(y0 * lay.scale)) / lay.scale;
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(bx), px(py_snap)), size(px(bw), px(cap_h))),
+                            col,
+                        ));
                     }
                 }
-            });
+            }
 
-            // 8. Idle watermark when no track is loaded
+            // 6. Idle watermark when no track is loaded
             if !state.has_content {
                 let txt = "AWAITING SIGNAL  ·  DROP AUDIO FILES OR OPEN LIBRARY";
                 let run = TextRun {
@@ -583,7 +601,7 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                 );
             }
 
-            // 9. HOLD badge when frozen
+            // 7. HOLD badge when frozen
             if state.frozen && state.has_content {
                 let bx = x0 + 6.0;
                 let by = y0 + 6.0;
@@ -621,55 +639,6 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
     .size_full()
 }
 
-/// Exact integer physical-pixel horizontal grid for aligned bars & discrete peak-hold nodes.
-/// Every bar/node has identical physical width `bw_phys` and identical physical gap `gap_phys`
-/// across all DPI scales (`100%`, `125%`, `150%`, `175%`, `200%`), completely eliminating
-/// subpixel rounding Moiré artifacts.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AlignedBarLayout {
-    pub x0_phys: f32,
-    pub step_phys: f32,
-    pub bw_phys: f32,
-    pub gap_phys: f32,
-    pub count: usize,
-    pub scale: f32,
-}
-
-pub fn compute_aligned_bar_layout(
-    ox: f32,
-    w: f32,
-    scale: f32,
-    target_logical_pitch: f32,
-) -> Option<AlignedBarLayout> {
-    let scale = if scale.is_finite() && scale > 0.25 {
-        scale
-    } else {
-        1.0
-    };
-    let total_w_phys = (w * scale).floor();
-    if total_w_phys < 32.0 {
-        return None;
-    }
-    let step_phys = (target_logical_pitch * scale).round().max(4.0);
-    let gap_phys = (step_phys * 0.26).round().max(1.0).min(step_phys - 2.0);
-    let bw_phys = step_phys - gap_phys;
-    let avail_phys = (total_w_phys - 2.0 * gap_phys).max(step_phys);
-    let count = ((avail_phys + gap_phys) / step_phys).floor() as usize;
-    if count < 4 {
-        return None;
-    }
-    let used_phys = count as f32 * step_phys - gap_phys;
-    let x0_phys = (ox * scale).round() + ((total_w_phys - used_phys) * 0.5).floor();
-    Some(AlignedBarLayout {
-        x0_phys,
-        step_phys,
-        bw_phys,
-        gap_phys,
-        count,
-        scale,
-    })
-}
-
 #[inline]
 fn sample_band_norm(disp: &[f32; BAND_N], db_floor: f32, u: f32) -> f32 {
     let f = (u.clamp(0.0, 1.0)) * (BAND_N - 1) as f32;
@@ -680,8 +649,8 @@ fn sample_band_norm(disp: &[f32; BAND_N], db_floor: f32, u: f32) -> f32 {
     ((db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0)
 }
 
-/// Full-window ambient spectrum bars + subtle matching peak-hold caps rendered on the base window
-/// layer behind frosted cards. Every bar edge and gap snaps to exact integer physical pixels.
+/// Full-window ambient spectrum bars (live energy only, no peak-hold caps) rendered on the base
+/// window layer behind frosted cards. Every bar edge and gap snaps to exact integer physical pixels.
 pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl IntoElement {
     canvas(
         move |bounds, _window, _cx| bounds,
@@ -703,8 +672,6 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
             let base_y_phys = ((oy + h) * layout.scale).round();
             let max_h_phys = ((h * 0.78) * layout.scale).floor().max(16.0);
             let bw = layout.bw_phys / layout.scale;
-            let cap_h_phys = (1.5 * layout.scale).round().max(1.0);
-            let cap_h = cap_h_phys / layout.scale;
             let top_radius = if bw >= 3.5 { px(1.5) } else { px(0.0) };
 
             let top_alpha_max = if pal.dark { 0.30 } else { 0.24 };
@@ -715,79 +682,48 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
                 pal.accent
             };
 
-            let n_f = layout.count as f32;
             let denom = (layout.count - 1).max(1) as f32;
             for k in 0..layout.count {
                 let u = k as f32 / denom;
                 let norm = sample_band_norm(&state.disp, db_floor, u);
+                if norm <= 0.004 {
+                    continue;
+                }
+                let shaped = norm.powf(1.08);
+                let bh_phys = (shaped * max_h_phys).round().max(1.0);
                 let bx_phys = layout.x0_phys + k as f32 * layout.step_phys;
+                let by_phys = base_y_phys - bh_phys;
+
                 let bx = bx_phys / layout.scale;
+                let by = by_phys / layout.scale;
+                let bh = bh_phys / layout.scale;
 
-                if norm > 0.004 {
-                    let shaped = norm.powf(1.08);
-                    let bh_phys = (shaped * max_h_phys).round().max(1.0);
-                    let by_phys = base_y_phys - bh_phys;
+                let top_col = if norm > 0.72 && pal.dark {
+                    let t = ((norm - 0.72) / 0.28).clamp(0.0, 1.0);
+                    lerp_hsla_s(pal.accent, bright_tip, t)
+                        .alpha(top_alpha_max * (0.45 + 0.55 * norm))
+                } else {
+                    pal.accent.alpha(top_alpha_max * (0.45 + 0.55 * norm))
+                };
 
-                    let by = by_phys / layout.scale;
-                    let bh = bh_phys / layout.scale;
-
-                    let top_col = if norm > 0.72 && pal.dark {
-                        let t = ((norm - 0.72) / 0.28).clamp(0.0, 1.0);
-                        lerp_hsla_s(pal.accent, bright_tip, t)
-                            .alpha(top_alpha_max * (0.45 + 0.55 * norm))
-                    } else {
-                        pal.accent.alpha(top_alpha_max * (0.45 + 0.55 * norm))
-                    };
-
-                    let bar_grad = linear_gradient(
-                        180.0,
-                        linear_color_stop(top_col, 0.0),
-                        linear_color_stop(pal.accent_dim.alpha(bot_alpha), 1.0),
-                    );
-                    window.paint_quad(PaintQuad {
-                        bounds: Bounds::new(point(px(bx), px(by)), size(px(bw), px(bh))),
-                        corner_radii: Corners {
-                            top_left: top_radius,
-                            top_right: top_radius,
-                            bottom_right: px(0.0),
-                            bottom_left: px(0.0),
-                        },
-                        background: bar_grad,
-                        border_widths: Edges::default(),
-                        border_color: transparent_black(),
-                        border_style: BorderStyle::Solid,
-                    });
-                }
-
-                // Subtle aligned peak cap echoing the foreground hold-and-drop cadence
-                let (pk_db, is_holding) = sample_max_peak_node(
-                    &state.peak,
-                    &state.peak_hold,
-                    k as f32 / n_f,
-                    (k + 1) as f32 / n_f,
-                    db_floor,
+                let bar_grad = linear_gradient(
+                    180.0,
+                    linear_color_stop(top_col, 0.0),
+                    linear_color_stop(pal.accent_dim.alpha(bot_alpha), 1.0),
                 );
-                let pk_norm = ((pk_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
-                if pk_norm > 0.015 {
-                    let pk_h_phys = (pk_norm.powf(1.08) * max_h_phys).round().max(2.0);
-                    let py = (base_y_phys - pk_h_phys - cap_h_phys) / layout.scale;
-                    let cap_alpha = if is_holding {
-                        if pal.dark { 0.34 } else { 0.28 }
-                    } else if pal.dark {
-                        0.20
-                    } else {
-                        0.16
-                    };
-                    let cap_col = if pal.dark {
-                        bright_tip.alpha(cap_alpha)
-                    } else {
-                        pal.accent.alpha(cap_alpha)
-                    };
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(bx), px(py)), size(px(bw), px(cap_h))),
-                        cap_col,
-                    ));
-                }
+                window.paint_quad(PaintQuad {
+                    bounds: Bounds::new(point(px(bx), px(by)), size(px(bw), px(bh))),
+                    corner_radii: Corners {
+                        top_left: top_radius,
+                        top_right: top_radius,
+                        bottom_right: px(0.0),
+                        bottom_left: px(0.0),
+                    },
+                    background: bar_grad,
+                    border_widths: Edges::default(),
+                    border_color: transparent_black(),
+                    border_style: BorderStyle::Solid,
+                });
             }
         },
     )
@@ -796,15 +732,22 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
 
 #[cfg(test)]
 mod tests {
-    use super::{BAND_N, PEAK_HOLD_SECS, SpectrumState, compute_aligned_bar_layout};
+    use super::{
+        BAND_N, PEAK_HOLD_SECS, SpectrumState, compute_aligned_bar_layout,
+        compute_fixed_count_bar_layout,
+    };
 
     #[test]
-    fn aligned_bg_bars_have_zero_subpixel_drift_across_dpi_scales() {
+    fn aligned_bars_have_zero_subpixel_drift_across_dpi_scales() {
         for &scale in &[1.0_f32, 1.25, 1.5, 1.75, 2.0] {
             for &width in &[900.0_f32, 1100.0, 1440.0, 1920.0] {
-                for &pitch in &[7.0_f32, 8.0] {
-                    let lay = compute_aligned_bar_layout(0.0, width, scale, pitch)
-                        .expect("valid layout");
+                let bg_lay =
+                    compute_aligned_bar_layout(0.0, width, scale, 7.0).expect("valid bg layout");
+                let fg_lay = compute_fixed_count_bar_layout(10.0, width - 118.0, scale, BAND_N)
+                    .expect("valid 160-bar fg layout");
+                assert_eq!(fg_lay.count, BAND_N);
+
+                for lay in [bg_lay, fg_lay] {
                     assert_eq!(lay.step_phys.fract(), 0.0, "step must be integer physical px");
                     assert_eq!(lay.bw_phys.fract(), 0.0, "width must be integer physical px");
                     assert_eq!(lay.gap_phys.fract(), 0.0, "gap must be integer physical px");
@@ -836,7 +779,6 @@ mod tests {
         let locked_peak = st.peak[40];
         assert!(locked_peak > -9.0, "instant attack should snap peak high");
 
-        // Drop signal to silence: peak must stay frozen for ~PEAK_HOLD_SECS while disp falls away
         let silence = [-72.0_f32; BAND_N];
         let hold_frames = ((PEAK_HOLD_SECS * 60.0) as usize).saturating_sub(2);
         for _ in 0..hold_frames {
@@ -848,10 +790,9 @@ mod tests {
         );
         assert!(
             st.disp[40] < locked_peak - 35.0,
-            "live curve must snap briskly below locked peak to open clear visual separation"
+            "live bar must snap briskly below locked peak to open clear visual separation"
         );
 
-        // Advance past hold window and confirm gravity acceleration (each 50ms drop > previous)
         for _ in 0..5 {
             st.step(1.0 / 60.0, false, true, &silence, 0.0, false);
         }
@@ -871,7 +812,6 @@ mod tests {
             "peak drop must accelerate under gravity: drop1={drop1:.2}, drop2={drop2:.2}"
         );
 
-        // Must fully settle to 0 FPS idle once dropped to floor
         for _ in 0..180 {
             st.step(1.0 / 60.0, false, true, &silence, 0.0, false);
         }

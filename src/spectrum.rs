@@ -31,6 +31,7 @@ pub struct SpectrumState {
     pub meter_db: f32,
     pub rms: f32,
     pub clipped: bool,
+    pub clip_hold: f32,
     pub frozen: bool,
     pub has_content: bool,
     pub settled: bool,
@@ -55,6 +56,7 @@ impl SpectrumState {
             meter_db: floor,
             rms: 0.0,
             clipped: false,
+            clip_hold: 0.0,
             frozen: false,
             has_content: false,
             settled: true,
@@ -90,7 +92,15 @@ impl SpectrumState {
         let floor = self.db_floor;
         self.has_content = has_content;
         self.rms = if playing { rms } else { 0.0 };
-        self.clipped = playing && clipped;
+        if playing && clipped {
+            // Studio-standard 1.1s CLIP LED hold so transient overs are clearly visible
+            self.clip_hold = 1.1;
+        } else if !playing {
+            self.clip_hold = 0.0;
+        } else if self.clip_hold > 0.0 {
+            self.clip_hold = (self.clip_hold - dt).max(0.0);
+        }
+        self.clipped = playing && self.clip_hold > 0.0;
 
         if self.frozen && playing {
             return;

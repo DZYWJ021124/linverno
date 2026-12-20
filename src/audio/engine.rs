@@ -1752,6 +1752,7 @@ impl ActiveStream {
 
         // Apply volume + smooth 5 ms slewed loudness normalization + anti-click short fade-in
         let slew_step = 1.0 / ((self.out_rate as f32 * 0.005).max(1.0));
+        let mut out_clipped = false;
         for f in 0..n_out_frames {
             let diff = norm_gain_target - *norm_gain_cur;
             if diff.abs() <= slew_step {
@@ -1768,8 +1769,15 @@ impl ActiveStream {
             };
             let g = volume * *norm_gain_cur * fade;
             for c in 0..out_ch {
-                out_f32[f * out_ch + c] = (out_f32[f * out_ch + c] * g).clamp(-1.0, 1.0);
+                let scaled = out_f32[f * out_ch + c] * g;
+                if scaled.abs() > 0.999 {
+                    out_clipped = true;
+                }
+                out_f32[f * out_ch + c] = scaled.clamp(-1.0, 1.0);
             }
+        }
+        if out_clipped {
+            fft.mark_output_clip();
         }
 
         // Pack into target WASAPI byte format (zero-padded LSB for 24-in-32, clamped integer ranges)

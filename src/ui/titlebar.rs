@@ -670,9 +670,22 @@ impl LinvernoApp {
                                 div()
                                     .size(px(8.0))
                                     .rounded_full()
-                                    .bg(if clip_on { pal.amber } else { pal.track_bg }),
+                                    .bg(if clip_on { pal.amber } else { pal.track_bg })
+                                    .when(clip_on, |d| {
+                                        d.border_1().border_color(pal.amber.alpha(0.55))
+                                    }),
                             )
-                            .child(div().text_xs().text_color(pal.muted).child("CLIP")),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if clip_on {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if clip_on { pal.amber } else { pal.muted })
+                                    .child("CLIP"),
+                            ),
                     )
                     .child(
                         h_flex()

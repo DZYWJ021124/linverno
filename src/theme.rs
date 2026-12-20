@@ -1,7 +1,5 @@
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::{
-    App, Bounds, ContentMask, Hsla, PathBuilder, Pixels, Window, fill, point, px, rgb, rgba,
-};
+use gpui_kit::{App, Hsla, Rgba, Window, px, rgb, rgba};
 
 /// L'inverno (Vivaldi's Winter) palette:
 /// - Dark: Midnight Winter Deep Blue (冬夜深蓝) + Glacial frost cyan + Concert amber
@@ -30,6 +28,20 @@ pub struct Palette {
     pub grid_major: Hsla,
     pub wave_unplayed: Hsla,
     pub wave_unplayed_rms: Hsla,
+}
+
+#[inline]
+fn lerp_col(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let ar = a.to_rgb();
+    let br = b.to_rgb();
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: ar.r + (br.r - ar.r) * t,
+        g: ar.g + (br.g - ar.g) * t,
+        b: ar.b + (br.b - ar.b) * t,
+        a: ar.a + (br.a - ar.a) * t,
+    }
+    .into()
 }
 
 impl Palette {
@@ -92,6 +104,35 @@ impl Palette {
     pub fn for_mode(dark: bool) -> Self {
         if dark { Self::dark() } else { Self::light() }
     }
+
+    /// Smooth perceptual RGB interpolation between two palettes for live theme crossfade transitions.
+    pub fn lerp(a: Self, b: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        Self {
+            dark: if t >= 0.5 { b.dark } else { a.dark },
+            bg: lerp_col(a.bg, b.bg, t),
+            title_bar: lerp_col(a.title_bar, b.title_bar, t),
+            panel: lerp_col(a.panel, b.panel, t),
+            panel_alt: lerp_col(a.panel_alt, b.panel_alt, t),
+            btn_bg: lerp_col(a.btn_bg, b.btn_bg, t),
+            btn_hover: lerp_col(a.btn_hover, b.btn_hover, t),
+            btn_active: lerp_col(a.btn_active, b.btn_active, t),
+            btn_border: lerp_col(a.btn_border, b.btn_border, t),
+            line: lerp_col(a.line, b.line, t),
+            text: lerp_col(a.text, b.text, t),
+            muted: lerp_col(a.muted, b.muted, t),
+            accent: lerp_col(a.accent, b.accent, t),
+            accent_dim: lerp_col(a.accent_dim, b.accent_dim, t),
+            accent_soft: lerp_col(a.accent_soft, b.accent_soft, t),
+            amber: lerp_col(a.amber, b.amber, t),
+            amber_soft: lerp_col(a.amber_soft, b.amber_soft, t),
+            track_bg: lerp_col(a.track_bg, b.track_bg, t),
+            grid: lerp_col(a.grid, b.grid, t),
+            grid_major: lerp_col(a.grid_major, b.grid_major, t),
+            wave_unplayed: lerp_col(a.wave_unplayed, b.wave_unplayed, t),
+            wave_unplayed_rms: lerp_col(a.wave_unplayed_rms, b.wave_unplayed_rms, t),
+        }
+    }
 }
 
 /// Synchronizes `gpui-component` global theme tokens (PopupMenu, Popover, Slider, Input, Button)
@@ -140,169 +181,4 @@ pub fn apply_gpui_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
         c.slider_bar = pal.accent;
         c.slider_thumb = pal.accent;
     });
-}
-
-/// One active circular theme-transition wave expanding outward from the Dark/Light button.
-#[derive(Clone, Copy)]
-pub struct ThemeWave {
-    pub ox: f32,
-    pub oy: f32,
-    pub r: f32,
-    pub to_dark: bool,
-    pub progress: f32,
-}
-
-/// Ordered stack of concurrent radial theme waves (`oldest -> newest`) used to render
-/// live dual-theme spectrum, waveform, and level meter at full 60/120+ FPS on both sides
-/// of every expanding circular wavefront.
-#[derive(Clone)]
-pub struct WaveField {
-    pub base_dark: bool,
-    pub waves: Vec<ThemeWave>,
-}
-
-impl WaveField {
-    #[inline]
-    pub fn is_dark_at(&self, x: f32, y: f32) -> bool {
-        let mut dark = self.base_dark;
-        for w in &self.waves {
-            let dx = x - w.ox;
-            let dy = y - w.oy;
-            if dx * dx + dy * dy <= w.r * w.r {
-                dark = w.to_dark;
-            }
-        }
-        dark
-    }
-
-    #[inline]
-    pub fn palette_at(&self, x: f32, y: f32) -> Palette {
-        Palette::for_mode(self.is_dark_at(x, y))
-    }
-
-    /// Splits vertical segment `[y0, y1]` at `x` along every active wave circle intersection.
-    /// Emits merged `(seg_y0, seg_y1, is_dark)` slices into `out`.
-    pub fn split_vertical(&self, x: f32, y0: f32, y1: f32, out: &mut Vec<(f32, f32, bool)>) {
-        out.clear();
-        if y1 <= y0 {
-            return;
-        }
-        let mut cuts = [0.0_f32; 34];
-        let mut n = 0_usize;
-        cuts[n] = y0;
-        n += 1;
-        cuts[n] = y1;
-        n += 1;
-
-        for w in &self.waves {
-            let dx = x - w.ox;
-            let rem = w.r * w.r - dx * dx;
-            if rem > 0.0 {
-                let dy = rem.sqrt();
-                for cy in [w.oy - dy, w.oy + dy] {
-                    if cy > y0 + 0.05 && cy < y1 - 0.05 && n < cuts.len() {
-                        cuts[n] = cy;
-                        n += 1;
-                    }
-                }
-            }
-        }
-
-        let slice = &mut cuts[..n];
-        slice.sort_by(|a, b| a.total_cmp(b));
-
-        for k in 0..n - 1 {
-            let a = slice[k];
-            let b = slice[k + 1];
-            if b - a <= 0.05 {
-                continue;
-            }
-            let dark = self.is_dark_at(x, (a + b) * 0.5);
-            if let Some(last) = out.last_mut() {
-                if last.2 == dark {
-                    last.1 = b;
-                    continue;
-                }
-            }
-            out.push((a, b, dark));
-        }
-    }
-
-    /// Splits horizontal segment `[x0, x1]` at `y` along every active wave circle intersection.
-    /// Emits merged `(seg_x0, seg_x1, is_dark)` slices into `out`.
-    pub fn split_horizontal(&self, y: f32, x0: f32, x1: f32, out: &mut Vec<(f32, f32, bool)>) {
-        out.clear();
-        if x1 <= x0 {
-            return;
-        }
-        let mut cuts = [0.0_f32; 34];
-        let mut n = 0_usize;
-        cuts[n] = x0;
-        n += 1;
-        cuts[n] = x1;
-        n += 1;
-
-        for w in &self.waves {
-            let dy = y - w.oy;
-            let rem = w.r * w.r - dy * dy;
-            if rem > 0.0 {
-                let dx = rem.sqrt();
-                for cx in [w.ox - dx, w.ox + dx] {
-                    if cx > x0 + 0.05 && cx < x1 - 0.05 && n < cuts.len() {
-                        cuts[n] = cx;
-                        n += 1;
-                    }
-                }
-            }
-        }
-
-        let slice = &mut cuts[..n];
-        slice.sort_by(|a, b| a.total_cmp(b));
-
-        for k in 0..n - 1 {
-            let a = slice[k];
-            let b = slice[k + 1];
-            if b - a <= 0.05 {
-                continue;
-            }
-            let dark = self.is_dark_at((a + b) * 0.5, y);
-            if let Some(last) = out.last_mut() {
-                if last.2 == dark {
-                    last.1 = b;
-                    continue;
-                }
-            }
-            out.push((a, b, dark));
-        }
-    }
-
-    /// Paints a multi-wave circularly-split background cleanly clipped to `bounds`.
-    pub fn paint_clipped_bg(
-        &self,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        color_fn: impl Fn(Palette) -> Hsla,
-    ) {
-        let base_col = color_fn(Palette::for_mode(self.base_dark));
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            window.paint_quad(fill(bounds, base_col));
-            const SEGS: usize = 96;
-            for w in &self.waves {
-                if w.r <= 0.5 {
-                    continue;
-                }
-                let col = color_fn(Palette::for_mode(w.to_dark));
-                let mut disc = PathBuilder::fill();
-                disc.move_to(point(px(w.ox + w.r), px(w.oy)));
-                for k in 1..SEGS {
-                    let a = std::f32::consts::TAU * (k as f32) / (SEGS as f32);
-                    disc.line_to(point(px(w.ox + w.r * a.cos()), px(w.oy + w.r * a.sin())));
-                }
-                disc.close();
-                if let Ok(path) = disc.build() {
-                    window.paint_path(path, col);
-                }
-            }
-        });
-    }
 }

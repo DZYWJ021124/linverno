@@ -103,6 +103,7 @@ fn render_title_marquee(
 
                 // Subtle right-edge fade mask (and left-edge fade while actively scrolling)
                 let fade_w = 24.0_f32.min(avail_w * 0.12);
+                let fade_bg = pal.panel.alpha(0.86);
                 window.paint_quad(fill(
                     Bounds::new(
                         point(px(ox + avail_w - fade_w), px(oy)),
@@ -110,12 +111,12 @@ fn render_title_marquee(
                     ),
                     linear_gradient(
                         90.0,
-                        linear_color_stop(pal.panel.alpha(0.0), 0.0),
-                        linear_color_stop(pal.panel, 1.0),
+                        linear_color_stop(fade_bg.alpha(0.0), 0.0),
+                        linear_color_stop(fade_bg, 1.0),
                     ),
                 ));
                 if shift > 2.0 {
-                    let lf_alpha = ((shift - 2.0) / 14.0).clamp(0.0, 1.0);
+                    let lf_alpha = ((shift - 2.0) / 14.0).clamp(0.0, 1.0) * 0.86;
                     window.paint_quad(fill(
                         Bounds::new(point(px(ox), px(oy)), size(px(fade_w * 0.75), px(h))),
                         linear_gradient(
@@ -508,16 +509,12 @@ impl LinvernoApp {
                     .flex_1()
                     .min_h(px(230.0))
                     .w_full()
-                    .bg(pal.panel)
+                    .bg(pal.panel.alpha(0.82))
                     .border_1()
-                    .border_color(pal.line)
+                    .border_color(pal.line.alpha(0.85))
                     .rounded(px(6.0))
                     .p(px(8.0))
-                    .child(render_spectrum_canvas(
-                        spec_snapshot,
-                        pal,
-                        self.spec_bounds.clone(),
-                    ))
+                    .child(render_spectrum_canvas(spec_snapshot, pal))
                     .when(self.snap.device_lost, |card| {
                         card.child(
                             div()
@@ -557,9 +554,9 @@ impl LinvernoApp {
             .child(
                 v_flex()
                     .w_full()
-                    .bg(pal.panel)
+                    .bg(pal.panel.alpha(0.84))
                     .border_1()
-                    .border_color(pal.line)
+                    .border_color(pal.line.alpha(0.85))
                     .rounded(px(6.0))
                     .px(px(20.0))
                     .py(px(15.0))
@@ -803,7 +800,7 @@ impl LinvernoApp {
                                             .h(px(42.0))
                                             .w_full()
                                             .cursor_pointer()
-                                            .bg(pal.panel_alt)
+                                            .bg(pal.panel_alt.alpha(0.80))
                                             .rounded(px(4.0))
                                             .px(px(4.0))
                                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -1105,11 +1102,7 @@ impl LinvernoApp {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .child(render_level_meter(
-                                                self.spectrum.level,
-                                                pal,
-                                                self.meter_bounds.clone(),
-                                            )),
+                                            .child(render_level_meter(self.spectrum.level, pal)),
                                     ),
                             ),
                     ),

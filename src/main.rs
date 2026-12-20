@@ -32,13 +32,11 @@ use crate::audio::{AudioDeviceInfo, AudioEngine, AudioSnapshot, DsdMode, NormSou
 use crate::fonts::{FONT_UI, register_bundled_fonts};
 use crate::library::{SortMode, TrackEntry, collect_track_metas, track_key};
 use crate::shuffle::ShuffleRng;
-use crate::spectrum::SpectrumState;
+use crate::spectrum::{SpectrumState, render_window_bg_bars};
 use crate::storage::{AppSettings, load_library, load_settings, save_library, save_settings};
 use crate::tags::{TrackMeta, read_cover_art};
 use crate::theme::{Palette, apply_gpui_theme};
-use crate::transition::{
-    ActiveWave, CachedChrome, LiveAnalyzerOverlay, ThemeTransition, render_theme_transition_overlay,
-};
+use crate::transition::{ThemeTransition, render_theme_transition_overlay};
 use crate::win_integration::{
     IpcEvent, MediaKeyCommand, SingleInstanceGuard, SmtcBridge, is_window_rect_visible,
     restore_and_focus_window, try_acquire_single_instance,
@@ -160,11 +158,7 @@ pub(crate) struct LinvernoApp {
 
     // Spectrum & on-demand RAF loop
     pub(crate) spectrum: SpectrumState,
-    pub(crate) spec_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) wave_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(crate) meter_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    chrome_dark_cache: Option<CachedChrome>,
-    chrome_light_cache: Option<CachedChrome>,
     theme_anim: Option<ThemeTransition>,
     raf_running: bool,
     last_frame: Instant,
@@ -261,8 +255,6 @@ impl LinvernoApp {
                 this.synthetic_size_pending -= 1;
                 return;
             }
-            this.chrome_dark_cache = None;
-            this.chrome_light_cache = None;
             let posted = capture::post_swapchain_sync(this.dark, false);
             this.synthetic_size_pending = this.synthetic_size_pending.saturating_add(posted);
         });
@@ -270,12 +262,15 @@ impl LinvernoApp {
         let sub_visibility = cx.observe_window_visibility(window, |this, vis, win, cx| match vis {
             WindowVisibility::Hidden => {
                 this.was_hidden = true;
+                this.engine.set_fft_active(false);
             }
             WindowVisibility::Visible => {
+                this.engine.set_fft_active(true);
                 if this.was_hidden {
                     this.was_hidden = false;
                     this.schedule_swapchain_resync(40, true, win, cx);
                 }
+                this.ensure_raf(win, cx);
             }
         });
 
@@ -378,11 +373,7 @@ impl LinvernoApp {
             title_hovered: false,
             title_overflow: Rc::new(Cell::new(false)),
             spectrum: SpectrumState::new(settings.db_floor),
-            spec_bounds: Rc::new(Cell::new(None)),
             wave_bounds: Rc::new(Cell::new(None)),
-            meter_bounds: Rc::new(Cell::new(None)),
-            chrome_dark_cache: None,
-            chrome_light_cache: None,
             theme_anim: None,
             raf_running: false,
             last_frame: now,
@@ -627,15 +618,11 @@ impl LinvernoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.chrome_dark_cache = None;
-        self.chrome_light_cache = None;
         cx.spawn_in(window, async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(delay_ms))
                 .await;
             let _ = weak.update_in(cx, |this, win, cx| {
-                this.chrome_dark_cache = None;
-                this.chrome_light_cache = None;
                 apply_gpui_theme(this.dark, Some(win), cx);
                 let posted = capture::post_swapchain_sync(this.dark, force_recreate);
                 this.synthetic_size_pending = this.synthetic_size_pending.saturating_add(posted);
@@ -884,7 +871,7 @@ impl LinvernoApp {
             || self.snap.wave_scanning
             || self.snap.norm_source == NormSource::Scanning
             || marquee_active
-            || (self.page == Page::Analyzer && !self.spectrum.settled)
+            || (!self.was_hidden && !self.spectrum.settled)
     }
 
     pub(crate) fn ensure_raf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -986,7 +973,7 @@ impl LinvernoApp {
         }
 
         let has_content = self.snap.is_loaded || self.current_seq.is_some();
-        if self.page == Page::Analyzer {
+        if !self.was_hidden {
             self.spectrum.step(
                 dt,
                 self.snap.is_playing,
@@ -998,15 +985,10 @@ impl LinvernoApp {
         }
 
         let wave_updated = self.snap.waveform_version != prev_wave_ver;
-        let vp = window.viewport_size();
-        let vp_w: f32 = vp.width.into();
-        let vp_h: f32 = vp.height.into();
 
-        let mut finished_img: Option<Arc<RenderImage>> = None;
         let mut finished_dark: Option<bool> = None;
         let anim_active = if let Some(anim) = self.theme_anim.as_mut() {
-            if let Some(final_dark) = anim.step(dt, vp_w, vp_h, window) {
-                finished_img = anim.cur_img.take();
+            if let Some(final_dark) = anim.step(dt) {
                 finished_dark = Some(final_dark);
                 self.theme_anim = None;
                 false
@@ -1016,9 +998,6 @@ impl LinvernoApp {
         } else {
             false
         };
-        if let Some(img) = finished_img {
-            let _ = window.drop_image(img);
-        }
         if let Some(final_dark) = finished_dark {
             self.dark = final_dark;
             apply_gpui_theme(self.dark, Some(window), cx);
@@ -1748,99 +1727,18 @@ impl LinvernoApp {
     ) {
         let vp = window.viewport_size();
         let vp_w: f32 = vp.width.into();
-        let vp_h: f32 = vp.height.into();
         let center = origin.unwrap_or_else(|| point(px((vp_w - 156.0).max(80.0)), px(17.0)));
+        let from_pal = self
+            .theme_anim
+            .as_ref()
+            .map(|a| a.current_palette())
+            .unwrap_or_else(|| Palette::for_mode(self.dark));
 
-        if let Some(anim) = self.theme_anim.as_mut() {
-            let new_dark = !self.dark;
-            let other_cache = if self.dark {
-                &self.chrome_dark_cache
-            } else {
-                &self.chrome_light_cache
-            };
-            let has_valid_other = other_cache
-                .as_ref()
-                .map(|c| c.matches(vp_w, vp_h, self.page, self.current_seq))
-                .unwrap_or(false);
-
-            if has_valid_other && anim.waves.len() < 6 {
-                let cache = other_cache.as_ref().unwrap().clone();
-                self.dark = new_dark;
-                apply_gpui_theme(new_dark, Some(window), cx);
-                capture::sync_dwm_dark_mode(new_dark);
-                anim.live_dark = new_dark;
-                anim.snap_w = cache.snap_w;
-                anim.snap_h = cache.snap_h;
-                anim.work_pixels = cache.pixels;
-                for w in &mut anim.waves {
-                    w.expanding = true;
-                }
-                anim.waves.push(ActiveWave {
-                    origin: center,
-                    progress: 0.0,
-                    expanding: true,
-                    to_dark: new_dark,
-                    prev_r_px: 0.0,
-                    cur_r_px: 0.0,
-                    r_logical: 0.0,
-                });
-                anim.rebuild_full_alpha(vp_w, vp_h, window);
-            } else if anim.waves.len() == 1 {
-                self.dark = new_dark;
-                anim.waves[0].expanding = self.dark == anim.waves[0].to_dark;
-            }
-            self.persist_settings();
-            self.ensure_raf(window, cx);
-            cx.notify();
-            return;
-        }
-
-        let base_dark = self.dark;
-        let reveal_dark = !base_dark;
-
-        let (snap_w, snap_h, work_pixels, cur_img) = match capture::capture_client_bgra() {
-            Some((w, h, px_buf)) => {
-                let cache = CachedChrome {
-                    snap_w: w,
-                    snap_h: h,
-                    vp_w: vp_w.round() as i32,
-                    vp_h: vp_h.round() as i32,
-                    page: self.page,
-                    track_seq: self.current_seq,
-                    pixels: px_buf.clone(),
-                };
-                if base_dark {
-                    self.chrome_dark_cache = Some(cache);
-                } else {
-                    self.chrome_light_cache = Some(cache);
-                }
-                let img = ThemeTransition::make_render_image(w, h, &px_buf);
-                (w, h, px_buf, img)
-            }
-            None => (0, 0, Vec::new(), None),
-        };
-
-        self.dark = reveal_dark;
-        apply_gpui_theme(reveal_dark, Some(window), cx);
-        capture::sync_dwm_dark_mode(reveal_dark);
-        self.theme_anim = Some(ThemeTransition {
-            base_dark,
-            live_dark: reveal_dark,
-            waves: vec![ActiveWave {
-                origin: center,
-                progress: 0.0,
-                expanding: true,
-                to_dark: reveal_dark,
-                prev_r_px: 0.0,
-                cur_r_px: 0.0,
-                r_logical: 0.0,
-            }],
-            duration_secs: 0.48,
-            snap_w,
-            snap_h,
-            work_pixels,
-            cur_img,
-        });
+        let new_dark = !self.dark;
+        self.dark = new_dark;
+        apply_gpui_theme(new_dark, Some(window), cx);
+        capture::sync_dwm_dark_mode(new_dark);
+        self.theme_anim = Some(ThemeTransition::start(from_pal, new_dark, center));
         self.persist_settings();
         self.ensure_raf(window, cx);
         cx.notify();
@@ -1897,7 +1795,6 @@ impl LinvernoApp {
                 "f" => {
                     if self.page != Page::Library {
                         self.page = Page::Library;
-                        self.engine.set_fft_active(false);
                     }
                     let fh = self.search_input.focus_handle(cx);
                     window.focus(&fh, cx);
@@ -2043,7 +1940,6 @@ impl LinvernoApp {
             }
             "1" => {
                 self.page = Page::Analyzer;
-                self.engine.set_fft_active(true);
                 self.spectrum.settled = false;
                 window.focus(&self.focus_handle, cx);
                 self.ensure_raf(window, cx);
@@ -2051,7 +1947,6 @@ impl LinvernoApp {
             }
             "2" => {
                 self.page = Page::Library;
-                self.engine.set_fft_active(false);
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
@@ -2094,55 +1989,32 @@ impl Render for LinvernoApp {
             self.ensure_raf(window, cx);
         }
 
-        let (pal, theme_overlay) = if let Some(anim) = self.theme_anim.as_ref() {
-            let live_pal = Palette::for_mode(anim.live_dark);
-            let field = anim.wave_field();
-            let live_analyzer = if self.page == Page::Analyzer {
-                let cur = self.current_track();
-                let dur = if self.snap.duration_secs > 0.0 {
-                    self.snap.duration_secs
-                } else {
-                    cur.map(|t| t.meta.duration_secs).unwrap_or(0.0)
-                };
-                let progress = if dur > 0.0 {
-                    (self.snap.position_secs / dur).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                Some(LiveAnalyzerOverlay {
-                    spec: Arc::new(self.spectrum.clone()),
-                    wave: self.snap.waveform.clone(),
-                    progress,
-                    has_track: cur.is_some(),
-                    level: self.spectrum.level,
-                    spec_bounds: self.spec_bounds.clone(),
-                    wave_bounds: self.wave_bounds.clone(),
-                    meter_bounds: self.meter_bounds.clone(),
-                })
-            } else {
-                None
-            };
-
+        let (pal, theme_overlay) = if let Some(anim) = self.theme_anim {
             (
-                live_pal,
-                Some(render_theme_transition_overlay(
-                    field,
-                    anim.cur_img.clone(),
-                    live_analyzer,
-                )),
+                anim.current_palette(),
+                Some(render_theme_transition_overlay(anim)),
             )
         } else {
             (Palette::for_mode(self.dark), None)
         };
 
+        let bg_spec = Arc::new(self.spectrum.clone());
+
         div()
             .relative()
             .size_full()
+            .bg(pal.bg)
             .font_family(FONT_UI)
             .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(render_window_bg_bars(bg_spec, pal)),
+            )
+            .child(
                 v_flex()
+                    .relative()
                     .size_full()
-                    .bg(pal.bg)
                     .text_color(pal.text)
                     .track_focus(&self.focus_handle)
                     .capture_key_down(cx.listener(Self::on_capture_key_down))
@@ -2162,6 +2034,7 @@ impl Render for LinvernoApp {
                             .w_full()
                             .px(px(20.0))
                             .py(px(7.0))
+                            .bg(pal.bg.alpha(if pal.dark { 0.52 } else { 0.48 }))
                             .border_t_1()
                             .border_color(pal.line.alpha(0.5))
                             .justify_between()

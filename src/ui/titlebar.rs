@@ -434,7 +434,7 @@ impl LinvernoApp {
             .w_full()
             .h(px(34.0))
             .pl(px(10.0))
-            .bg(pal.title_bar)
+            .bg(pal.title_bar.alpha(if pal.dark { 0.88 } else { 0.86 }))
             .border_b_1()
             .border_color(pal.line.alpha(0.65))
             .items_center()
@@ -597,7 +597,6 @@ impl LinvernoApp {
                 })
                 .on_click(cx.listener(move |this, _, win, cx| {
                     this.page = target;
-                    this.engine.set_fft_active(target == Page::Analyzer);
                     win.focus(&this.focus_handle, cx);
                     if target == Page::Analyzer {
                         this.spectrum.settled = false;
@@ -612,6 +611,7 @@ impl LinvernoApp {
             .w_full()
             .px(px(22.0))
             .py(px(11.0))
+            .bg(pal.bg.alpha(if pal.dark { 0.45 } else { 0.42 }))
             .justify_between()
             .items_center()
             .border_b_1()

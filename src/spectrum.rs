@@ -1,7 +1,8 @@
 use gpui_kit::*;
 use std::sync::Arc;
 
-use crate::theme::Palette;
+use crate::theme::{Palette, lerp_color};
+use crate::ui::{lerp_f32, pal_darkness};
 
 pub const BAND_N: usize = 160;
 pub const DB_CEIL: f32 = 0.0;
@@ -239,20 +240,6 @@ fn freq_grid() -> &'static [(f32, Option<&'static str>, bool)] {
     })
 }
 
-#[inline]
-fn lerp_hsla_s(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let ar = a.to_rgb();
-    let br = b.to_rgb();
-    let t = t.clamp(0.0, 1.0);
-    Rgba {
-        r: ar.r + (br.r - ar.r) * t,
-        g: ar.g + (br.g - ar.g) * t,
-        b: ar.b + (br.b - ar.b) * t,
-        a: ar.a + (br.a - ar.a) * t,
-    }
-    .into()
-}
-
 /// Exact continuous edge-to-edge bar geometry for `count` uniform bars spanning `[x0, x0 + span_w]`.
 /// Rendered through `window.paint_path()` (gpui-fast's Slug analytical GPU subpixel coverage shader)
 /// rather than `paint_quad()` (which hard-snaps every edge to integer device pixels), yielding both
@@ -314,6 +301,7 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                 return;
             }
 
+            let d = pal_darkness(pal);
             let scale = window.scale_factor();
             let pad_top = 14.0_f32;
             let pad_right = 56.0_f32;
@@ -470,10 +458,7 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                     env.line_to(point(px(x0), px(db_to_y(state.peak[0]))));
                     env.close();
                     if let Ok(path) = env.build() {
-                        window.paint_path(
-                            path,
-                            pal.accent.alpha(if pal.dark { 0.10 } else { 0.09 }),
-                        );
+                        window.paint_path(path, pal.accent.alpha(lerp_f32(0.09, 0.10, d)));
                     }
                 }
 
@@ -489,18 +474,14 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                 if let Ok(path) = bars_pb.build() {
                     let max_norm =
                         ((max_disp_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
-                    let top_bright = if pal.dark {
-                        Hsla::from(rgb(0xa8fbff))
+                    let top_bright = lerp_color(pal.accent, rgb(0xa8fbff).into(), d);
+                    let bar_top = if max_norm > 0.65 {
+                        let t = ((max_norm - 0.65) / 0.35).clamp(0.0, 1.0) * d;
+                        lerp_color(pal.accent, top_bright, t)
                     } else {
                         pal.accent
                     };
-                    let bar_top = if max_norm > 0.65 && pal.dark {
-                        let t = ((max_norm - 0.65) / 0.35).clamp(0.0, 1.0);
-                        lerp_hsla_s(pal.accent, top_bright, t)
-                    } else {
-                        pal.accent
-                    };
-                    let bar_bot = pal.accent_dim.alpha(if pal.dark { 0.45 } else { 0.55 });
+                    let bar_bot = pal.accent_dim.alpha(lerp_f32(0.55, 0.45, d));
                     let bar_grad = linear_gradient(
                         180.0,
                         linear_color_stop(bar_top, 0.0),
@@ -533,7 +514,7 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                         let py_snap = ((py * scale).round().max(y0 * scale)) / scale;
                         let is_holding = state.peak_hold[i] > 0.001;
                         let norm = ((pk_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
-                        let is_hot = pal.dark && norm > 0.80;
+                        let is_hot = norm > 0.80;
 
                         match (is_holding, is_hot) {
                             (true, true) => {
@@ -555,35 +536,25 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                         }
                     }
 
-                    let cool_base = if pal.dark {
-                        Hsla::from(rgb(0xe8fcff))
-                    } else {
-                        pal.amber
-                    };
+                    let cool_base = lerp_color(pal.amber, rgb(0xe8fcff).into(), d);
                     if n_fc > 0 {
                         if let Ok(path) = fall_cool.build() {
-                            window.paint_path(
-                                path,
-                                cool_base.alpha(if pal.dark { 0.66 } else { 0.64 }),
-                            );
+                            window.paint_path(path, cool_base.alpha(lerp_f32(0.64, 0.66, d)));
                         }
                     }
                     if n_hc > 0 {
                         if let Ok(path) = hold_cool.build() {
-                            window.paint_path(
-                                path,
-                                cool_base.alpha(if pal.dark { 0.94 } else { 0.90 }),
-                            );
+                            window.paint_path(path, cool_base.alpha(lerp_f32(0.90, 0.94, d)));
                         }
                     }
                     if n_fh > 0 {
                         if let Ok(path) = fall_hot.build() {
-                            window.paint_path(path, pal.amber.alpha(0.74));
+                            window.paint_path(path, pal.amber.alpha(lerp_f32(0.68, 0.74, d)));
                         }
                     }
                     if n_hh > 0 {
                         if let Ok(path) = hold_hot.build() {
-                            window.paint_path(path, pal.amber.alpha(0.96));
+                            window.paint_path(path, pal.amber.alpha(lerp_f32(0.92, 0.96, d)));
                         }
                     }
                 }
@@ -726,8 +697,9 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
             halo.line_to(point(px(ox + w), px(last_hy)));
             halo.line_to(point(px(ox + w), px(base_y)));
             halo.close();
+            let d = pal_darkness(pal);
             if let Ok(halo_path) = halo.build() {
-                let halo_top_a = if pal.dark { 0.14 } else { 0.11 } * (0.40 + 0.60 * max_norm);
+                let halo_top_a = lerp_f32(0.11, 0.14, d) * (0.40 + 0.60 * max_norm);
                 let halo_grad = linear_gradient(
                     180.0,
                     linear_color_stop(pal.accent.alpha(halo_top_a), 0.0),
@@ -748,16 +720,12 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
             }
 
             if let Ok(path) = pb.build() {
-                let top_alpha_max = if pal.dark { 0.25 } else { 0.20 };
-                let bot_alpha = if pal.dark { 0.03 } else { 0.025 };
-                let bright_tip = if pal.dark {
-                    Hsla::from(rgb(0x88f4fa))
-                } else {
-                    pal.accent
-                };
-                let top_col = if max_norm > 0.70 && pal.dark {
-                    let t = ((max_norm - 0.70) / 0.30).clamp(0.0, 1.0);
-                    lerp_hsla_s(pal.accent, bright_tip, t)
+                let top_alpha_max = lerp_f32(0.20, 0.25, d);
+                let bot_alpha = lerp_f32(0.025, 0.03, d);
+                let bright_tip = lerp_color(pal.accent, rgb(0x88f4fa).into(), d);
+                let top_col = if max_norm > 0.70 {
+                    let t = ((max_norm - 0.70) / 0.30).clamp(0.0, 1.0) * d;
+                    lerp_color(pal.accent, bright_tip, t)
                         .alpha(top_alpha_max * (0.45 + 0.55 * max_norm))
                 } else {
                     pal.accent.alpha(top_alpha_max * (0.45 + 0.55 * max_norm))

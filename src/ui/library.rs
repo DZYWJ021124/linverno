@@ -15,13 +15,14 @@ use crate::library::{SortMode, TrackEntry, fmt_time};
 use crate::theme::Palette;
 use crate::ui::{
     StudioKeyTone, glacial_card_bg, glacial_card_border, glacial_card_shadows,
-    glacial_popover_shadows, studio_key,
+    glacial_popover_shadows, recessed_bay_bg, recessed_input_shadows, studio_key,
 };
 
 impl LinvernoApp {
     pub(crate) fn render_library_page(
         &self,
         pal: Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let sorted: Rc<Vec<TrackEntry>> = self.visible_entries_cache.clone();
@@ -405,13 +406,19 @@ impl LinvernoApp {
         };
         let clear_confirm = self.is_clear_confirm_active();
         let q_count = self.up_next.len();
-        let stats = if sel_count > 1 {
-            format!("{} TRACKS  ·  {} SELECTED", self.tracks.len(), sel_count)
-        } else if let Some(ref hint) = self.status_hint {
-            format!("{} TRACKS  ·  {}", self.tracks.len(), hint)
+        let track_noun = if self.tracks.len() == 1 {
+            "TRACK"
         } else {
-            format!("{} TRACKS", self.tracks.len())
+            "TRACKS"
         };
+        let stats = if sel_count > 1 {
+            format!("{} {}  ·  {} SELECTED", self.tracks.len(), track_noun, sel_count)
+        } else if let Some(ref hint) = self.status_hint {
+            format!("{} {}  ·  {}", self.tracks.len(), track_noun, hint)
+        } else {
+            format!("{} {}", self.tracks.len(), track_noun)
+        };
+        let search_focused = self.search_input.focus_handle(cx).is_focused(window);
 
         v_flex()
             .flex_1()
@@ -566,12 +573,30 @@ impl LinvernoApp {
                             ),
                     )
                     .child(
-                        div().w(px(230.0)).child(
-                            Input::new(&self.search_input)
-                                .small()
-                                .prefix(Icon::new(IconName::Search).size(px(13.0)))
-                                .cleanable(true),
-                        ),
+                        div()
+                            .w(px(236.0))
+                            .h(px(30.0))
+                            .px(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(recessed_bay_bg(pal))
+                            .shadow(recessed_input_shadows(pal, search_focused))
+                            .flex()
+                            .items_center()
+                            .child(
+                                Input::new(&self.search_input)
+                                    .appearance(false)
+                                    .small()
+                                    .prefix(
+                                        Icon::new(IconName::Search)
+                                            .size(px(13.0))
+                                            .text_color(if search_focused {
+                                                pal.accent
+                                            } else {
+                                                pal.muted
+                                            }),
+                                    )
+                                    .cleanable(true),
+                            ),
                     ),
             )
             // Glacial frosted-glass track list card
@@ -721,9 +746,7 @@ impl LinvernoApp {
                     .p(px(18.0))
                     .gap(px(8.0))
                     .bg(pal.panel)
-                    .border_1()
-                    .border_color(glacial_card_border(pal))
-                    .rounded(px(8.0))
+                    .rounded(px(10.0))
                     .shadow(glacial_popover_shadows(pal))
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(

@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -2133,29 +2134,136 @@ impl Render for LinvernoApp {
                     }))
                     .child(self.render_title_bar(pal, window, cx))
                     .child(self.render_header(pal, cx))
-                    .child(match self.page {
-                        Page::Analyzer => self.render_analyzer_page(pal, cx).into_any_element(),
-                        Page::Library => self.render_library_page(pal, cx).into_any_element(),
-                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .opacity(if self.tab_anim_active {
+                                let t = (self.tab_anim_elapsed / 0.18).clamp(0.0, 1.0);
+                                0.22 + 0.78 * ease_out_quart(t)
+                            } else {
+                                1.0
+                            })
+                            .child(match self.page {
+                                Page::Analyzer => self.render_analyzer_page(pal, cx).into_any_element(),
+                                Page::Library => {
+                                    self.render_library_page(pal, window, cx).into_any_element()
+                                }
+                            }),
+                    )
                     .child(
                         h_flex()
                             .w_full()
                             .px(px(20.0))
-                            .py(px(7.0))
+                            .py(px(6.5))
                             .bg(pal.bg.alpha(0.50))
                             .border_t_1()
                             .border_color(pal.line.alpha(0.5))
                             .justify_between()
+                            .items_center()
                             .text_xs()
                             .text_color(pal.muted)
-                            .child(match self.page {
-                                Page::Analyzer => {
-                                    "L'inverno  ·  SPACE PLAY · M MUTE · ↑/↓ VOL · CTRL+←/→ TRACK · T THEME · R RANGE · N NORM · CTRL+F SEARCH"
-                                }
-                                Page::Library => {
-                                    "L'inverno  ·  ↑/↓ SELECT · RIGHT-CLICK MENU · ENTER PLAY · DEL REMOVE · CTRL+A ALL · CTRL+F SEARCH · ESC CLEAR"
-                                }
-                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(match self.page {
+                                        Page::Analyzer => {
+                                            "SPACE PLAY  ·  ←/→ SEEK  ·  CTRL+←/→ TRACK  ·  M MUTE"
+                                        }
+                                        Page::Library => {
+                                            "↑/↓ SELECT  ·  ENTER PLAY  ·  DEL REMOVE  ·  CTRL+F SEARCH"
+                                        }
+                                    })
+                                    .child(
+                                        Popover::new("shortcuts-pop")
+                                            .anchor(Anchor::BottomLeft)
+                                            .offset(px(8.0))
+                                            .appearance(false)
+                                            .trigger(crate::ui::StudioPopoverTrigger::new(
+                                                move |is_open| {
+                                                    div()
+                                                        .id("btn-shortcuts-help")
+                                                        .cursor_pointer()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(if is_open {
+                                                            pal.accent_soft
+                                                        } else {
+                                                            pal.panel_alt.alpha(0.72)
+                                                        })
+                                                        .font_family(crate::fonts::FONT_MONO)
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(if is_open {
+                                                            pal.accent
+                                                        } else {
+                                                            pal.muted
+                                                        })
+                                                        .hover(move |s| {
+                                                            s.bg(pal.accent_soft)
+                                                                .text_color(pal.accent)
+                                                        })
+                                                        .child("?")
+                                                },
+                                            ))
+                                            .content(move |_, _, _| {
+                                                let row = |k: &'static str, desc: &'static str| {
+                                                    h_flex()
+                                                        .w_full()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .gap(px(16.0))
+                                                        .child(
+                                                            div()
+                                                                .font_family(crate::fonts::FONT_MONO)
+                                                                .text_size(px(10.5))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(pal.accent)
+                                                                .child(k),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .text_color(pal.text)
+                                                                .child(desc),
+                                                        )
+                                                };
+                                                v_flex()
+                                                    .w(px(270.0))
+                                                    .p(px(12.0))
+                                                    .gap(px(5.0))
+                                                    .bg(pal.panel)
+                                                    .rounded(px(9.0))
+                                                    .shadow(crate::ui::glacial_popover_shadows(pal))
+                                                    .child(
+                                                        div()
+                                                            .pb(px(4.0))
+                                                            .border_b_1()
+                                                            .border_color(pal.line.alpha(0.55))
+                                                            .font_family(crate::fonts::FONT_MONO)
+                                                            .text_size(px(10.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(pal.muted)
+                                                            .child("KEYBOARD SHORTCUTS"),
+                                                    )
+                                                    .child(row("SPACE", "Play / Pause"))
+                                                    .child(row("← / →", "Seek ±5 s"))
+                                                    .child(row("CTRL + ←/→", "Previous / Next track"))
+                                                    .child(row("↑ / ↓  (CTRL)", "Volume ±5%"))
+                                                    .child(row("M", "Mute / Unmute"))
+                                                    .child(row("1 / 2", "Analyzer / Library"))
+                                                    .child(row("CTRL + F", "Search Library"))
+                                                    .child(row("T", "Toggle Dark / Light"))
+                                                    .child(row("R", "Cycle Spectrum Range"))
+                                                    .child(row("N", "Toggle Loudness Norm"))
+                                            }),
+                                    ),
+                            )
                             .child(if self.snap.is_playing {
                                 if self.fps_cap == 0 {
                                     "ACTIVE · MAX FPS".to_string()

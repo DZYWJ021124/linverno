@@ -5,20 +5,11 @@ mod titlebar;
 use gpui_kit::component::Selectable;
 use gpui_kit::*;
 
-use crate::theme::Palette;
+use crate::theme::{Palette, lerp_color};
 
 #[inline]
 pub(crate) fn mix_col(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let ar = a.to_rgb();
-    let br = b.to_rgb();
-    let t = t.clamp(0.0, 1.0);
-    Rgba {
-        r: ar.r + (br.r - ar.r) * t,
-        g: ar.g + (br.g - ar.g) * t,
-        b: ar.b + (br.b - ar.b) * t,
-        a: ar.a + (br.a - ar.a) * t,
-    }
-    .into()
+    lerp_color(a, b, t)
 }
 
 #[inline]
@@ -46,11 +37,19 @@ pub(crate) fn ice_highlight_base(d: f32) -> Hsla {
     mix_col(Hsla::white(), rgb(0xdaf8ff).into(), d)
 }
 
+/// Top frosted-glass card color matching `glacial_card_bg` (used by marquee edge fade masks so
+/// scrolled titles blend seamlessly with zero visible tint seam in both Dark & Light modes).
+#[inline]
+pub(crate) fn glacial_card_top_color(pal: Palette, base_alpha: f32) -> Hsla {
+    let d = pal_darkness(pal);
+    let ice = ice_highlight_base(d);
+    mix_col(pal.panel, ice, lerp_f32(0.46, 0.06, d)).alpha((base_alpha + 0.04).min(0.95))
+}
+
 /// Translucent glacial frosted-glass card fill with subtle top-to-bottom frost sheen.
 pub(crate) fn glacial_card_bg(pal: Palette, base_alpha: f32) -> Background {
     let d = pal_darkness(pal);
-    let ice = ice_highlight_base(d);
-    let top = mix_col(pal.panel, ice, lerp_f32(0.46, 0.06, d)).alpha((base_alpha + 0.04).min(0.95));
+    let top = glacial_card_top_color(pal, base_alpha);
     let bot = mix_col(pal.panel, pal.bg, lerp_f32(0.14, 0.14, d)).alpha(base_alpha);
     linear_gradient(
         180.0,
@@ -150,6 +149,25 @@ pub(crate) fn recessed_bay_shadows(pal: Palette) -> Vec<BoxShadow> {
         BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(0.82, 0.09, d)))
             .blur_radius(px(1.5)),
     ]
+}
+
+/// Borderless recessed search-field shadows with a soft frost-cyan halo while focused.
+pub(crate) fn recessed_input_shadows(pal: Palette, focused: bool) -> Vec<BoxShadow> {
+    let mut shadows = recessed_bay_shadows(pal);
+    if focused {
+        let d = pal_darkness(pal);
+        shadows.push(
+            BoxShadow::new(px(0.0), px(0.0), pal.accent.alpha(lerp_f32(0.28, 0.42, d)))
+                .blur_radius(px(9.0))
+                .spread_radius(px(0.5)),
+        );
+        shadows.push(
+            BoxShadow::new(px(0.0), px(0.0), pal.accent.alpha(lerp_f32(0.32, 0.48, d)))
+                .blur_radius(px(1.5))
+                .inset(),
+        );
+    }
+    shadows
 }
 
 /// Protruding raised accent pill style shared by the sliding `ANALYZER / LIBRARY` tab thumb.

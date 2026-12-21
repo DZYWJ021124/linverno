@@ -16,8 +16,8 @@ use crate::spectrum::render_spectrum_canvas;
 use crate::theme::Palette;
 use crate::ui::{
     StudioKeyTone, StudioPopoverTrigger, cool_shadow_base, glacial_card_bg, glacial_card_border,
-    glacial_card_shadows, glacial_popover_shadows, lerp_f32, mix_col, pal_darkness,
-    recessed_bay_bg, recessed_bay_shadows, studio_key,
+    glacial_card_shadows, glacial_card_top_color, glacial_popover_shadows, lerp_f32, mix_col,
+    pal_darkness, recessed_bay_bg, recessed_bay_shadows, studio_key,
 };
 use crate::waveform::{render_level_meter, render_waveform_canvas};
 use crate::{LinvernoApp, PlayOrder};
@@ -108,8 +108,10 @@ fn render_title_marquee(
                 }
 
                 // Subtle right-edge fade mask (and left-edge fade while actively scrolling)
+                // Matched to `glacial_card_top_color` so scrolled titles blend seamlessly with zero seam.
                 let fade_w = 24.0_f32.min(avail_w * 0.12);
-                let fade_bg = pal.panel.alpha(0.86);
+                let fade_base = glacial_card_top_color(pal, 0.84);
+                let fade_a = fade_base.a;
                 window.paint_quad(fill(
                     Bounds::new(
                         point(px(ox + avail_w - fade_w), px(oy)),
@@ -117,18 +119,18 @@ fn render_title_marquee(
                     ),
                     linear_gradient(
                         90.0,
-                        linear_color_stop(fade_bg.alpha(0.0), 0.0),
-                        linear_color_stop(fade_bg, 1.0),
+                        linear_color_stop(fade_base.alpha(0.0), 0.0),
+                        linear_color_stop(fade_base, 1.0),
                     ),
                 ));
                 if shift > 2.0 {
-                    let lf_alpha = ((shift - 2.0) / 14.0).clamp(0.0, 1.0) * 0.86;
+                    let lf_alpha = ((shift - 2.0) / 14.0).clamp(0.0, 1.0) * fade_a;
                     window.paint_quad(fill(
                         Bounds::new(point(px(ox), px(oy)), size(px(fade_w * 0.75), px(h))),
                         linear_gradient(
                             90.0,
-                            linear_color_stop(pal.panel.alpha(lf_alpha), 0.0),
-                            linear_color_stop(pal.panel.alpha(0.0), 1.0),
+                            linear_color_stop(fade_base.alpha(lf_alpha), 0.0),
+                            linear_color_stop(fade_base.alpha(0.0), 1.0),
                         ),
                     ));
                 }
@@ -321,9 +323,7 @@ impl LinvernoApp {
                     .p(px(14.0))
                     .gap(px(7.0))
                     .bg(pal.panel)
-                    .border_1()
-                    .border_color(glacial_card_border(pal))
-                    .rounded(px(8.0))
+                    .rounded(px(9.0))
                     .shadow(glacial_popover_shadows(pal))
                     .child(
                         h_flex()
@@ -456,7 +456,7 @@ impl LinvernoApp {
         } else {
             StudioKeyTone::Accent
         };
-        let play_led_bar_col = mix_col(play_fg, Hsla::white(), lerp_f32(0.14, 0.30, d));
+        let play_led_bar_col = mix_col(play_fg, Hsla::white(), lerp_f32(0.08, 0.30, d));
 
         let cover_shadows = {
             let sh = cool_shadow_base(d);
@@ -505,18 +505,14 @@ impl LinvernoApp {
                     .object_fit(ObjectFit::Cover)
                     .into_any_element()
             } else {
-                Icon::new(if has_track {
-                    IconName::Disc3
-                } else {
-                    IconName::Snowflake
-                })
-                .size(px(30.0))
-                .text_color(if has_track {
-                    pal.accent_dim
-                } else {
-                    pal.muted.alpha(0.45)
-                })
-                .into_any_element()
+                Icon::new(IconName::Disc3)
+                    .size(px(30.0))
+                    .text_color(if has_track {
+                        pal.accent_dim
+                    } else {
+                        pal.muted.alpha(0.45)
+                    })
+                    .into_any_element()
             });
 
         v_flex()
@@ -749,9 +745,7 @@ impl LinvernoApp {
                                                                         .p(px(12.0))
                                                                         .gap(px(6.0))
                                                                         .bg(pal.panel)
-                                                                        .border_1()
-                                                                        .border_color(glacial_card_border(pal))
-                                                                        .rounded(px(8.0))
+                                                                        .rounded(px(9.0))
                                                                         .shadow(glacial_popover_shadows(pal))
                                                                         .child(
                                                                             h_flex()

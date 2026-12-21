@@ -10,34 +10,137 @@ use gpui_kit::*;
 use crate::audio::{DsdMode, NormSource, format_gain_db};
 use crate::fonts::{FONT_BRAND, FONT_MONO};
 use crate::spectrum::ClipLevel;
-use crate::theme::Palette;
+use crate::theme::{Palette, lerp_color};
 use crate::ui::{
-    glacial_card_border, glacial_popover_shadows, mix_col, recessed_bay_bg,
+    glacial_popover_shadows, lerp_f32, mix_col, pal_darkness, recessed_bay_bg,
     recessed_bay_shadows, sliding_tab_thumb_style,
 };
 use crate::{LinvernoApp, Page};
 
-#[inline]
-fn lerp_led_col(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let ar = a.to_rgb();
-    let br = b.to_rgb();
-    let t = t.clamp(0.0, 1.0);
-    Rgba {
-        r: ar.r + (br.r - ar.r) * t,
-        g: ar.g + (br.g - ar.g) * t,
-        b: ar.b + (br.b - ar.b) * t,
-        a: ar.a + (br.a - ar.a) * t,
-    }
-    .into()
+/// Custom vector brand emblem matching `assets/app.ico`:
+/// rounded frost-cyan play triangle + sculptural Cormorant Garamond italic `L` overlay.
+fn render_brand_emblem(pal: Palette) -> impl IntoElement {
+    canvas(
+        move |bounds, _window, _cx| bounds,
+        move |bounds, _, window, cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let s = w.min(h);
+            if s < 10.0 {
+                return;
+            }
+            let d = pal_darkness(pal);
+            let x0 = ox + (w - s) * 0.5;
+            let y0 = oy + (h - s) * 0.5;
+
+            // 1. Soft rounded frost-cyan play triangle (slightly shifted right for optical balance)
+            let p1 = (x0 + s * 0.24, y0 + s * 0.14);
+            let p2 = (x0 + s * 0.90, y0 + s * 0.50);
+            let p3 = (x0 + s * 0.24, y0 + s * 0.86);
+            let blend_pt = |a: (f32, f32), b: (f32, f32), t: f32| -> Point<Pixels> {
+                point(px(a.0 + (b.0 - a.0) * t), px(a.1 + (b.1 - a.1) * t))
+            };
+            let corner_t = 0.16_f32;
+            let mut tri = PathBuilder::fill();
+            tri.move_to(blend_pt(p1, p2, corner_t));
+            tri.line_to(blend_pt(p2, p1, corner_t));
+            tri.curve_to(blend_pt(p2, p3, corner_t), point(px(p2.0), px(p2.1)));
+            tri.line_to(blend_pt(p3, p2, corner_t));
+            tri.curve_to(blend_pt(p3, p1, corner_t), point(px(p3.0), px(p3.1)));
+            tri.line_to(blend_pt(p1, p3, corner_t));
+            tri.curve_to(blend_pt(p1, p2, corner_t), point(px(p1.0), px(p1.1)));
+            tri.close();
+
+            if let Ok(path) = tri.build() {
+                let top_col = lerp_color(
+                    lerp_color(pal.accent, rgb(0x3dc6d8).into(), 0.45),
+                    rgb(0x7ef2fa).into(),
+                    d,
+                );
+                let bot_col = lerp_color(
+                    lerp_color(pal.accent_dim, pal.accent, 0.35),
+                    rgb(0x288fa3).into(),
+                    d,
+                );
+                window.paint_path(
+                    path,
+                    linear_gradient(
+                        135.0,
+                        linear_color_stop(top_col, 0.0),
+                        linear_color_stop(bot_col, 1.0),
+                    ),
+                );
+            }
+
+            // 2. Sculpted Cormorant Garamond Bold Italic `L` gliding over the play triangle
+            let mut font = window.text_style().font();
+            font.family = FONT_BRAND.into();
+            font.weight = FontWeight::BOLD;
+            font.style = FontStyle::Italic;
+
+            let glyph_sz = px(s * 0.92);
+            let gx = x0 + s * 0.08;
+            let gy = y0 - s * 0.02;
+
+            // Subtle drop shadow underneath the `L` for crisp 3D separation from the cyan triangle
+            let sh_run = TextRun {
+                len: 1,
+                font: font.clone(),
+                color: lerp_color(rgb(0x092438).into(), Hsla::black(), d)
+                    .alpha(lerp_f32(0.32, 0.56, d)),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let sh_line = window
+                .text_system()
+                .shape_line("L".into(), glyph_sz, &[sh_run], None);
+            let _ = sh_line.paint(
+                point(px(gx + 0.9), px(gy + 1.1)),
+                px(s),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+
+            let fg_col = lerp_color(rgb(0xf8fcff).into(), rgb(0xedf8ff).into(), d);
+            let fg_run = TextRun {
+                len: 1,
+                font,
+                color: fg_col,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let fg_line = window
+                .text_system()
+                .shape_line("L".into(), glyph_sz, &[fg_run], None);
+            let _ = fg_line.paint(
+                point(px(gx), px(gy)),
+                px(s),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        },
+    )
+    .size(px(25.0))
+    .flex_shrink_0()
 }
 
 /// Renders a recessed 3D physical studio glass LED jewel inside a strictly fixed 14×14 px box
 /// (metallic socket bevel + domed glass lens + specular top-left highlight + soft ambient bloom
-/// when illuminated, guaranteeing 0 px layout shift across Off / Lit states).
+/// when illuminated, guaranteeing 0 px layout shift across Off / Lit states and continuous
+/// interpolation throughout Dark/Light theme sweeps).
 fn render_status_led(lit_color: Option<Hsla>, pal: Palette) -> impl IntoElement {
     canvas(
         move |bounds, _window, _cx| bounds,
         move |bounds, _, window, _cx| {
+            let d = pal_darkness(pal);
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
             let w: f32 = bounds.size.width.into();
@@ -78,7 +181,7 @@ fn render_status_led(lit_color: Option<Hsla>, pal: Palette) -> impl IntoElement 
                     cy,
                     6.8,
                     6.8,
-                    col.alpha(if pal.dark { 0.16 } else { 0.14 }).into(),
+                    col.alpha(lerp_f32(0.14, 0.16, d)).into(),
                     0.0,
                     transparent_black(),
                 );
@@ -88,48 +191,36 @@ fn render_status_led(lit_color: Option<Hsla>, pal: Palette) -> impl IntoElement 
                     cy,
                     5.5,
                     5.5,
-                    col.alpha(if pal.dark { 0.30 } else { 0.24 }).into(),
+                    col.alpha(lerp_f32(0.24, 0.30, d)).into(),
                     0.0,
                     transparent_black(),
                 );
             }
 
             // 2. Machined recessed metallic socket bezel (top shadow -> bottom catch-light)
+            let bezel_top = lerp_color(pal.muted.alpha(0.42), Hsla::black().alpha(0.74), d);
+            let bezel_bot = lerp_color(Hsla::white().alpha(0.88), pal.muted.alpha(0.42), d);
             let bezel_bg = linear_gradient(
                 180.0,
-                linear_color_stop(
-                    if pal.dark {
-                        Hsla::black().alpha(0.74)
-                    } else {
-                        pal.muted.alpha(0.42)
-                    },
-                    0.0,
-                ),
-                linear_color_stop(
-                    if pal.dark {
-                        pal.muted.alpha(0.42)
-                    } else {
-                        Hsla::white().alpha(0.88)
-                    },
-                    1.0,
-                ),
+                linear_color_stop(bezel_top, 0.0),
+                linear_color_stop(bezel_bot, 1.0),
             );
             paint_disc(window, cx, cy, 4.8, 4.8, bezel_bg, 0.0, transparent_black());
 
             // 3. 3D domed glass lens body
             if let Some(col) = lit_color {
-                let dome_hi = lerp_led_col(col, Hsla::white(), 0.42);
-                let dome_lo = lerp_led_col(col, Hsla::black(), 0.30);
+                let dome_hi = lerp_color(col, Hsla::white(), 0.42);
+                let dome_lo = lerp_color(col, Hsla::black(), 0.30);
                 let dome_bg = linear_gradient(
                     145.0,
                     linear_color_stop(dome_hi, 0.0),
                     linear_color_stop(dome_lo, 1.0),
                 );
-                let rim_col = lerp_led_col(col, Hsla::black(), 0.38).alpha(0.65);
+                let rim_col = lerp_color(col, Hsla::black(), 0.38).alpha(0.65);
                 paint_disc(window, cx, cy, 3.85, 3.85, dome_bg, 0.5, rim_col);
 
                 // Inner incandescent core shifted slightly up-left for curved-lens depth
-                let core_col = lerp_led_col(col, Hsla::white(), 0.62).alpha(0.62);
+                let core_col = lerp_color(col, Hsla::white(), 0.62).alpha(0.62);
                 paint_disc(
                     window,
                     cx - 0.55,
@@ -141,36 +232,22 @@ fn render_status_led(lit_color: Option<Hsla>, pal: Palette) -> impl IntoElement 
                     transparent_black(),
                 );
             } else {
-                let off_hi = if pal.dark {
-                    Hsla::from(rgb(0x111f31))
-                } else {
-                    Hsla::from(rgb(0xa3b7ca))
-                };
-                let off_lo = if pal.dark {
-                    Hsla::from(rgb(0x2b4566))
-                } else {
-                    Hsla::from(rgb(0xdbe6f0))
-                };
+                let off_hi = lerp_color(rgb(0xa3b7ca).into(), rgb(0x111f31).into(), d);
+                let off_lo = lerp_color(rgb(0xdbe6f0).into(), rgb(0x2b4566).into(), d);
                 let off_bg = linear_gradient(
                     150.0,
                     linear_color_stop(off_hi, 0.0),
                     linear_color_stop(off_lo, 1.0),
                 );
-                let rim_col = if pal.dark {
-                    Hsla::black().alpha(0.45)
-                } else {
-                    pal.muted.alpha(0.35)
-                };
+                let rim_col = lerp_color(pal.muted.alpha(0.35), Hsla::black().alpha(0.45), d);
                 paint_disc(window, cx, cy, 3.85, 3.85, off_bg, 0.5, rim_col);
             }
 
             // 4. Crisp specular glass reflection highlight at upper-left of the dome
             let spec_alpha = if lit_color.is_some() {
                 0.86
-            } else if pal.dark {
-                0.22
             } else {
-                0.58
+                lerp_f32(0.58, 0.22, d)
             };
             paint_disc(
                 window,
@@ -705,11 +782,7 @@ impl LinvernoApp {
                 let step = if dy > 0.0 { 2.0_f32 } else { -2.0_f32 };
                 let next = (this.volume_pct + step).clamp(0.0, 100.0);
                 if (next - this.volume_pct).abs() > 0.01 {
-                    this.volume_pct = next;
-                    this.vol_slider.update(cx, |s, cx| s.set_value(next, win, cx));
-                    this.engine.set_volume_pct(next);
-                    this.persist_settings();
-                    cx.notify();
+                    this.set_volume_with_slider(next, win, cx);
                 }
             }))
             .child(
@@ -723,9 +796,7 @@ impl LinvernoApp {
                             .p(px(12.0))
                             .gap(px(8.0))
                             .bg(pal.panel)
-                            .border_1()
-                            .border_color(glacial_card_border(pal))
-                            .rounded(px(8.0))
+                            .rounded(px(9.0))
                             .shadow(glacial_popover_shadows(pal))
                             .child(
                                 h_flex()
@@ -801,11 +872,7 @@ impl LinvernoApp {
                 h_flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(
-                        Icon::new(IconName::Snowflake)
-                            .size(px(21.0))
-                            .text_color(pal.accent),
-                    )
+                    .child(render_brand_emblem(pal))
                     .child(
                         div()
                             .font_family(FONT_BRAND)

@@ -263,6 +263,9 @@ impl LinvernoApp {
         let sub_vol = cx.subscribe(&vol_slider, |this, _, event: &SliderEvent, cx| {
             if let SliderEvent::Change(val) = event {
                 this.volume_pct = val.end().clamp(0.0, 100.0);
+                if this.volume_pct > 0.5 {
+                    this.muted_prev_vol = None;
+                }
                 this.engine.set_volume_pct(this.volume_pct);
                 this.persist_settings();
                 cx.notify();

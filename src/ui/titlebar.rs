@@ -1,20 +1,22 @@
 use std::sync::{Arc, OnceLock};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::slider::SliderState;
+use gpui_kit::base::{Slider as BaseSlider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::audio::engine::slider_to_db;
 use crate::audio::{DsdMode, NormSource, format_gain_db};
 use crate::fonts::{FONT_BRAND, FONT_MONO};
 use crate::spectrum::ClipLevel;
 use crate::theme::{Palette, lerp_color};
 use crate::ui::{
-    glacial_popover_shadows, lerp_f32, mix_col, pal_darkness, recessed_bay_bg,
+    cool_shadow_base, glacial_popover_shadows, lerp_f32, mix_col, pal_darkness, recessed_bay_bg,
     recessed_bay_shadows, sliding_tab_thumb_style,
 };
 use crate::{LinvernoApp, Page};
@@ -216,6 +218,135 @@ fn render_status_led(lit_color: Option<Hsla>, pal: Palette) -> impl IntoElement 
     )
     .size(px(14.0))
     .flex_shrink_0()
+}
+
+/// Renders a razor-sharp, studio-grade volume slider built on `gpui_kit::base` headless slider
+/// primitives: integer pixel alignment (`6px` recessed rail + `14×14px` solid sculpted knob),
+/// zero semi-transparent outer fringe blur, and no lingering gray focus ring when clicked.
+fn render_volume_slider(
+    vol_slider: &Entity<SliderState>,
+    pal: Palette,
+    disabled: bool,
+    cx: &App,
+) -> impl IntoElement {
+    let pct = vol_slider.read(cx).percentage().end.clamp(0.0, 1.0);
+    let d = pal_darkness(pal);
+    let sh = cool_shadow_base(d);
+
+    let rail_bg = mix_col(pal.track_bg, pal.line, lerp_f32(0.28, 0.14, d));
+    let rail_shadows = vec![
+        BoxShadow::new(px(0.0), px(1.0), sh.alpha(lerp_f32(0.16, 0.48, d)))
+            .blur_radius(px(1.5))
+            .inset(),
+    ];
+
+    let fill_start = if disabled {
+        pal.muted.alpha(0.35)
+    } else {
+        pal.accent_dim
+    };
+    let fill_end = if disabled {
+        pal.muted.alpha(0.45)
+    } else {
+        pal.accent
+    };
+    let fill_bg = linear_gradient(
+        90.0,
+        linear_color_stop(fill_start, 0.0),
+        linear_color_stop(fill_end, 1.0),
+    );
+
+    let knob_top = if disabled {
+        pal.muted
+    } else {
+        mix_col(pal.accent, Hsla::white(), lerp_f32(0.18, 0.28, d))
+    };
+    let knob_bot = if disabled {
+        mix_col(pal.muted, Hsla::black(), 0.12)
+    } else {
+        mix_col(pal.accent, Hsla::black(), lerp_f32(0.08, 0.04, d))
+    };
+    let knob_hover_top = mix_col(pal.accent, Hsla::white(), lerp_f32(0.28, 0.42, d));
+    let knob_hover_bot = mix_col(pal.accent, Hsla::white(), lerp_f32(0.04, 0.12, d));
+    let knob_rim = lerp_color(rgb(0xffffff).into(), rgb(0xe4f9fc).into(), d);
+    let knob_shadows = vec![
+        BoxShadow::new(px(0.0), px(1.5), sh.alpha(lerp_f32(0.26, 0.62, d))).blur_radius(px(3.5)),
+        BoxShadow::new(px(0.0), px(0.5), sh.alpha(lerp_f32(0.18, 0.45, d))).blur_radius(px(1.0)),
+    ];
+    let knob_hover_shadows = vec![
+        BoxShadow::new(px(0.0), px(1.5), sh.alpha(lerp_f32(0.28, 0.64, d))).blur_radius(px(4.0)),
+        BoxShadow::new(
+            px(0.0),
+            px(0.0),
+            pal.accent.alpha(lerp_f32(0.28, 0.42, d)),
+        )
+        .blur_radius(px(6.0)),
+    ];
+
+    BaseSlider::new(vol_slider)
+        .horizontal()
+        .disabled(disabled)
+        .accessibility_label("Output Gain")
+        .w_full()
+        .child(
+            SliderTrack::new(vol_slider)
+                .axis(Axis::Horizontal)
+                .disabled(disabled)
+                .w_full()
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .when(!disabled, |s| s.cursor_pointer())
+                .child(
+                    SliderIndicator::new(vol_slider)
+                        .relative()
+                        .w_full()
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(rail_bg)
+                        .shadow(rail_shadows)
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left_0()
+                                .w(relative(pct))
+                                .rounded(px(3.0))
+                                .bg(fill_bg),
+                        )
+                        .child(
+                            SliderThumb::new(vol_slider)
+                                .axis(Axis::Horizontal)
+                                .start(false)
+                                .disabled(disabled)
+                                .absolute()
+                                .top(px(-4.0))
+                                .left(relative(pct))
+                                .ml(px(-7.0))
+                                .size(px(14.0))
+                                .rounded(px(7.0))
+                                .bg(linear_gradient(
+                                    165.0,
+                                    linear_color_stop(knob_top, 0.0),
+                                    linear_color_stop(knob_bot, 1.0),
+                                ))
+                                .border(px(1.5))
+                                .border_color(knob_rim)
+                                .shadow(knob_shadows)
+                                .when(!disabled, |this| {
+                                    this.cursor_pointer().hover(move |s| {
+                                        s.bg(linear_gradient(
+                                            165.0,
+                                            linear_color_stop(knob_hover_top, 0.0),
+                                            linear_color_stop(knob_hover_bot, 1.0),
+                                        ))
+                                        .shadow(knob_hover_shadows.clone())
+                                    })
+                                }),
+                        ),
+                ),
+        )
 }
 
 impl LinvernoApp {
@@ -743,7 +874,19 @@ impl LinvernoApp {
                     .anchor(Anchor::TopRight)
                     .appearance(false)
                     .trigger(vol_trigger)
-                    .content(move |_, _, _| {
+                    .content(move |_, _, pop_cx| {
+                        let live_vol_text = if is_bit_perfect {
+                            "DIRECT".to_string()
+                        } else {
+                            let db = slider_to_db(vol_slider.read(pop_cx).value().end());
+                            if !db.is_finite() {
+                                "-∞ dB".to_string()
+                            } else if db.abs() < 0.05 {
+                                "0.0 dB".to_string()
+                            } else {
+                                format!("{db:.1} dB")
+                            }
+                        };
                         v_flex()
                             .w(px(210.0))
                             .p(px(12.0))
@@ -766,10 +909,10 @@ impl LinvernoApp {
                                             } else {
                                                 pal.accent
                                             })
-                                            .child(vol_text.clone()),
+                                            .child(live_vol_text),
                                     ),
                             )
-                            .child(Slider::new(&vol_slider))
+                            .child(render_volume_slider(&vol_slider, pal, is_bit_perfect, pop_cx))
                             .when(is_bit_perfect, |this| {
                                 this.child(
                                     div()

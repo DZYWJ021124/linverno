@@ -1,3 +1,5 @@
+use std::sync::{Arc, OnceLock};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
@@ -17,119 +19,70 @@ use crate::ui::{
 };
 use crate::{LinvernoApp, Page};
 
-/// Custom vector brand emblem matching `assets/app.ico`:
-/// rounded frost-cyan play triangle + sculptural Cormorant Garamond italic `L` overlay.
+static APP_ICO_BYTES: &[u8] = include_bytes!("../../assets/app.ico");
+
+/// Extracts the largest embedded PNG entry from a standard Windows `.ico` container.
+fn extract_ico_png_bytes(ico: &[u8]) -> Option<&[u8]> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        if base + 16 > ico.len() {
+            break;
+        }
+        let w = if ico[base] == 0 { 256_u32 } else { ico[base] as u32 };
+        let h = if ico[base + 1] == 0 { 256_u32 } else { ico[base + 1] as u32 };
+        let sz = u32::from_le_bytes(ico[base + 8..base + 12].try_into().ok()?) as usize;
+        let off = u32::from_le_bytes(ico[base + 12..base + 16].try_into().ok()?) as usize;
+        if off + sz <= ico.len() && sz >= 8 && &ico[off..off + 4] == b"\x89PNG" {
+            let area = w * h;
+            if best.as_ref().is_none_or(|(b, _)| area > *b) {
+                best = Some((area, &ico[off..off + sz]));
+            }
+        }
+    }
+    best.map(|(_, slice)| slice)
+}
+
+/// Decodes and caches the real `assets/app.ico` 256×256 PNG icon once at 128×128 BGRA so the
+/// header emblem is pixel-identical to the Windows taskbar/executable icon at every DPI.
+fn app_brand_icon() -> Option<Arc<RenderImage>> {
+    static ICON: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let png = extract_ico_png_bytes(APP_ICO_BYTES)?;
+        let dyn_img = image::load_from_memory(png).ok()?;
+        let resized = dyn_img.resize(128, 128, image::imageops::FilterType::Lanczos3);
+        let mut bgra = resized.to_rgba8();
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        Some(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
+    })
+    .clone()
+}
+
+/// Renders the exact embedded `assets/app.ico` official L'inverno application icon.
 fn render_brand_emblem(pal: Palette) -> impl IntoElement {
-    canvas(
-        move |bounds, _window, _cx| bounds,
-        move |bounds, _, window, cx| {
-            let ox: f32 = bounds.origin.x.into();
-            let oy: f32 = bounds.origin.y.into();
-            let w: f32 = bounds.size.width.into();
-            let h: f32 = bounds.size.height.into();
-            let s = w.min(h);
-            if s < 10.0 {
-                return;
-            }
-            let d = pal_darkness(pal);
-            let x0 = ox + (w - s) * 0.5;
-            let y0 = oy + (h - s) * 0.5;
-
-            // 1. Soft rounded frost-cyan play triangle matching `assets/app.ico`
-            let p1 = (x0 + s * 0.28, y0 + s * 0.12);
-            let p2 = (x0 + s * 0.94, y0 + s * 0.50);
-            let p3 = (x0 + s * 0.28, y0 + s * 0.88);
-            let blend_pt = |a: (f32, f32), b: (f32, f32), t: f32| -> Point<Pixels> {
-                point(px(a.0 + (b.0 - a.0) * t), px(a.1 + (b.1 - a.1) * t))
-            };
-            let corner_t = 0.15_f32;
-            let mut tri = PathBuilder::fill();
-            tri.move_to(blend_pt(p1, p2, corner_t));
-            tri.line_to(blend_pt(p2, p1, corner_t));
-            tri.curve_to(blend_pt(p2, p3, corner_t), point(px(p2.0), px(p2.1)));
-            tri.line_to(blend_pt(p3, p2, corner_t));
-            tri.curve_to(blend_pt(p3, p1, corner_t), point(px(p3.0), px(p3.1)));
-            tri.line_to(blend_pt(p1, p3, corner_t));
-            tri.curve_to(blend_pt(p1, p2, corner_t), point(px(p1.0), px(p1.1)));
-            tri.close();
-
-            if let Ok(path) = tri.build() {
-                let top_col = lerp_color(
-                    lerp_color(pal.accent, rgb(0x3dc6d8).into(), 0.45),
-                    rgb(0x7ef2fa).into(),
-                    d,
-                );
-                let bot_col = lerp_color(
-                    lerp_color(pal.accent_dim, pal.accent, 0.35),
-                    rgb(0x288fa3).into(),
-                    d,
-                );
-                window.paint_path(
-                    path,
-                    linear_gradient(
-                        135.0,
-                        linear_color_stop(top_col, 0.0),
-                        linear_color_stop(bot_col, 1.0),
-                    ),
-                );
-            }
-
-            // 2. Sculpted Cormorant Garamond Bold Italic `L` sweeping cleanly across the triangle
-            let mut font = window.text_style().font();
-            font.family = FONT_BRAND.into();
-            font.weight = FontWeight::BOLD;
-            font.style = FontStyle::Italic;
-
-            let glyph_sz = px(s * 0.96);
-            let gx = x0 + s * 0.14;
-            let gy = y0 - s * 0.06;
-
-            // Crisp soft drop shadow underneath the `L` for sculptural separation
-            let sh_run = TextRun {
-                len: 1,
-                font: font.clone(),
-                color: lerp_color(rgb(0x092438).into(), Hsla::black(), d)
-                    .alpha(lerp_f32(0.36, 0.62, d)),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let sh_line = window
-                .text_system()
-                .shape_line("L".into(), glyph_sz, &[sh_run], None);
-            let _ = sh_line.paint(
-                point(px(gx + 1.0), px(gy + 1.2)),
-                px(s * 1.1),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-
-            let fg_col = lerp_color(rgb(0xffffff).into(), rgb(0xf0faff).into(), d);
-            let fg_run = TextRun {
-                len: 1,
-                font,
-                color: fg_col,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let fg_line = window
-                .text_system()
-                .shape_line("L".into(), glyph_sz, &[fg_run], None);
-            let _ = fg_line.paint(
-                point(px(gx), px(gy)),
-                px(s * 1.1),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        },
-    )
-    .size(px(28.0))
-    .flex_shrink_0()
+    div()
+        .size(px(30.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(if let Some(icon) = app_brand_icon() {
+            img(ImageSource::Render(icon))
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else {
+            Icon::new(IconName::Disc3)
+                .size(px(22.0))
+                .text_color(pal.accent)
+                .into_any_element()
+        })
 }
 
 /// Renders a recessed 3D physical studio glass LED jewel inside a strictly fixed 14×14 px box
@@ -977,5 +930,17 @@ impl LinvernoApp {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{APP_ICO_BYTES, extract_ico_png_bytes};
+
+    #[test]
+    fn extracts_embedded_256px_png_from_app_ico() {
+        let png = extract_ico_png_bytes(APP_ICO_BYTES).expect("app.ico must contain 256px PNG");
+        let img = image::load_from_memory(png).expect("valid PNG");
+        assert_eq!((img.width(), img.height()), (256, 256));
     }
 }

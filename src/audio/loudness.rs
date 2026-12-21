@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
+
+use crate::storage::{atomic_write, data_dir, file_sig};
 
 /// ReplayGain 2.0 / EBU R128 reference loudness target (-18.0 LUFS ≈ 89 dB SPL).
 pub const DEFAULT_TARGET_LUFS: f64 = -18.0;
@@ -318,24 +319,29 @@ fn cache_lock() -> &'static Mutex<CacheState> {
     })
 }
 
-fn cache_file_path() -> PathBuf {
-    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("Linverno").join("loudness.json")
-}
+const MAX_LOUDNESS_CACHE_ENTRIES: usize = 8192;
 
-fn file_sig(path: &Path) -> Option<(u64, u64)> {
-    let md = fs::metadata(path).ok()?;
-    let mtime = md
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    Some((mtime, md.len()))
+fn cache_file_path() -> PathBuf {
+    data_dir().join("loudness.json")
 }
 
 fn norm_key(path: &Path) -> String {
     path.to_string_lossy().to_ascii_lowercase()
+}
+
+fn prune_loudness_cache(map: &mut HashMap<String, CacheEntry>, max_entries: usize) {
+    if map.len() <= max_entries {
+        return;
+    }
+    let mut keys: Vec<(String, u64)> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), v.mtime_secs))
+        .collect();
+    keys.sort_by_key(|(_, m)| *m);
+    let drop_n = map.len().saturating_sub(max_entries);
+    for (k, _) in keys.into_iter().take(drop_n) {
+        map.remove(&k);
+    }
 }
 
 fn ensure_loaded(state: &mut CacheState) {
@@ -383,12 +389,10 @@ pub fn cache_put(path: &Path, lufs: f64, peak_db: f64) {
                 peak_db,
             },
         );
+        prune_loudness_cache(&mut g.map, MAX_LOUDNESS_CACHE_ENTRIES);
         let p = cache_file_path();
-        if let Some(dir) = p.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
         if let Ok(json) = serde_json::to_string(&g.map) {
-            let _ = fs::write(&p, json);
+            let _ = atomic_write(&p, json.as_bytes());
         }
     }
 }

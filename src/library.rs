@@ -11,18 +11,31 @@ pub struct TrackEntry {
     pub spec: String,
     pub path_key: String,
     pub offline: bool,
+    // Pre-lowercased sort & search keys so filtering/sorting never reallocates per comparison.
+    pub title_lc: String,
+    pub artist_lc: String,
+    pub album_lc: String,
+    pub spec_lc: String,
 }
 
 impl TrackEntry {
     pub fn new(seq: usize, meta: TrackMeta) -> Self {
         let spec = meta.spec_label();
         let path_key = track_key(&meta);
+        let title_lc = meta.title.to_lowercase();
+        let artist_lc = meta.artist.to_lowercase();
+        let album_lc = meta.album.to_lowercase();
+        let spec_lc = spec.to_lowercase();
         Self {
             seq,
             meta,
             spec,
             path_key,
             offline: false,
+            title_lc,
+            artist_lc,
+            album_lc,
+            spec_lc,
         }
     }
 }

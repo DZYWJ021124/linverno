@@ -24,12 +24,7 @@ impl LinvernoApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let sorted: Rc<Vec<TrackEntry>> = Rc::new(
-            self.filtered_sorted_tracks()
-                .into_iter()
-                .cloned()
-                .collect(),
-        );
+        let sorted: Rc<Vec<TrackEntry>> = self.visible_entries_cache.clone();
         let sort_mode = self.sort_mode;
 
         let sort_icon = |asc: bool, desc: bool| -> Icon {
@@ -67,6 +62,7 @@ impl LinvernoApp {
                 .text_color(if asc || desc { pal.accent } else { pal.muted })
                 .on_click(cx.listener(move |this, _, win, cx| {
                     on_click(this);
+                    this.mark_library_dirty();
                     this.persist_settings();
                     win.focus(&this.focus_handle, cx);
                     cx.notify();

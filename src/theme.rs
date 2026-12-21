@@ -31,8 +31,9 @@ pub struct Palette {
     pub wave_unplayed_rms: Hsla,
 }
 
+/// Perceptual linear RGB color interpolation shared across theme, UI glass, spectrum & waveform.
 #[inline]
-fn lerp_col(a: Hsla, b: Hsla, t: f32) -> Hsla {
+pub fn lerp_color(a: Hsla, b: Hsla, t: f32) -> Hsla {
     let ar = a.to_rgb();
     let br = b.to_rgb();
     let t = t.clamp(0.0, 1.0);
@@ -113,28 +114,28 @@ impl Palette {
         let t = t.clamp(0.0, 1.0);
         Self {
             dark: if t >= 0.5 { b.dark } else { a.dark },
-            bg: lerp_col(a.bg, b.bg, t),
-            title_bar: lerp_col(a.title_bar, b.title_bar, t),
-            panel: lerp_col(a.panel, b.panel, t),
-            panel_alt: lerp_col(a.panel_alt, b.panel_alt, t),
-            btn_bg: lerp_col(a.btn_bg, b.btn_bg, t),
-            btn_hover: lerp_col(a.btn_hover, b.btn_hover, t),
-            btn_active: lerp_col(a.btn_active, b.btn_active, t),
-            btn_border: lerp_col(a.btn_border, b.btn_border, t),
-            line: lerp_col(a.line, b.line, t),
-            text: lerp_col(a.text, b.text, t),
-            muted: lerp_col(a.muted, b.muted, t),
-            accent: lerp_col(a.accent, b.accent, t),
-            accent_dim: lerp_col(a.accent_dim, b.accent_dim, t),
-            accent_soft: lerp_col(a.accent_soft, b.accent_soft, t),
-            amber: lerp_col(a.amber, b.amber, t),
-            amber_soft: lerp_col(a.amber_soft, b.amber_soft, t),
-            danger: lerp_col(a.danger, b.danger, t),
-            track_bg: lerp_col(a.track_bg, b.track_bg, t),
-            grid: lerp_col(a.grid, b.grid, t),
-            grid_major: lerp_col(a.grid_major, b.grid_major, t),
-            wave_unplayed: lerp_col(a.wave_unplayed, b.wave_unplayed, t),
-            wave_unplayed_rms: lerp_col(a.wave_unplayed_rms, b.wave_unplayed_rms, t),
+            bg: lerp_color(a.bg, b.bg, t),
+            title_bar: lerp_color(a.title_bar, b.title_bar, t),
+            panel: lerp_color(a.panel, b.panel, t),
+            panel_alt: lerp_color(a.panel_alt, b.panel_alt, t),
+            btn_bg: lerp_color(a.btn_bg, b.btn_bg, t),
+            btn_hover: lerp_color(a.btn_hover, b.btn_hover, t),
+            btn_active: lerp_color(a.btn_active, b.btn_active, t),
+            btn_border: lerp_color(a.btn_border, b.btn_border, t),
+            line: lerp_color(a.line, b.line, t),
+            text: lerp_color(a.text, b.text, t),
+            muted: lerp_color(a.muted, b.muted, t),
+            accent: lerp_color(a.accent, b.accent, t),
+            accent_dim: lerp_color(a.accent_dim, b.accent_dim, t),
+            accent_soft: lerp_color(a.accent_soft, b.accent_soft, t),
+            amber: lerp_color(a.amber, b.amber, t),
+            amber_soft: lerp_color(a.amber_soft, b.amber_soft, t),
+            danger: lerp_color(a.danger, b.danger, t),
+            track_bg: lerp_color(a.track_bg, b.track_bg, t),
+            grid: lerp_color(a.grid, b.grid, t),
+            grid_major: lerp_color(a.grid_major, b.grid_major, t),
+            wave_unplayed: lerp_color(a.wave_unplayed, b.wave_unplayed, t),
+            wave_unplayed_rms: lerp_color(a.wave_unplayed_rms, b.wave_unplayed_rms, t),
         }
     }
 }

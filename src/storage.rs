@@ -1,5 +1,9 @@
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, mpsc};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +81,55 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
+/// Returns `(mtime_secs, file_size)` for cache validation across tags, waveform & loudness stores.
+pub fn file_sig(path: &Path) -> Option<(u64, u64)> {
+    let md = fs::metadata(path).ok()?;
+    let mtime = md
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((mtime, md.len()))
+}
+
+/// Atomically writes `bytes` to `path` via a unique sibling `.tmp` file + `rename` so sudden exit
+/// or power loss never leaves a half-written JSON/binary cache file on disk.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let pid = std::process::id();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("linverno");
+    let tmp = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if let Err(first_err) = fs::rename(&tmp, path) {
+        // Brief retry in case Windows Defender momentarily scans the newly written temp file.
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Err(first_err);
+        }
+    }
+    Ok(())
+}
+
 pub fn load_settings() -> AppSettings {
     let p = data_dir().join("settings.json");
     fs::read_to_string(p)
@@ -88,8 +141,29 @@ pub fn load_settings() -> AppSettings {
 pub fn save_settings(settings: &AppSettings) {
     let p = data_dir().join("settings.json");
     if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = fs::write(p, json);
+        let _ = atomic_write(&p, json.as_bytes());
     }
+}
+
+/// Non-blocking settings persistence for periodic checkpoints & UI interaction: coalesces rapid
+/// updates on a single dedicated background writer thread so the UI thread never stalls on disk I/O.
+pub fn save_settings_async(settings: AppSettings) {
+    static TX: OnceLock<mpsc::Sender<AppSettings>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<AppSettings>();
+        let _ = std::thread::Builder::new()
+            .name("linverno-settings-io".into())
+            .spawn(move || {
+                while let Ok(mut latest) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        latest = newer;
+                    }
+                    save_settings(&latest);
+                }
+            });
+        tx
+    });
+    let _ = tx.send(settings);
 }
 
 pub fn load_library() -> Vec<TrackMeta> {
@@ -103,6 +177,37 @@ pub fn load_library() -> Vec<TrackMeta> {
 pub fn save_library(tracks: &[TrackMeta]) {
     let p = data_dir().join("library.json");
     if let Ok(json) = serde_json::to_string(tracks) {
-        let _ = fs::write(p, json);
+        let _ = atomic_write(&p, json.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_existing_file_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "linverno_atomic_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let target = dir.join("settings.json");
+
+        atomic_write(&target, b"{\"v\":1}").expect("first write");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"v\":1}");
+
+        atomic_write(&target, b"{\"v\":2,\"ok\":true}").expect("overwrite");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"v\":2,\"ok\":true}");
+
+        // No stray .tmp files left behind
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "stray temp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

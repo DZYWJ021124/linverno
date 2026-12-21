@@ -33,7 +33,9 @@ use crate::fonts::{FONT_UI, register_bundled_fonts};
 use crate::library::{SortMode, TrackEntry, collect_track_metas, track_key};
 use crate::shuffle::ShuffleRng;
 use crate::spectrum::{SpectrumState, render_window_bg_bars};
-use crate::storage::{AppSettings, load_library, load_settings, save_library, save_settings};
+use crate::storage::{
+    AppSettings, load_library, load_settings, save_library, save_settings, save_settings_async,
+};
 use crate::tags::{TrackMeta, read_cover_art};
 use crate::theme::{Palette, apply_gpui_palette, apply_gpui_theme};
 use crate::transition::{ThemeTransition, render_theme_transition_overlay};
@@ -158,6 +160,8 @@ pub(crate) struct LinvernoApp {
 
     // Library & playback state
     pub(crate) tracks: Vec<TrackEntry>,
+    pub(crate) visible_entries_cache: Rc<Vec<TrackEntry>>,
+    visible_cache_dirty: bool,
     pub(crate) next_seq: usize,
     pub(crate) sort_mode: SortMode,
     pub(crate) current_seq: Option<usize>,
@@ -273,6 +277,7 @@ impl LinvernoApp {
         let sub_search = cx.subscribe(&search_input, |this, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.search_query = state.read(cx).value().to_string();
+                this.mark_library_dirty();
                 cx.notify();
             }
         });
@@ -382,6 +387,8 @@ impl LinvernoApp {
             search_query: String::new(),
             lib_scroll: UniformListScrollHandle::new(),
             tracks,
+            visible_entries_cache: Rc::new(Vec::new()),
+            visible_cache_dirty: true,
             next_seq,
             sort_mode: SortMode::from_idx(settings.sort_idx),
             current_seq: None,
@@ -434,13 +441,13 @@ impl LinvernoApp {
 
         capture::sync_dwm_dark_mode(app.dark);
 
-        // Persist exact final window bounds + playback position right when window closes
+        // Persist exact final window bounds + playback position synchronously right when window closes
         let weak_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |win, app_cx| {
             let _ = weak_close.update(app_cx, |this, _cx| {
                 this.record_window_bounds(win);
                 this.snap = this.engine.snapshot();
-                this.persist_settings();
+                this.persist_settings_sync();
             });
             true
         });
@@ -502,6 +509,7 @@ impl LinvernoApp {
                         t.offline = true;
                     }
                 }
+                this.mark_library_dirty();
                 cx.notify();
             });
         })
@@ -666,12 +674,9 @@ impl LinvernoApp {
         .detach();
     }
 
-    pub(crate) fn persist_settings(&self) {
-        if self.no_save {
-            return;
-        }
+    fn build_settings_snapshot(&self) -> AppSettings {
         let last_track_key = self.current_track().map(|t| t.path_key.clone());
-        save_settings(&AppSettings {
+        AppSettings {
             dark: self.dark,
             volume_pct: self.volume_pct,
             db_floor: self.spectrum.db_floor,
@@ -693,7 +698,21 @@ impl LinvernoApp {
             win_maximized: self.win_maximized,
             last_track_key,
             last_pos_secs: self.snap.position_secs,
-        });
+        }
+    }
+
+    pub(crate) fn persist_settings(&self) {
+        if self.no_save {
+            return;
+        }
+        save_settings_async(self.build_settings_snapshot());
+    }
+
+    pub(crate) fn persist_settings_sync(&self) {
+        if self.no_save {
+            return;
+        }
+        save_settings(&self.build_settings_snapshot());
     }
 
     pub(crate) fn persist_library(&self) {
@@ -808,8 +827,25 @@ impl LinvernoApp {
         self.tracks.iter().find(|t| t.seq == seq)
     }
 
+    pub(crate) fn mark_library_dirty(&mut self) {
+        self.visible_cache_dirty = true;
+    }
+
+    pub(crate) fn ensure_visible_cache(&mut self) {
+        if !self.visible_cache_dirty {
+            return;
+        }
+        let rows: Vec<TrackEntry> = self
+            .filtered_sorted_tracks()
+            .into_iter()
+            .cloned()
+            .collect();
+        self.visible_entries_cache = Rc::new(rows);
+        self.visible_cache_dirty = false;
+    }
+
     pub(crate) fn filtered_sorted_tracks(&self) -> Vec<&TrackEntry> {
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let q = self.search_query.trim().to_lowercase();
         let mut list: Vec<&TrackEntry> = self
             .tracks
             .iter()
@@ -817,66 +853,32 @@ impl LinvernoApp {
                 if q.is_empty() {
                     return true;
                 }
-                t.meta.title.to_ascii_lowercase().contains(&q)
-                    || t.meta.artist.to_ascii_lowercase().contains(&q)
-                    || t.meta.album.to_ascii_lowercase().contains(&q)
-                    || t.spec.to_ascii_lowercase().contains(&q)
+                t.title_lc.contains(&q)
+                    || t.artist_lc.contains(&q)
+                    || t.album_lc.contains(&q)
+                    || t.spec_lc.contains(&q)
             })
             .collect();
 
         match self.sort_mode {
             SortMode::Import => list.sort_by_key(|t| t.seq),
-            SortMode::TitleAsc => list.sort_by(|a, b| {
-                a.meta
-                    .title
-                    .to_lowercase()
-                    .cmp(&b.meta.title.to_lowercase())
-            }),
-            SortMode::TitleDesc => list.sort_by(|a, b| {
-                b.meta
-                    .title
-                    .to_lowercase()
-                    .cmp(&a.meta.title.to_lowercase())
-            }),
-            SortMode::ArtistAsc => list.sort_by(|a, b| {
-                a.meta
-                    .artist
-                    .to_lowercase()
-                    .cmp(&b.meta.artist.to_lowercase())
-            }),
-            SortMode::ArtistDesc => list.sort_by(|a, b| {
-                b.meta
-                    .artist
-                    .to_lowercase()
-                    .cmp(&a.meta.artist.to_lowercase())
-            }),
+            SortMode::TitleAsc => list.sort_by(|a, b| a.title_lc.cmp(&b.title_lc)),
+            SortMode::TitleDesc => list.sort_by(|a, b| b.title_lc.cmp(&a.title_lc)),
+            SortMode::ArtistAsc => list.sort_by(|a, b| a.artist_lc.cmp(&b.artist_lc)),
+            SortMode::ArtistDesc => list.sort_by(|a, b| b.artist_lc.cmp(&a.artist_lc)),
             SortMode::AlbumAsc => list.sort_by(|a, b| {
-                a.meta
-                    .album
-                    .to_lowercase()
-                    .cmp(&b.meta.album.to_lowercase())
+                a.album_lc
+                    .cmp(&b.album_lc)
                     .then_with(|| a.meta.disc_number.cmp(&b.meta.disc_number))
                     .then_with(|| a.meta.track_number.cmp(&b.meta.track_number))
-                    .then_with(|| {
-                        a.meta
-                            .title
-                            .to_lowercase()
-                            .cmp(&b.meta.title.to_lowercase())
-                    })
+                    .then_with(|| a.title_lc.cmp(&b.title_lc))
             }),
             SortMode::AlbumDesc => list.sort_by(|a, b| {
-                b.meta
-                    .album
-                    .to_lowercase()
-                    .cmp(&a.meta.album.to_lowercase())
+                b.album_lc
+                    .cmp(&a.album_lc)
                     .then_with(|| a.meta.disc_number.cmp(&b.meta.disc_number))
                     .then_with(|| a.meta.track_number.cmp(&b.meta.track_number))
-                    .then_with(|| {
-                        a.meta
-                            .title
-                            .to_lowercase()
-                            .cmp(&b.meta.title.to_lowercase())
-                    })
+                    .then_with(|| a.title_lc.cmp(&b.title_lc))
             }),
         }
         list
@@ -1531,6 +1533,7 @@ impl LinvernoApp {
                             this.tracks.push(TrackEntry::new(seq, meta));
                             this.next_seq += 1;
                         }
+                        this.mark_library_dirty();
                         this.persist_library();
                         this.status_hint = Some(if skipped > 0 {
                             format!("+{added_count} added · {skipped} skipped")
@@ -1737,6 +1740,7 @@ impl LinvernoApp {
 
         let before_len = self.tracks.len();
         self.tracks.retain(|t| !to_remove.contains(&t.seq));
+        self.mark_library_dirty();
         self.up_next.retain(|s| !to_remove.contains(s));
         if self.track_info_seq.is_some_and(|s| to_remove.contains(&s)) {
             self.track_info_seq = None;
@@ -1804,6 +1808,7 @@ impl LinvernoApp {
     pub(crate) fn clear_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop(window, cx);
         self.tracks.clear();
+        self.mark_library_dirty();
         self.up_next.clear();
         self.clear_confirm_until = None;
         self.track_info_seq = None;
@@ -1986,6 +1991,7 @@ impl LinvernoApp {
                     "escape" => {
                         if !self.search_query.is_empty() {
                             self.search_query.clear();
+                            self.mark_library_dirty();
                             self.search_input
                                 .update(cx, |s, cx| s.set_value("", window, cx));
                         } else if self.selected_seqs.len() > 1 {
@@ -2086,6 +2092,9 @@ impl Render for LinvernoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.needs_animation() && !self.raf_running {
             self.ensure_raf(window, cx);
+        }
+        if self.page == Page::Library {
+            self.ensure_visible_cache();
         }
 
         let (pal, theme_overlay) = if let Some(anim) = self.theme_anim {

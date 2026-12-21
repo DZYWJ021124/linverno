@@ -5,7 +5,6 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
 
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
@@ -14,7 +13,9 @@ use gpui_kit::*;
 
 use crate::fonts::FONT_MONO;
 use crate::library::fmt_time;
-use crate::theme::Palette;
+use crate::storage::{atomic_write, data_dir, file_sig};
+use crate::theme::{Palette, lerp_color};
+use crate::ui::{lerp_f32, pal_darkness};
 
 /// High-resolution waveform envelope (2000 bins, matching Avalonia's studio-grade scrub bar).
 pub const WAVE_BINS: usize = 2000;
@@ -65,22 +66,25 @@ fn wave_cache_lock() -> &'static Mutex<WaveCacheState> {
     })
 }
 
+const MAX_WAVE_CACHE_ENTRIES: usize = 4096;
+
 fn wave_cache_path() -> PathBuf {
-    let base = dirs::config_dir()
-        .or_else(dirs::data_local_dir)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("Linverno").join("waveforms.bin")
+    data_dir().join("waveforms.bin")
 }
 
-fn wave_file_sig(path: &Path) -> Option<(u64, u64)> {
-    let md = fs::metadata(path).ok()?;
-    let mtime = md
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    Some((mtime, md.len()))
+fn prune_wave_cache(map: &mut HashMap<String, WaveCacheEntry>, max_entries: usize) {
+    if map.len() <= max_entries {
+        return;
+    }
+    let mut keys: Vec<(String, u64)> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), v.mtime_secs))
+        .collect();
+    keys.sort_by_key(|(_, m)| *m);
+    let drop_n = map.len().saturating_sub(max_entries);
+    for (k, _) in keys.into_iter().take(drop_n) {
+        map.remove(&k);
+    }
 }
 
 fn serialize_wave_cache(map: &HashMap<String, WaveCacheEntry>) -> Option<Vec<u8>> {
@@ -162,7 +166,7 @@ fn ensure_wave_cache_loaded(state: &mut WaveCacheState) {
 }
 
 pub fn cache_get(backing_path: &Path, cache_key: &str) -> Option<WaveformData> {
-    let (mtime, size) = wave_file_sig(backing_path)?;
+    let (mtime, size) = file_sig(backing_path)?;
     let key = cache_key.to_ascii_lowercase();
     let mut g = wave_cache_lock().lock().ok()?;
     ensure_wave_cache_loaded(&mut g);
@@ -190,7 +194,7 @@ pub fn cache_put(backing_path: &Path, cache_key: &str, data: &WaveformData) {
     {
         return;
     }
-    let Some((mtime_secs, size)) = wave_file_sig(backing_path) else {
+    let Some((mtime_secs, size)) = file_sig(backing_path) else {
         return;
     };
     let peak_u8: Vec<u8> = data
@@ -215,19 +219,69 @@ pub fn cache_put(backing_path: &Path, cache_key: &str, data: &WaveformData) {
                 rms_u8,
             },
         );
+        prune_wave_cache(&mut g.map, MAX_WAVE_CACHE_ENTRIES);
         let p = wave_cache_path();
-        if let Some(dir) = p.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
         if let Some(bytes) = serialize_wave_cache(&g.map) {
-            let _ = fs::write(&p, bytes);
+            let _ = atomic_write(&p, &bytes);
         }
     }
 }
 
-/// High-density 1px-stride symmetric dual-layer waveform scrub bar:
-/// - Exact 1-logical-pixel integer column stride (zero uneven spacing / Moiré aliasing)
-/// - Smooth vertical gradient (frost cyan center → warm amber tips on high peaks)
+/// Builds a symmetric closed envelope polygon spanning column slice `[col_start, col_end)`.
+fn build_symmetric_wave_path(
+    ox: f32,
+    mid_y: f32,
+    heights: &[f32],
+    col_start: usize,
+    col_end: usize,
+) -> Option<gpui_kit::Path> {
+    if col_end <= col_start || col_end > heights.len() {
+        return None;
+    }
+    let mut pb = PathBuilder::fill();
+    let x_first = ox + col_start as f32;
+    let x_last = ox + col_end as f32;
+    pb.move_to(point(px(x_first), px(mid_y - heights[col_start])));
+    for (i, &h) in heights[col_start..col_end].iter().enumerate() {
+        pb.line_to(point(px(ox + (col_start + i) as f32 + 0.5), px(mid_y - h)));
+    }
+    pb.line_to(point(px(x_last), px(mid_y - heights[col_end - 1])));
+    pb.line_to(point(px(x_last), px(mid_y + heights[col_end - 1])));
+    for (i, &h) in heights[col_start..col_end].iter().enumerate().rev() {
+        pb.line_to(point(px(ox + (col_start + i) as f32 + 0.5), px(mid_y + h)));
+    }
+    pb.line_to(point(px(x_first), px(mid_y + heights[col_start])));
+    pb.close();
+    pb.build().ok()
+}
+
+/// Builds either the upper (`sign = -1.0`) or lower (`sign = +1.0`) half-envelope polygon
+/// spanning `[0, col_end)` so top/bottom amber peak gradients apply cleanly in 1 GPU draw call.
+fn build_half_wave_path(
+    ox: f32,
+    mid_y: f32,
+    heights: &[f32],
+    col_end: usize,
+    sign: f32,
+) -> Option<gpui_kit::Path> {
+    if col_end == 0 || col_end > heights.len() {
+        return None;
+    }
+    let mut pb = PathBuilder::fill();
+    pb.move_to(point(px(ox), px(mid_y)));
+    pb.line_to(point(px(ox), px(mid_y + sign * heights[0])));
+    for (i, &h) in heights[..col_end].iter().enumerate() {
+        pb.line_to(point(px(ox + i as f32 + 0.5), px(mid_y + sign * h)));
+    }
+    pb.line_to(point(px(ox + col_end as f32), px(mid_y + sign * heights[col_end - 1])));
+    pb.line_to(point(px(ox + col_end as f32), px(mid_y)));
+    pb.close();
+    pb.build().ok()
+}
+
+/// High-density 1px-stride symmetric dual-layer waveform scrub bar rendered via batched GPU
+/// `PathBuilder::fill()` + `paint_path()` (at most 6 GPU draw calls instead of ~3,000 quads/frame):
+/// - Smooth vertical gradient (frost cyan center → warm amber tips on high peaks > 0.72)
 /// - Dual-layer outer peak (translucent) + inner RMS core (crisp)
 /// - Interactive hover vertical hairline + floating `Roboto Mono` timestamp preview pill
 #[allow(clippy::too_many_arguments)]
@@ -253,6 +307,7 @@ pub fn render_waveform_canvas(
             if w <= 8.0 || h <= 6.0 {
                 return;
             }
+            let d = pal_darkness(pal);
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
             let ox_snap = ox.floor();
@@ -275,40 +330,10 @@ pub fn render_waveform_canvas(
                 let cols = (w.floor() as usize).max(1);
                 let play_col = ((progress * cols as f32).round() as usize).min(cols);
 
-                let outer_alpha = if pal.dark { 0.46 } else { 0.44 };
-                let core_alpha = if pal.dark { 0.94 } else { 0.92 };
-                let un_outer = pal.wave_unplayed.alpha(if pal.dark { 0.45 } else { 0.42 });
-                let un_core = pal.wave_unplayed_rms.alpha(if pal.dark { 0.84 } else { 0.80 });
-
-                let played_top_grad = |pk_ratio: f32, alpha: f32| -> Background {
-                    if pk_ratio <= 0.72 {
-                        pal.accent.alpha(alpha).into()
-                    } else {
-                        let t = ((pk_ratio - 0.72) / 0.28).clamp(0.0, 1.0);
-                        let tip = lerp_hsla(pal.accent, pal.amber, t * 0.85).alpha(alpha);
-                        let base = pal.accent.alpha(alpha);
-                        linear_gradient(
-                            180.0,
-                            linear_color_stop(tip, 0.0),
-                            linear_color_stop(base, 0.48),
-                        )
-                    }
-                };
-
-                let played_bot_grad = |pk_ratio: f32, alpha: f32| -> Background {
-                    if pk_ratio <= 0.72 {
-                        pal.accent.alpha(alpha).into()
-                    } else {
-                        let t = ((pk_ratio - 0.72) / 0.28).clamp(0.0, 1.0);
-                        let tip = lerp_hsla(pal.accent, pal.amber, t * 0.85).alpha(alpha);
-                        let base = pal.accent.alpha(alpha);
-                        linear_gradient(
-                            180.0,
-                            linear_color_stop(base, 0.52),
-                            linear_color_stop(tip, 1.0),
-                        )
-                    }
-                };
+                let mut pk_heights = Vec::with_capacity(cols);
+                let mut rm_heights = Vec::with_capacity(cols);
+                let mut max_played_pk = 0.0_f32;
+                let mut max_played_rm = 0.0_f32;
 
                 for k in 0..cols {
                     let b0 = (k * total_bins) / cols;
@@ -317,7 +342,7 @@ pub fn render_waveform_canvas(
                         b1 = (b0 + 1).min(total_bins);
                     }
                     if b0 >= valid {
-                        continue;
+                        break;
                     }
                     let b_end = b1.min(valid);
                     let mut pk = 0.0_f32;
@@ -332,43 +357,79 @@ pub fn render_waveform_canvas(
                     }
                     let rm = (sum_sq / (b_end - b0).max(1) as f64).sqrt() as f32;
                     let pk_h = (pk * max_half).max(1.0);
-                    let rm_h = (rm * max_half * 1.15).min(pk_h).max(0.75);
-                    let bx = ox_snap + k as f32;
-                    let played = k < play_col;
+                    let rm_ratio = (rm * 1.15).min(pk);
+                    let rm_h = (rm_ratio * max_half).max(0.75);
+                    if k < play_col {
+                        if pk > max_played_pk {
+                            max_played_pk = pk;
+                        }
+                        if rm_ratio > max_played_rm {
+                            max_played_rm = rm_ratio;
+                        }
+                    }
+                    pk_heights.push(pk_h);
+                    rm_heights.push(rm_h);
+                }
 
-                    if played {
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(bx), px(mid_y - pk_h)), size(px(1.0), px(pk_h))),
-                            played_top_grad(pk, outer_alpha),
-                        ));
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(bx), px(mid_y)), size(px(1.0), px(pk_h))),
-                            played_bot_grad(pk, outer_alpha),
-                        ));
-                        let rm_ratio = (rm * 1.15).min(pk);
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(bx), px(mid_y - rm_h)), size(px(1.0), px(rm_h))),
-                            played_top_grad(rm_ratio, core_alpha),
-                        ));
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(bx), px(mid_y)), size(px(1.0), px(rm_h))),
-                            played_bot_grad(rm_ratio, core_alpha),
-                        ));
+                let valid_cols = pk_heights.len();
+                let played_cols = play_col.min(valid_cols);
+
+                let outer_alpha = lerp_f32(0.44, 0.46, d);
+                let core_alpha = lerp_f32(0.92, 0.94, d);
+                let un_outer = pal.wave_unplayed.alpha(lerp_f32(0.42, 0.45, d));
+                let un_core = pal.wave_unplayed_rms.alpha(lerp_f32(0.80, 0.84, d));
+
+                let played_fill = |max_ratio: f32, alpha: f32, is_top: bool| -> Background {
+                    if max_ratio <= 0.72 {
+                        pal.accent.alpha(alpha).into()
                     } else {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(px(bx), px(mid_y - pk_h)),
-                                size(px(1.0), px(pk_h * 2.0)),
-                            ),
-                            un_outer,
-                        ));
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(px(bx), px(mid_y - rm_h)),
-                                size(px(1.0), px(rm_h * 2.0)),
-                            ),
-                            un_core,
-                        ));
+                        let t = ((max_ratio - 0.72) / 0.28).clamp(0.0, 1.0);
+                        let tip = lerp_color(pal.accent, pal.amber, t * 0.85).alpha(alpha);
+                        let base = pal.accent.alpha(alpha);
+                        let knee = ((max_ratio - 0.72) / max_ratio).clamp(0.08, 0.48);
+                        if is_top {
+                            linear_gradient(
+                                180.0,
+                                linear_color_stop(tip, 0.0),
+                                linear_color_stop(base, knee),
+                            )
+                        } else {
+                            linear_gradient(
+                                180.0,
+                                linear_color_stop(base, 1.0 - knee),
+                                linear_color_stop(tip, 1.0),
+                            )
+                        }
+                    }
+                };
+
+                // 1. Played envelope (up to 4 batched GPU paths: outer/core × top/bottom)
+                if played_cols > 0 {
+                    if let Some(p) = build_half_wave_path(ox_snap, mid_y, &pk_heights, played_cols, -1.0) {
+                        window.paint_path(p, played_fill(max_played_pk, outer_alpha, true));
+                    }
+                    if let Some(p) = build_half_wave_path(ox_snap, mid_y, &pk_heights, played_cols, 1.0) {
+                        window.paint_path(p, played_fill(max_played_pk, outer_alpha, false));
+                    }
+                    if let Some(p) = build_half_wave_path(ox_snap, mid_y, &rm_heights, played_cols, -1.0) {
+                        window.paint_path(p, played_fill(max_played_rm, core_alpha, true));
+                    }
+                    if let Some(p) = build_half_wave_path(ox_snap, mid_y, &rm_heights, played_cols, 1.0) {
+                        window.paint_path(p, played_fill(max_played_rm, core_alpha, false));
+                    }
+                }
+
+                // 2. Unplayed envelope (2 batched symmetric GPU paths)
+                if valid_cols > played_cols {
+                    if let Some(p) =
+                        build_symmetric_wave_path(ox_snap, mid_y, &pk_heights, played_cols, valid_cols)
+                    {
+                        window.paint_path(p, un_outer);
+                    }
+                    if let Some(p) =
+                        build_symmetric_wave_path(ox_snap, mid_y, &rm_heights, played_cols, valid_cols)
+                    {
+                        window.paint_path(p, un_core);
                     }
                 }
 
@@ -386,7 +447,7 @@ pub fn render_waveform_canvas(
                 let hx = (ox_snap + hr * w).round().clamp(ox_snap, ox_snap + w - 1.0);
                 window.paint_quad(fill(
                     Bounds::new(point(px(hx), px(oy + 1.0)), size(px(1.0), px(h - 2.0))),
-                    pal.text.alpha(if pal.dark { 0.72 } else { 0.62 }),
+                    pal.text.alpha(lerp_f32(0.62, 0.72, d)),
                 ));
 
                 if duration_secs > 0.0 {
@@ -438,19 +499,6 @@ pub fn render_waveform_canvas(
     .size_full()
 }
 
-fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let ar = a.to_rgb();
-    let br = b.to_rgb();
-    let t = t.clamp(0.0, 1.0);
-    Rgba {
-        r: ar.r + (br.r - ar.r) * t,
-        g: ar.g + (br.g - ar.g) * t,
-        b: ar.b + (br.b - ar.b) * t,
-        a: ar.a + (br.a - ar.a) * t,
-    }
-    .into()
-}
-
 pub fn render_level_meter(level: f32, pal: Palette) -> impl IntoElement {
     let level = level.clamp(0.0, 1.0);
     canvas(
@@ -461,20 +509,21 @@ pub fn render_level_meter(level: f32, pal: Palette) -> impl IntoElement {
             if w <= 4.0 || h <= 4.0 {
                 return;
             }
+            let d = pal_darkness(pal);
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
             let r = px(h * 0.45);
-            let trough_top = if pal.dark {
-                lerp_hsla(pal.bg, pal.track_bg, 0.20)
-            } else {
-                lerp_hsla(pal.line, pal.track_bg, 0.35)
-            };
-            let trough_bot = if pal.dark {
-                lerp_hsla(pal.track_bg, pal.panel, 0.20)
-            } else {
-                lerp_hsla(pal.track_bg, pal.panel, 0.45)
-            };
-            // Borderless recessed studio metering trough
+            let trough_top = lerp_color(
+                lerp_color(pal.line, pal.track_bg, 0.25),
+                lerp_color(pal.bg, pal.track_bg, 0.20),
+                d,
+            );
+            let trough_bot = lerp_color(
+                lerp_color(pal.track_bg, pal.panel, 0.35),
+                lerp_color(pal.track_bg, pal.panel, 0.20),
+                d,
+            );
+            // Borderless recessed studio metering trough (with crisp upper cavity shadow for Light mode depth)
             window.paint_quad(PaintQuad {
                 bounds,
                 corner_radii: Corners::all(r),
@@ -494,11 +543,26 @@ pub fn render_level_meter(level: f32, pal: Palette) -> impl IntoElement {
             let inner_h = (h - 3.0).max(1.0);
             let ir = px(inner_h * 0.45);
 
+            // Subtle upper recessed inner-lip shadow so the trough visibly sinks into the glass card
+            window.paint_quad(PaintQuad {
+                bounds: Bounds::new(
+                    point(px(ox + 1.0), px(oy + 0.5)),
+                    size(px((w - 2.0).max(1.0)), px(2.5)),
+                ),
+                corner_radii: Corners::all(px(1.5)),
+                background: lerp_color(rgb(0x0d253f).into(), Hsla::black(), d)
+                    .alpha(lerp_f32(0.14, 0.34, d))
+                    .into(),
+                border_widths: Edges::default(),
+                border_color: transparent_black(),
+                border_style: BorderStyle::Solid,
+            });
+
             if level > 0.002 && inner_w > 2.0 {
                 let fw = (inner_w * level).max(inner_h * 0.6).min(inner_w);
                 let end_col = if level > 0.78 {
                     let t = ((level - 0.78) / 0.22).clamp(0.0, 1.0);
-                    lerp_hsla(pal.accent, pal.amber, t * 0.90)
+                    lerp_color(pal.accent, pal.amber, t * 0.90)
                 } else {
                     pal.accent
                 };
@@ -523,7 +587,7 @@ pub fn render_level_meter(level: f32, pal: Palette) -> impl IntoElement {
                         size(px((fw - 1.0).max(1.0)), px(shine_h)),
                     ),
                     corner_radii: Corners::all(px(shine_h * 0.5)),
-                    background: Hsla::white().alpha(if pal.dark { 0.28 } else { 0.42 }).into(),
+                    background: Hsla::white().alpha(lerp_f32(0.42, 0.28, d)).into(),
                     border_widths: Edges::default(),
                     border_color: transparent_black(),
                     border_style: BorderStyle::Solid,
@@ -531,11 +595,7 @@ pub fn render_level_meter(level: f32, pal: Palette) -> impl IntoElement {
             }
 
             // Precision recessed segment graduation notches (subtle LED bar-graph feel)
-            let notch_col = if pal.dark {
-                pal.bg.alpha(0.55)
-            } else {
-                pal.panel.alpha(0.55)
-            };
+            let notch_col = lerp_color(pal.panel, pal.bg, d).alpha(lerp_f32(0.62, 0.55, d));
             let segments = ((inner_w / 10.0).round() as usize).clamp(8, 24);
             for s in 1..segments {
                 let nx = (inner_x + (inner_w * s as f32 / segments as f32)).round();
@@ -552,7 +612,9 @@ pub fn render_level_meter(level: f32, pal: Palette) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{WAVE_BINS, WaveCacheEntry, deserialize_wave_cache, serialize_wave_cache};
+    use super::{
+        WAVE_BINS, WaveCacheEntry, deserialize_wave_cache, prune_wave_cache, serialize_wave_cache,
+    };
     use std::collections::HashMap;
 
     #[test]
@@ -578,5 +640,26 @@ mod tests {
         assert_eq!(entry.size, 1_534_641_767);
         assert_eq!(entry.peak_u8, peak_u8);
         assert_eq!(entry.rms_u8, rms_u8);
+    }
+
+    #[test]
+    fn waveform_cache_prunes_oldest_entries_beyond_cap() {
+        let mut map = HashMap::new();
+        for i in 0..10_u64 {
+            map.insert(
+                format!("track_{i}.flac"),
+                WaveCacheEntry {
+                    mtime_secs: 100 + i,
+                    size: 1024,
+                    peak_u8: vec![0; WAVE_BINS],
+                    rms_u8: vec![0; WAVE_BINS],
+                },
+            );
+        }
+        prune_wave_cache(&mut map, 4);
+        assert_eq!(map.len(), 4);
+        for kept in 6..10_u64 {
+            assert!(map.contains_key(&format!("track_{kept}.flac")));
+        }
     }
 }

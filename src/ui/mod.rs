@@ -2,6 +2,7 @@ mod analyzer;
 mod library;
 mod titlebar;
 
+use gpui_kit::component::Selectable;
 use gpui_kit::*;
 
 use crate::theme::Palette;
@@ -36,12 +37,12 @@ pub(crate) fn pal_darkness(pal: Palette) -> f32 {
 }
 
 #[inline]
-fn cool_shadow_base(d: f32) -> Hsla {
-    mix_col(rgb(0x0c223a).into(), rgb(0x02070e).into(), d)
+pub(crate) fn cool_shadow_base(d: f32) -> Hsla {
+    mix_col(rgb(0x0c223a).into(), rgb(0x01060d).into(), d)
 }
 
 #[inline]
-fn ice_highlight_base(d: f32) -> Hsla {
+pub(crate) fn ice_highlight_base(d: f32) -> Hsla {
     mix_col(Hsla::white(), rgb(0xd4f7ff).into(), d)
 }
 
@@ -58,31 +59,27 @@ pub(crate) fn glacial_card_bg(pal: Palette, base_alpha: f32) -> Background {
     )
 }
 
-/// Crisp glacial hairline edge border for frosted cards.
+/// Crisp glacial hairline edge border for outer frosted container cards.
 pub(crate) fn glacial_card_border(pal: Palette) -> Hsla {
     let d = pal_darkness(pal);
     mix_col(pal.line, rgb(0x88e6f5).into(), lerp_f32(0.05, 0.16, d))
         .alpha(lerp_f32(0.90, 0.80, d))
 }
 
-/// Native GPU analytical drop shadow + 1px icy top inset catchlight + subtle upper frost bloom +
+/// Native GPU analytical drop shadow + soft icy top inset catchlight + subtle upper frost bloom +
 /// bottom frost depth rim for frosted glass cards.
 pub(crate) fn glacial_card_shadows(pal: Palette) -> Vec<BoxShadow> {
     let d = pal_darkness(pal);
     let sh = cool_shadow_base(d);
     let hi = ice_highlight_base(d);
     vec![
-        // Soft wide ambient elevation
         BoxShadow::new(px(0.0), px(8.0), sh.alpha(lerp_f32(0.10, 0.36, d)))
             .blur_radius(px(20.0))
             .spread_radius(px(-4.0)),
-        // Crisp tight contact shadow
         BoxShadow::new(px(0.0), px(2.0), sh.alpha(lerp_f32(0.07, 0.28, d)))
             .blur_radius(px(5.0))
             .spread_radius(px(-1.0)),
-        // 1px razor-sharp icy top specular rim
         BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(0.88, 0.16, d))).inset(),
-        // Soft upper frosted sheen glow
         BoxShadow::new(
             px(0.0),
             px(2.0),
@@ -91,32 +88,46 @@ pub(crate) fn glacial_card_shadows(pal: Palette) -> Vec<BoxShadow> {
         .blur_radius(px(7.0))
         .spread_radius(px(-2.0))
         .inset(),
-        // Subtle 1px bottom bevel depth
         BoxShadow::new(px(0.0), px(-1.0), sh.alpha(lerp_f32(0.10, 0.32, d))).inset(),
     ]
 }
 
-/// Elevated opaque frosted-glass popover / modal shadow stack.
+/// Elevated opaque frosted-glass popover / dropdown / modal shadow stack (borderless-ready).
 pub(crate) fn glacial_popover_shadows(pal: Palette) -> Vec<BoxShadow> {
     let d = pal_darkness(pal);
     let sh = cool_shadow_base(d);
     let hi = ice_highlight_base(d);
     vec![
-        BoxShadow::new(px(0.0), px(12.0), sh.alpha(lerp_f32(0.18, 0.56, d)))
-            .blur_radius(px(28.0))
+        BoxShadow::new(px(0.0), px(14.0), sh.alpha(lerp_f32(0.20, 0.62, d)))
+            .blur_radius(px(30.0))
             .spread_radius(px(-4.0)),
-        BoxShadow::new(px(0.0), px(3.0), sh.alpha(lerp_f32(0.10, 0.34, d)))
-            .blur_radius(px(7.0))
+        BoxShadow::new(px(0.0), px(3.0), sh.alpha(lerp_f32(0.12, 0.42, d)))
+            .blur_radius(px(8.0))
             .spread_radius(px(-1.0)),
-        BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(0.85, 0.18, d))).inset(),
+        BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(0.88, 0.18, d)))
+            .blur_radius(px(1.5))
+            .inset(),
+        BoxShadow::new(px(0.0), px(-1.0), sh.alpha(lerp_f32(0.08, 0.35, d)))
+            .blur_radius(px(1.5))
+            .inset(),
     ]
 }
 
-/// Machined recessed chassis well background (for transport bay, waveform window, tab switch).
+/// Borderless recessed chassis cavity fill (for transport bay, waveform window, tab switch).
 pub(crate) fn recessed_bay_bg(pal: Palette) -> Background {
     let d = pal_darkness(pal);
-    let top = mix_col(pal.bg, pal.panel, lerp_f32(0.16, 0.18, d)).alpha(lerp_f32(0.88, 0.92, d));
-    let bot = mix_col(pal.bg, pal.panel, lerp_f32(0.42, 0.42, d)).alpha(lerp_f32(0.82, 0.88, d));
+    let top = mix_col(
+        mix_col(pal.bg, pal.line, 0.32),
+        mix_col(pal.bg, rgb(0x040b14).into(), 0.35),
+        d,
+    )
+    .alpha(lerp_f32(0.90, 0.92, d));
+    let bot = mix_col(
+        mix_col(pal.bg, pal.panel, 0.38),
+        mix_col(pal.bg, pal.panel, 0.25),
+        d,
+    )
+    .alpha(lerp_f32(0.86, 0.88, d));
     linear_gradient(
         180.0,
         linear_color_stop(top, 0.0),
@@ -124,26 +135,23 @@ pub(crate) fn recessed_bay_bg(pal: Palette) -> Background {
     )
 }
 
-pub(crate) fn recessed_bay_border(pal: Palette) -> Hsla {
-    let d = pal_darkness(pal);
-    mix_col(pal.line, cool_shadow_base(d), lerp_f32(0.14, 0.42, d))
-        .alpha(lerp_f32(0.92, 0.85, d))
-}
-
-/// Sunken inner shadow + crisp lower chassis rim catchlight.
+/// Borderless sunken cavity shadows + soft lower catchlight lip (zero drawn border lines).
 pub(crate) fn recessed_bay_shadows(pal: Palette) -> Vec<BoxShadow> {
     let d = pal_darkness(pal);
     let sh = cool_shadow_base(d);
     let hi = ice_highlight_base(d);
     vec![
-        // Sunken top inner cavity shadow
-        BoxShadow::new(px(0.0), px(1.5), sh.alpha(lerp_f32(0.15, 0.54, d)))
-            .blur_radius(px(4.0))
+        // Deep top cavity inset shadow
+        BoxShadow::new(px(0.0), px(2.0), sh.alpha(lerp_f32(0.18, 0.64, d)))
+            .blur_radius(px(5.5))
             .inset(),
-        // Crisp inner top edge groove
-        BoxShadow::new(px(0.0), px(1.0), sh.alpha(lerp_f32(0.10, 0.38, d))).inset(),
-        // Bottom exterior catchlight lip (milled aluminum chamfer)
-        BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(0.78, 0.10, d))),
+        // Soft all-around inner ambient occlusion
+        BoxShadow::new(px(0.0), px(0.0), sh.alpha(lerp_f32(0.10, 0.38, d)))
+            .blur_radius(px(3.0))
+            .inset(),
+        // Soft exterior bottom rim catchlight
+        BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(0.82, 0.08, d)))
+            .blur_radius(px(1.5)),
     ]
 }
 
@@ -151,17 +159,19 @@ pub(crate) fn recessed_bay_shadows(pal: Palette) -> Vec<BoxShadow> {
 pub(crate) enum StudioKeyTone {
     /// Machined brushed winter-slate (Dark) / satin glacier-silver (Light).
     Neutral,
-    /// Backlit frost-cyan hero transport / primary action key.
+    /// Gently seated neutral keycap (e.g. while its dropdown menu is open).
+    NeutralLatched,
+    /// Backlit frost-cyan hero transport / active tab key.
     Accent,
-    /// Backlit warm concert-amber active / playing / alert key.
+    /// Backlit warm concert-amber playing / alert key.
     Amber,
     /// Physically latched-down amber hardware switch (e.g. HOLD ON).
     AmberLatched,
 }
 
-/// Builds a sculpted 3D tactile studio hardware keycap with machined vertical surface gradient,
-/// crisp top specular bevel, resting drop shadow, luminous hover glaze, and real depressed
-/// inner-shadow travel on mouse press.
+/// Builds a **borderless**, pure shadow-sculpted 3D tactile hardware keycap.
+/// Zero `.border_1()` strokes — physical volume, bevel light roll-off, hover lift, and mechanical
+/// pressed depression are conveyed purely through layered GPU shadows and surface gradients.
 pub(crate) fn studio_key(
     id: impl Into<ElementId>,
     tone: StudioKeyTone,
@@ -176,264 +186,337 @@ pub(crate) fn studio_key(
     let (
         rest_top,
         rest_bot,
-        rest_bdr,
         rest_shadows,
         hov_top,
         hov_bot,
-        hov_bdr,
         hov_shadows,
         act_top,
         act_bot,
-        act_bdr,
         act_shadows,
     ) = match tone {
         StudioKeyTone::Neutral => {
             let r_top = mix_col(
                 Hsla::white(),
-                mix_col(pal.btn_bg, rgb(0x88bfe8).into(), 0.19),
+                mix_col(pal.btn_bg, rgb(0x88bfe8).into(), 0.21),
                 d,
             );
             let r_bot = mix_col(
-                mix_col(pal.panel_alt, pal.line, 0.22),
-                mix_col(pal.btn_bg, rgb(0x060f1b).into(), 0.28),
-                d,
-            );
-            let r_bdr = mix_col(
-                mix_col(pal.btn_border, sh, 0.08),
-                mix_col(pal.btn_border, rgb(0x7bc2e8).into(), 0.14),
+                mix_col(pal.panel, pal.panel_alt, 0.55),
+                mix_col(pal.btn_bg, rgb(0x060f1b).into(), 0.22),
                 d,
             );
             let r_sh = vec![
-                BoxShadow::new(px(0.0), px(2.5), sh.alpha(lerp_f32(0.14, 0.48, d)))
-                    .blur_radius(px(5.0))
-                    .spread_radius(px(-1.0)),
-                BoxShadow::new(px(0.0), px(1.0), sh.alpha(lerp_f32(0.16, 0.56, d)))
-                    .blur_radius(px(0.5)),
-                BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(0.95, 0.20, d))).inset(),
-                BoxShadow::new(px(0.0), px(-1.0), sh.alpha(lerp_f32(0.12, 0.36, d))).inset(),
+                // Soft wide elevation drop shadow
+                BoxShadow::new(px(0.0), px(3.5), sh.alpha(lerp_f32(0.17, 0.58, d)))
+                    .blur_radius(px(8.5))
+                    .spread_radius(px(-1.5)),
+                // Tight grounding contact shadow (defines silhouette without a border stroke)
+                BoxShadow::new(px(0.0), px(1.0), sh.alpha(lerp_f32(0.16, 0.68, d)))
+                    .blur_radius(px(2.5)),
+                // Softly diffused top bevel light roll-off
+                BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(0.92, 0.17, d)))
+                    .blur_radius(px(2.0))
+                    .inset(),
+                // Soft lower edge depth
+                BoxShadow::new(px(0.0), px(-1.2), sh.alpha(lerp_f32(0.09, 0.36, d)))
+                    .blur_radius(px(2.0))
+                    .inset(),
             ];
 
             let h_top = mix_col(
                 Hsla::white(),
-                mix_col(pal.btn_hover, rgb(0x9bd3f5).into(), 0.18),
+                mix_col(pal.btn_hover, rgb(0x9ed6f8).into(), 0.22),
                 d,
             );
             let h_bot = mix_col(
-                mix_col(pal.panel, pal.accent, 0.07),
-                mix_col(pal.btn_hover, rgb(0x091627).into(), 0.22),
+                mix_col(Hsla::white(), pal.accent, 0.05),
+                mix_col(pal.btn_hover, rgb(0x0a1728).into(), 0.16),
                 d,
             );
-            let h_bdr = mix_col(r_bdr, pal.accent, lerp_f32(0.32, 0.36, d));
             let h_sh = vec![
-                BoxShadow::new(px(0.0), px(3.0), sh.alpha(lerp_f32(0.16, 0.52, d)))
-                    .blur_radius(px(6.0))
-                    .spread_radius(px(-1.0)),
-                BoxShadow::new(px(0.0), px(1.0), sh.alpha(lerp_f32(0.16, 0.56, d)))
-                    .blur_radius(px(0.5)),
-                BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(1.0, 0.28, d))).inset(),
-                BoxShadow::new(px(0.0), px(-1.0), sh.alpha(lerp_f32(0.12, 0.34, d))).inset(),
+                BoxShadow::new(px(0.0), px(4.5), sh.alpha(lerp_f32(0.20, 0.64, d)))
+                    .blur_radius(px(10.5))
+                    .spread_radius(px(-1.5)),
+                BoxShadow::new(px(0.0), px(1.2), sh.alpha(lerp_f32(0.18, 0.72, d)))
+                    .blur_radius(px(2.8)),
+                BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(0.98, 0.25, d)))
+                    .blur_radius(px(2.2))
+                    .inset(),
+                BoxShadow::new(px(0.0), px(-1.2), sh.alpha(lerp_f32(0.09, 0.34, d)))
+                    .blur_radius(px(2.0))
+                    .inset(),
             ];
 
             let a_top = mix_col(
-                mix_col(pal.panel_alt, pal.line, 0.38),
-                mix_col(pal.bg, pal.btn_bg, 0.45),
+                mix_col(pal.panel_alt, pal.line, 0.34),
+                mix_col(pal.bg, pal.btn_bg, 0.42),
                 d,
             );
             let a_bot = mix_col(
-                mix_col(pal.panel, pal.panel_alt, 0.50),
-                mix_col(pal.btn_bg, pal.panel, 0.35),
+                mix_col(pal.panel, pal.panel_alt, 0.48),
+                mix_col(pal.btn_bg, pal.panel, 0.32),
                 d,
             );
-            let a_bdr = mix_col(r_bdr, pal.accent, lerp_f32(0.24, 0.28, d));
             let a_sh = vec![
-                BoxShadow::new(px(0.0), px(2.0), sh.alpha(lerp_f32(0.22, 0.65, d)))
-                    .blur_radius(px(4.0))
+                BoxShadow::new(px(0.0), px(2.2), sh.alpha(lerp_f32(0.24, 0.68, d)))
+                    .blur_radius(px(5.0))
                     .inset(),
-                BoxShadow::new(px(0.0), px(1.0), sh.alpha(lerp_f32(0.16, 0.50, d))).inset(),
-                BoxShadow::new(px(0.0), px(-1.0), hi.alpha(lerp_f32(0.58, 0.10, d))).inset(),
+                BoxShadow::new(px(0.0), px(0.5), sh.alpha(lerp_f32(0.14, 0.45, d)))
+                    .blur_radius(px(1.5))
+                    .inset(),
+                BoxShadow::new(px(0.0), px(-1.0), hi.alpha(lerp_f32(0.65, 0.10, d)))
+                    .blur_radius(px(1.8))
+                    .inset(),
             ];
 
-            (r_top, r_bot, r_bdr, r_sh, h_top, h_bot, h_bdr, h_sh, a_top, a_bot, a_bdr, a_sh)
+            (r_top, r_bot, r_sh, h_top, h_bot, h_sh, a_top, a_bot, a_sh)
         }
-        StudioKeyTone::Accent => {
+        StudioKeyTone::NeutralLatched => {
             let r_top = mix_col(
-                mix_col(Hsla::white(), pal.accent, 0.08),
-                mix_col(pal.btn_bg, pal.accent, 0.30),
+                mix_col(pal.panel_alt, pal.accent, 0.08),
+                mix_col(pal.bg, pal.btn_hover, 0.52),
                 d,
             );
             let r_bot = mix_col(
-                mix_col(pal.panel_alt, pal.accent, 0.20),
-                mix_col(pal.panel, pal.accent_dim, 0.30),
+                mix_col(Hsla::white(), pal.accent, 0.06),
+                mix_col(pal.btn_bg, pal.accent_dim, 0.16),
                 d,
             );
-            let r_bdr = pal.accent.alpha(lerp_f32(0.62, 0.78, d));
             let r_sh = vec![
-                BoxShadow::new(px(0.0), px(2.5), sh.alpha(lerp_f32(0.15, 0.52, d)))
-                    .blur_radius(px(6.0))
-                    .spread_radius(px(-1.0)),
                 BoxShadow::new(px(0.0), px(0.0), pal.accent.alpha(lerp_f32(0.14, 0.22, d)))
-                    .blur_radius(px(10.0))
+                    .blur_radius(px(9.0))
                     .spread_radius(px(-2.0)),
-                BoxShadow::new(px(0.0), px(1.0), cyan_hi.alpha(lerp_f32(0.92, 0.34, d))).inset(),
-                BoxShadow::new(px(0.0), px(-1.0), sh.alpha(lerp_f32(0.16, 0.42, d))).inset(),
+                BoxShadow::new(px(0.0), px(1.8), sh.alpha(lerp_f32(0.18, 0.58, d)))
+                    .blur_radius(px(4.2))
+                    .inset(),
+                BoxShadow::new(px(0.0), px(-1.0), cyan_hi.alpha(lerp_f32(0.65, 0.18, d)))
+                    .blur_radius(px(2.0))
+                    .inset(),
+            ];
+
+            let h_top = mix_col(r_top, pal.accent, 0.06);
+            let h_bot = mix_col(r_bot, pal.accent, 0.06);
+            let h_sh = r_sh.clone();
+            let a_top = mix_col(r_top, sh, 0.08);
+            let a_bot = mix_col(r_bot, sh, 0.06);
+            let a_sh = vec![
+                BoxShadow::new(px(0.0), px(2.2), sh.alpha(lerp_f32(0.24, 0.68, d)))
+                    .blur_radius(px(5.0))
+                    .inset(),
+                BoxShadow::new(px(0.0), px(-1.0), cyan_hi.alpha(lerp_f32(0.55, 0.15, d)))
+                    .blur_radius(px(1.8))
+                    .inset(),
+            ];
+
+            (r_top, r_bot, r_sh, h_top, h_bot, h_sh, a_top, a_bot, a_sh)
+        }
+        StudioKeyTone::Accent => {
+            let r_top = mix_col(
+                mix_col(Hsla::white(), pal.accent, 0.10),
+                mix_col(pal.btn_bg, pal.accent, 0.34),
+                d,
+            );
+            let r_bot = mix_col(
+                mix_col(pal.panel_alt, pal.accent, 0.22),
+                mix_col(pal.panel, pal.accent_dim, 0.34),
+                d,
+            );
+            let r_sh = vec![
+                BoxShadow::new(px(0.0), px(3.5), sh.alpha(lerp_f32(0.18, 0.58, d)))
+                    .blur_radius(px(8.5))
+                    .spread_radius(px(-1.5)),
+                BoxShadow::new(px(0.0), px(1.0), sh.alpha(lerp_f32(0.16, 0.68, d)))
+                    .blur_radius(px(2.5)),
+                BoxShadow::new(px(0.0), px(0.0), pal.accent.alpha(lerp_f32(0.16, 0.28, d)))
+                    .blur_radius(px(12.0))
+                    .spread_radius(px(-2.0)),
+                BoxShadow::new(px(0.0), px(1.0), cyan_hi.alpha(lerp_f32(0.92, 0.32, d)))
+                    .blur_radius(px(2.4))
+                    .inset(),
+                BoxShadow::new(px(0.0), px(-1.2), sh.alpha(lerp_f32(0.12, 0.42, d)))
+                    .blur_radius(px(2.2))
+                    .inset(),
             ];
 
             let h_top = mix_col(
-                mix_col(Hsla::white(), pal.accent, 0.12),
-                mix_col(pal.btn_hover, pal.accent, 0.38),
+                mix_col(Hsla::white(), pal.accent, 0.14),
+                mix_col(pal.btn_hover, pal.accent, 0.42),
                 d,
             );
             let h_bot = mix_col(
-                mix_col(pal.panel_alt, pal.accent, 0.26),
-                mix_col(pal.panel, pal.accent_dim, 0.38),
+                mix_col(pal.panel_alt, pal.accent, 0.28),
+                mix_col(pal.panel, pal.accent_dim, 0.42),
                 d,
             );
-            let h_bdr = pal.accent.alpha(lerp_f32(0.78, 0.92, d));
             let h_sh = vec![
-                BoxShadow::new(px(0.0), px(3.0), sh.alpha(lerp_f32(0.16, 0.54, d)))
-                    .blur_radius(px(7.0))
+                BoxShadow::new(px(0.0), px(4.5), sh.alpha(lerp_f32(0.20, 0.64, d)))
+                    .blur_radius(px(10.5))
+                    .spread_radius(px(-1.5)),
+                BoxShadow::new(px(0.0), px(1.2), sh.alpha(lerp_f32(0.18, 0.72, d)))
+                    .blur_radius(px(2.8)),
+                BoxShadow::new(px(0.0), px(0.0), pal.accent.alpha(lerp_f32(0.24, 0.38, d)))
+                    .blur_radius(px(14.0))
                     .spread_radius(px(-1.0)),
-                BoxShadow::new(px(0.0), px(0.0), pal.accent.alpha(lerp_f32(0.22, 0.32, d)))
-                    .blur_radius(px(12.0))
-                    .spread_radius(px(-1.0)),
-                BoxShadow::new(px(0.0), px(1.0), cyan_hi.alpha(lerp_f32(0.98, 0.44, d))).inset(),
-                BoxShadow::new(px(0.0), px(-1.0), sh.alpha(lerp_f32(0.16, 0.40, d))).inset(),
+                BoxShadow::new(px(0.0), px(1.0), cyan_hi.alpha(lerp_f32(0.98, 0.42, d)))
+                    .blur_radius(px(2.6))
+                    .inset(),
+                BoxShadow::new(px(0.0), px(-1.2), sh.alpha(lerp_f32(0.12, 0.40, d)))
+                    .blur_radius(px(2.2))
+                    .inset(),
             ];
 
             let a_top = mix_col(
                 mix_col(pal.panel_alt, pal.accent, 0.28),
-                mix_col(pal.bg, pal.accent_dim, 0.28),
+                mix_col(pal.bg, pal.accent_dim, 0.30),
                 d,
             );
             let a_bot = mix_col(
                 mix_col(pal.panel, pal.accent, 0.18),
-                mix_col(pal.panel, pal.accent_dim, 0.34),
+                mix_col(pal.panel, pal.accent_dim, 0.36),
                 d,
             );
-            let a_bdr = pal.accent.alpha(lerp_f32(0.72, 0.85, d));
             let a_sh = vec![
-                BoxShadow::new(px(0.0), px(2.0), sh.alpha(lerp_f32(0.24, 0.66, d)))
-                    .blur_radius(px(4.5))
+                BoxShadow::new(px(0.0), px(2.2), sh.alpha(lerp_f32(0.24, 0.68, d)))
+                    .blur_radius(px(5.0))
                     .inset(),
-                BoxShadow::new(px(0.0), px(1.0), sh.alpha(lerp_f32(0.16, 0.48, d))).inset(),
-                BoxShadow::new(px(0.0), px(-1.0), cyan_hi.alpha(lerp_f32(0.55, 0.18, d))).inset(),
+                BoxShadow::new(px(0.0), px(0.5), sh.alpha(lerp_f32(0.16, 0.48, d)))
+                    .blur_radius(px(1.5))
+                    .inset(),
+                BoxShadow::new(px(0.0), px(-1.0), cyan_hi.alpha(lerp_f32(0.55, 0.18, d)))
+                    .blur_radius(px(2.0))
+                    .inset(),
             ];
 
-            (r_top, r_bot, r_bdr, r_sh, h_top, h_bot, h_bdr, h_sh, a_top, a_bot, a_bdr, a_sh)
+            (r_top, r_bot, r_sh, h_top, h_bot, h_sh, a_top, a_bot, a_sh)
         }
         StudioKeyTone::Amber => {
             let r_top = mix_col(
-                mix_col(Hsla::white(), pal.amber, 0.10),
-                mix_col(pal.btn_bg, pal.amber, 0.28),
+                mix_col(Hsla::white(), pal.amber, 0.11),
+                mix_col(pal.btn_bg, pal.amber, 0.31),
                 d,
             );
             let r_bot = mix_col(
-                mix_col(pal.panel_alt, pal.amber, 0.20),
-                mix_col(pal.panel, pal.amber, 0.16),
+                mix_col(pal.panel_alt, pal.amber, 0.22),
+                mix_col(pal.panel, pal.amber, 0.18),
                 d,
             );
-            let r_bdr = pal.amber.alpha(lerp_f32(0.62, 0.78, d));
             let r_sh = vec![
-                BoxShadow::new(px(0.0), px(2.5), sh.alpha(lerp_f32(0.15, 0.52, d)))
-                    .blur_radius(px(6.0))
-                    .spread_radius(px(-1.0)),
-                BoxShadow::new(px(0.0), px(0.0), pal.amber.alpha(lerp_f32(0.14, 0.24, d)))
-                    .blur_radius(px(10.0))
+                BoxShadow::new(px(0.0), px(3.5), sh.alpha(lerp_f32(0.18, 0.58, d)))
+                    .blur_radius(px(8.5))
+                    .spread_radius(px(-1.5)),
+                BoxShadow::new(px(0.0), px(1.0), sh.alpha(lerp_f32(0.16, 0.68, d)))
+                    .blur_radius(px(2.5)),
+                BoxShadow::new(px(0.0), px(0.0), pal.amber.alpha(lerp_f32(0.16, 0.28, d)))
+                    .blur_radius(px(12.0))
                     .spread_radius(px(-2.0)),
-                BoxShadow::new(px(0.0), px(1.0), warm_hi.alpha(lerp_f32(0.92, 0.34, d))).inset(),
-                BoxShadow::new(px(0.0), px(-1.0), sh.alpha(lerp_f32(0.16, 0.42, d))).inset(),
+                BoxShadow::new(px(0.0), px(1.0), warm_hi.alpha(lerp_f32(0.92, 0.32, d)))
+                    .blur_radius(px(2.4))
+                    .inset(),
+                BoxShadow::new(px(0.0), px(-1.2), sh.alpha(lerp_f32(0.12, 0.42, d)))
+                    .blur_radius(px(2.2))
+                    .inset(),
             ];
 
             let h_top = mix_col(
-                mix_col(Hsla::white(), pal.amber, 0.14),
-                mix_col(pal.btn_hover, pal.amber, 0.36),
+                mix_col(Hsla::white(), pal.amber, 0.16),
+                mix_col(pal.btn_hover, pal.amber, 0.39),
                 d,
             );
             let h_bot = mix_col(
-                mix_col(pal.panel_alt, pal.amber, 0.26),
-                mix_col(pal.panel, pal.amber, 0.22),
+                mix_col(pal.panel_alt, pal.amber, 0.28),
+                mix_col(pal.panel, pal.amber, 0.24),
                 d,
             );
-            let h_bdr = pal.amber.alpha(lerp_f32(0.78, 0.92, d));
             let h_sh = vec![
-                BoxShadow::new(px(0.0), px(3.0), sh.alpha(lerp_f32(0.16, 0.54, d)))
-                    .blur_radius(px(7.0))
+                BoxShadow::new(px(0.0), px(4.5), sh.alpha(lerp_f32(0.20, 0.64, d)))
+                    .blur_radius(px(10.5))
+                    .spread_radius(px(-1.5)),
+                BoxShadow::new(px(0.0), px(1.2), sh.alpha(lerp_f32(0.18, 0.72, d)))
+                    .blur_radius(px(2.8)),
+                BoxShadow::new(px(0.0), px(0.0), pal.amber.alpha(lerp_f32(0.24, 0.38, d)))
+                    .blur_radius(px(14.0))
                     .spread_radius(px(-1.0)),
-                BoxShadow::new(px(0.0), px(0.0), pal.amber.alpha(lerp_f32(0.22, 0.34, d)))
-                    .blur_radius(px(12.0))
-                    .spread_radius(px(-1.0)),
-                BoxShadow::new(px(0.0), px(1.0), warm_hi.alpha(lerp_f32(0.98, 0.44, d))).inset(),
-                BoxShadow::new(px(0.0), px(-1.0), sh.alpha(lerp_f32(0.16, 0.40, d))).inset(),
+                BoxShadow::new(px(0.0), px(1.0), warm_hi.alpha(lerp_f32(0.98, 0.42, d)))
+                    .blur_radius(px(2.6))
+                    .inset(),
+                BoxShadow::new(px(0.0), px(-1.2), sh.alpha(lerp_f32(0.12, 0.40, d)))
+                    .blur_radius(px(2.2))
+                    .inset(),
             ];
 
             let a_top = mix_col(
                 mix_col(pal.panel_alt, pal.amber, 0.28),
-                mix_col(pal.bg, pal.amber, 0.20),
+                mix_col(pal.bg, pal.amber, 0.22),
                 d,
             );
             let a_bot = mix_col(
                 mix_col(pal.panel, pal.amber, 0.18),
-                mix_col(pal.panel, pal.amber, 0.22),
-                d,
-            );
-            let a_bdr = pal.amber.alpha(lerp_f32(0.72, 0.85, d));
-            let a_sh = vec![
-                BoxShadow::new(px(0.0), px(2.0), sh.alpha(lerp_f32(0.24, 0.66, d)))
-                    .blur_radius(px(4.5))
-                    .inset(),
-                BoxShadow::new(px(0.0), px(1.0), sh.alpha(lerp_f32(0.16, 0.48, d))).inset(),
-                BoxShadow::new(px(0.0), px(-1.0), warm_hi.alpha(lerp_f32(0.55, 0.18, d))).inset(),
-            ];
-
-            (r_top, r_bot, r_bdr, r_sh, h_top, h_bot, h_bdr, h_sh, a_top, a_bot, a_bdr, a_sh)
-        }
-        StudioKeyTone::AmberLatched => {
-            // Physically latched switch: gently seated down inside the bay with warm amber glow
-            let r_top = mix_col(
-                mix_col(pal.panel_alt, pal.amber, 0.20),
-                mix_col(pal.bg, pal.amber, 0.19),
-                d,
-            );
-            let r_bot = mix_col(
-                mix_col(Hsla::white(), pal.amber, 0.16),
                 mix_col(pal.panel, pal.amber, 0.24),
                 d,
             );
-            let r_bdr = pal.amber.alpha(lerp_f32(0.68, 0.82, d));
-            let r_sh = vec![
-                BoxShadow::new(px(0.0), px(0.0), pal.amber.alpha(lerp_f32(0.14, 0.24, d)))
-                    .blur_radius(px(9.0))
-                    .spread_radius(px(-2.0)),
-                BoxShadow::new(px(0.0), px(1.5), sh.alpha(lerp_f32(0.18, 0.56, d)))
-                    .blur_radius(px(3.5))
+            let a_sh = vec![
+                BoxShadow::new(px(0.0), px(2.2), sh.alpha(lerp_f32(0.24, 0.68, d)))
+                    .blur_radius(px(5.0))
                     .inset(),
-                BoxShadow::new(px(0.0), px(-1.0), warm_hi.alpha(lerp_f32(0.65, 0.22, d))).inset(),
+                BoxShadow::new(px(0.0), px(0.5), sh.alpha(lerp_f32(0.16, 0.48, d)))
+                    .blur_radius(px(1.5))
+                    .inset(),
+                BoxShadow::new(px(0.0), px(-1.0), warm_hi.alpha(lerp_f32(0.55, 0.18, d)))
+                    .blur_radius(px(2.0))
+                    .inset(),
+            ];
+
+            (r_top, r_bot, r_sh, h_top, h_bot, h_sh, a_top, a_bot, a_sh)
+        }
+        StudioKeyTone::AmberLatched => {
+            let r_top = mix_col(
+                mix_col(pal.panel_alt, pal.amber, 0.22),
+                mix_col(pal.bg, pal.amber, 0.21),
+                d,
+            );
+            let r_bot = mix_col(
+                mix_col(Hsla::white(), pal.amber, 0.18),
+                mix_col(pal.panel, pal.amber, 0.26),
+                d,
+            );
+            let r_sh = vec![
+                BoxShadow::new(px(0.0), px(0.0), pal.amber.alpha(lerp_f32(0.16, 0.28, d)))
+                    .blur_radius(px(10.0))
+                    .spread_radius(px(-2.0)),
+                BoxShadow::new(px(0.0), px(2.0), sh.alpha(lerp_f32(0.18, 0.58, d)))
+                    .blur_radius(px(4.5))
+                    .inset(),
+                BoxShadow::new(px(0.0), px(-1.0), warm_hi.alpha(lerp_f32(0.68, 0.22, d)))
+                    .blur_radius(px(2.0))
+                    .inset(),
             ];
 
             let h_top = mix_col(r_top, pal.amber, 0.08);
             let h_bot = mix_col(r_bot, pal.amber, 0.08);
-            let h_bdr = pal.amber.alpha(lerp_f32(0.84, 0.94, d));
             let h_sh = vec![
-                BoxShadow::new(px(0.0), px(0.0), pal.amber.alpha(lerp_f32(0.20, 0.32, d)))
-                    .blur_radius(px(11.0))
+                BoxShadow::new(px(0.0), px(0.0), pal.amber.alpha(lerp_f32(0.22, 0.36, d)))
+                    .blur_radius(px(12.0))
                     .spread_radius(px(-1.0)),
-                BoxShadow::new(px(0.0), px(1.5), sh.alpha(lerp_f32(0.16, 0.52, d)))
-                    .blur_radius(px(3.5))
+                BoxShadow::new(px(0.0), px(1.8), sh.alpha(lerp_f32(0.16, 0.54, d)))
+                    .blur_radius(px(4.2))
                     .inset(),
-                BoxShadow::new(px(0.0), px(-1.0), warm_hi.alpha(lerp_f32(0.75, 0.28, d))).inset(),
+                BoxShadow::new(px(0.0), px(-1.0), warm_hi.alpha(lerp_f32(0.75, 0.28, d)))
+                    .blur_radius(px(2.0))
+                    .inset(),
             ];
 
             let a_top = mix_col(r_top, sh, 0.10);
             let a_bot = mix_col(r_bot, sh, 0.08);
-            let a_bdr = h_bdr;
             let a_sh = vec![
-                BoxShadow::new(px(0.0), px(2.0), sh.alpha(lerp_f32(0.26, 0.68, d)))
-                    .blur_radius(px(4.5))
+                BoxShadow::new(px(0.0), px(2.2), sh.alpha(lerp_f32(0.26, 0.68, d)))
+                    .blur_radius(px(5.0))
                     .inset(),
-                BoxShadow::new(px(0.0), px(-1.0), warm_hi.alpha(lerp_f32(0.50, 0.16, d))).inset(),
+                BoxShadow::new(px(0.0), px(-1.0), warm_hi.alpha(lerp_f32(0.50, 0.16, d)))
+                    .blur_radius(px(1.8))
+                    .inset(),
             ];
 
-            (r_top, r_bot, r_bdr, r_sh, h_top, h_bot, h_bdr, h_sh, a_top, a_bot, a_bdr, a_sh)
+            (r_top, r_bot, r_sh, h_top, h_bot, h_sh, a_top, a_bot, a_sh)
         }
     };
 
@@ -460,13 +543,11 @@ pub(crate) fn studio_key(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .rounded(px(5.0))
+        .rounded(px(5.5))
         .bg(rest_bg)
-        .border_1()
-        .border_color(rest_bdr)
         .shadow(rest_shadows)
-        .hover(move |s| s.bg(hov_bg).border_color(hov_bdr).shadow(hov_shadows))
-        .active(move |s| s.bg(act_bg).border_color(act_bdr).shadow(act_shadows))
+        .hover(move |s| s.bg(hov_bg).shadow(hov_shadows))
+        .active(move |s| s.bg(act_bg).shadow(act_shadows))
 }
 
 /// Miniature 5.5×5.5 px recessed hardware LED pip inside latching/mode studio keys.
@@ -506,5 +587,39 @@ pub(crate) fn render_key_led(lit_color: Option<Hsla>, pal: Palette) -> impl Into
                     ice_highlight_base(d).alpha(lerp_f32(0.75, 0.14, d)),
                 ),
             ])
+    }
+}
+
+/// `Selectable` wrapper allowing any borderless `studio_key` to act as a `Popover` trigger
+/// while reacting cleanly to the popover's live open/closed state.
+#[derive(IntoElement)]
+pub(crate) struct StudioPopoverTrigger {
+    open: bool,
+    render: Box<dyn FnOnce(bool) -> AnyElement>,
+}
+
+impl StudioPopoverTrigger {
+    pub(crate) fn new<E: IntoElement + 'static>(f: impl FnOnce(bool) -> E + 'static) -> Self {
+        Self {
+            open: false,
+            render: Box::new(move |is_open| f(is_open).into_any_element()),
+        }
+    }
+}
+
+impl Selectable for StudioPopoverTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for StudioPopoverTrigger {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        (self.render)(self.open)
     }
 }

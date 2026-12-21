@@ -15,8 +15,7 @@ use crate::library::{SortMode, TrackEntry, fmt_time};
 use crate::theme::Palette;
 use crate::ui::{
     StudioKeyTone, glacial_card_bg, glacial_card_border, glacial_card_shadows,
-    glacial_popover_shadows, recessed_bay_bg, recessed_bay_border, recessed_bay_shadows,
-    studio_key,
+    glacial_popover_shadows, recessed_bay_bg, recessed_bay_shadows, studio_key,
 };
 
 impl LinvernoApp {
@@ -438,12 +437,10 @@ impl LinvernoApp {
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap(px(4.0))
-                                    .p(px(3.0))
-                                    .rounded(px(7.0))
+                                    .gap(px(5.0))
+                                    .p(px(3.5))
+                                    .rounded(px(7.5))
                                     .bg(recessed_bay_bg(pal))
-                                    .border_1()
-                                    .border_color(recessed_bay_border(pal))
                                     .shadow(recessed_bay_shadows(pal))
                                     .child(
                                         studio_key("lib-add-files", StudioKeyTone::Neutral, pal)

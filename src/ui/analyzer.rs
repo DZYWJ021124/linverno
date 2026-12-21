@@ -15,9 +15,9 @@ use crate::library::fmt_time;
 use crate::spectrum::render_spectrum_canvas;
 use crate::theme::Palette;
 use crate::ui::{
-    StudioKeyTone, glacial_card_bg, glacial_card_border, glacial_card_shadows,
-    glacial_popover_shadows, lerp_f32, mix_col, pal_darkness, recessed_bay_bg,
-    recessed_bay_border, recessed_bay_shadows, render_key_led, studio_key,
+    StudioKeyTone, StudioPopoverTrigger, cool_shadow_base, glacial_card_bg, glacial_card_border,
+    glacial_card_shadows, glacial_popover_shadows, lerp_f32, mix_col, pal_darkness,
+    recessed_bay_bg, recessed_bay_shadows, render_key_led, studio_key,
 };
 use crate::waveform::{render_level_meter, render_waveform_canvas};
 use crate::{LinvernoApp, PlayOrder};
@@ -459,18 +459,19 @@ impl LinvernoApp {
         let play_led_bar_col = mix_col(play_fg, Hsla::white(), lerp_f32(0.14, 0.30, d));
 
         let cover_shadows = {
-            let sh = mix_col(rgb(0x0c223a).into(), rgb(0x02070e).into(), d);
+            let sh = cool_shadow_base(d);
             let mut list = vec![
-                BoxShadow::new(px(0.0), px(5.0), sh.alpha(lerp_f32(0.16, 0.50, d)))
-                    .blur_radius(px(12.0))
+                BoxShadow::new(px(0.0), px(5.0), sh.alpha(lerp_f32(0.18, 0.56, d)))
+                    .blur_radius(px(13.0))
                     .spread_radius(px(-2.0)),
-                BoxShadow::new(px(0.0), px(1.0), sh.alpha(lerp_f32(0.12, 0.38, d)))
-                    .blur_radius(px(2.0)),
+                BoxShadow::new(px(0.0), px(1.5), sh.alpha(lerp_f32(0.14, 0.48, d)))
+                    .blur_radius(px(3.0)),
                 BoxShadow::new(
                     px(0.0),
                     px(1.0),
-                    Hsla::white().alpha(lerp_f32(0.75, 0.22, d)),
+                    Hsla::white().alpha(lerp_f32(0.80, 0.22, d)),
                 )
+                .blur_radius(px(2.0))
                 .inset(),
             ];
             if self.snap.is_playing {
@@ -478,9 +479,9 @@ impl LinvernoApp {
                     BoxShadow::new(
                         px(0.0),
                         px(0.0),
-                        pal.amber.alpha(lerp_f32(0.18, 0.28, d)),
+                        pal.amber.alpha(lerp_f32(0.24, 0.36, d)),
                     )
-                    .blur_radius(px(12.0))
+                    .blur_radius(px(14.0))
                     .spread_radius(px(-1.0)),
                 );
             }
@@ -493,12 +494,6 @@ impl LinvernoApp {
             .rounded(px(7.0))
             .overflow_hidden()
             .bg(pal.panel_alt)
-            .border_1()
-            .border_color(if self.snap.is_playing {
-                pal.amber.alpha(0.72)
-            } else {
-                glacial_card_border(pal)
-            })
             .shadow(cover_shadows)
             .flex()
             .items_center()
@@ -824,7 +819,7 @@ impl LinvernoApp {
                                                     .child(signal_path_popover),
                                             ),
                                     )
-                                    // Recessed precision waveform scrub bay
+                                    // Borderless recessed precision waveform scrub bay
                                     .child(
                                         div()
                                             .id("waveform-scrub")
@@ -832,11 +827,9 @@ impl LinvernoApp {
                                             .w_full()
                                             .cursor_pointer()
                                             .bg(recessed_bay_bg(pal))
-                                            .border_1()
-                                            .border_color(recessed_bay_border(pal))
-                                            .rounded(px(6.0))
+                                            .rounded(px(6.5))
                                             .shadow(recessed_bay_shadows(pal))
-                                            .px(px(5.0))
+                                            .px(px(6.0))
                                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                                 if !*hovered && !this.wave_scrubbing {
                                                     this.wave_hover_ratio = None;
@@ -921,22 +914,193 @@ impl LinvernoApp {
                                     ),
                             ),
                     )
-                    // Bottom row: Sculpted 3D machined transport bays + Recessed studio LEVEL meter
-                    .child(
+                    // Bottom row: Borderless shadow-sculpted 3D transport bays + Recessed studio LEVEL meter
+                    .child({
+                        let cur_order = self.order;
+                        let e_order = cx.entity().clone();
+                        let order_icon = |ord: PlayOrder| -> IconName {
+                            match ord {
+                                PlayOrder::Order => IconName::ListMusic,
+                                PlayOrder::RepeatAll => IconName::Repeat,
+                                PlayOrder::Shuffle => IconName::Shuffle,
+                                PlayOrder::AlbumOrder => IconName::DiscAlbum,
+                                PlayOrder::RepeatOne => IconName::Repeat1,
+                            }
+                        };
+
+                        let order_trigger = StudioPopoverTrigger::new(move |is_open| {
+                            studio_key(
+                                "btn-order",
+                                if is_open {
+                                    StudioKeyTone::NeutralLatched
+                                } else {
+                                    StudioKeyTone::Neutral
+                                },
+                                pal,
+                            )
+                            .h(px(32.0))
+                            .w(px(124.0))
+                            .px(px(10.0))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(5.0))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(5.5))
+                                            .child(render_key_led(
+                                                (cur_order != PlayOrder::Order)
+                                                    .then_some(pal.accent),
+                                                pal,
+                                            ))
+                                            .child(
+                                                Icon::new(order_icon(cur_order))
+                                                    .size(px(12.5))
+                                                    .text_color(if cur_order != PlayOrder::Order {
+                                                        pal.accent
+                                                    } else {
+                                                        pal.muted
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.text)
+                                                    .child(cur_order.label()),
+                                            ),
+                                    )
+                                    .child(
+                                        Icon::new(if is_open {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .size(px(11.5))
+                                        .text_color(if is_open { pal.accent } else { pal.muted }),
+                                    ),
+                            )
+                        });
+
+                        let order_popover = Popover::new("order-mode-pop")
+                            .anchor(Anchor::BottomLeft)
+                            .offset(px(8.0))
+                            .appearance(false)
+                            .trigger(order_trigger)
+                            .content(move |_, _, pop_cx| {
+                                let hover_row =
+                                    mix_col(pal.panel, pal.accent, lerp_f32(0.08, 0.14, d));
+                                let active_row =
+                                    mix_col(pal.panel, pal.accent, lerp_f32(0.14, 0.22, d));
+                                let mut menu = v_flex()
+                                    .w(px(236.0))
+                                    .p(px(6.0))
+                                    .gap(px(2.0))
+                                    .bg(pal.panel)
+                                    .rounded(px(9.0))
+                                    .shadow(glacial_popover_shadows(pal))
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .pt(px(4.0))
+                                            .pb(px(5.0))
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pal.muted)
+                                            .child("PLAYBACK ORDER"),
+                                    );
+
+                                for (idx, &mode) in PlayOrder::ALL.iter().enumerate() {
+                                    let is_cur = mode == cur_order;
+                                    let e_sel = e_order.clone();
+                                    menu = menu.child(
+                                        h_flex()
+                                            .id(("order-opt", idx))
+                                            .w_full()
+                                            .cursor_pointer()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .px(px(9.0))
+                                            .py(px(7.0))
+                                            .rounded(px(6.0))
+                                            .when(is_cur, |row| row.bg(active_row))
+                                            .hover(move |s| {
+                                                s.bg(if is_cur { active_row } else { hover_row })
+                                            })
+                                            .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                                e_sel.update(cx, |this, cx| {
+                                                    this.set_play_order(mode, cx);
+                                                });
+                                                state.dismiss(win, cx);
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(9.0))
+                                                    .child(
+                                                        Icon::new(order_icon(mode))
+                                                            .size(px(13.5))
+                                                            .text_color(if is_cur {
+                                                                pal.accent
+                                                            } else {
+                                                                pal.muted
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .gap(px(1.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.0))
+                                                                    .font_weight(if is_cur {
+                                                                        FontWeight::SEMIBOLD
+                                                                    } else {
+                                                                        FontWeight::MEDIUM
+                                                                    })
+                                                                    .text_color(if is_cur {
+                                                                        pal.accent
+                                                                    } else {
+                                                                        pal.text
+                                                                    })
+                                                                    .child(mode.menu_title()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(pal.muted)
+                                                                    .child(mode.menu_desc()),
+                                                            ),
+                                                    ),
+                                            )
+                                            .when(is_cur, |row| {
+                                                row.child(
+                                                    Icon::new(IconName::Check)
+                                                        .size(px(13.0))
+                                                        .text_color(pal.accent),
+                                                )
+                                            }),
+                                    );
+                                }
+                                menu
+                            });
+
                         h_flex()
                             .w_full()
                             .items_center()
                             .gap(px(10.0))
-                            // Primary Transport Bay: Prev · Play/Pause · Next · Stop
+                            // Primary Transport Bay: Prev · Play/Pause · Next · Stop (borderless)
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap(px(4.0))
-                                    .p(px(3.5))
-                                    .rounded(px(7.5))
+                                    .gap(px(5.0))
+                                    .p(px(4.0))
+                                    .rounded(px(8.0))
                                     .bg(recessed_bay_bg(pal))
-                                    .border_1()
-                                    .border_color(recessed_bay_border(pal))
                                     .shadow(recessed_bay_shadows(pal))
                                     .child(
                                         studio_key("btn-prev", StudioKeyTone::Neutral, pal)
@@ -1074,79 +1238,16 @@ impl LinvernoApp {
                                             ),
                                     ),
                             )
-                            // Mode & Analyzer Latching Switch Bay: Order · Hold
+                            // Mode & Analyzer Switch Bay: Order dropdown · HOLD latch (borderless)
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap(px(4.0))
-                                    .p(px(3.5))
-                                    .rounded(px(7.5))
+                                    .gap(px(5.0))
+                                    .p(px(4.0))
+                                    .rounded(px(8.0))
                                     .bg(recessed_bay_bg(pal))
-                                    .border_1()
-                                    .border_color(recessed_bay_border(pal))
                                     .shadow(recessed_bay_shadows(pal))
-                                    .child(
-                                        studio_key("btn-order", StudioKeyTone::Neutral, pal)
-                                            .h(px(32.0))
-                                            .min_w(px(108.0))
-                                            .px(px(11.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.order = this.order.next();
-                                                this.preloaded_for_seq = None;
-                                                this.engine.clear_preload();
-                                                if this.order == PlayOrder::Shuffle {
-                                                    let visible: Vec<usize> = this
-                                                        .filtered_sorted_tracks()
-                                                        .into_iter()
-                                                        .map(|t| t.seq)
-                                                        .collect();
-                                                    this.rebuild_shuffle_deck(
-                                                        &visible,
-                                                        this.current_seq,
-                                                        None,
-                                                    );
-                                                }
-                                                this.persist_settings();
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(render_key_led(
-                                                        (self.order != PlayOrder::Order)
-                                                            .then_some(pal.accent),
-                                                        pal,
-                                                    ))
-                                                    .child(
-                                                        Icon::new(match self.order {
-                                                            PlayOrder::Order
-                                                            | PlayOrder::AlbumOrder => {
-                                                                IconName::ListMusic
-                                                            }
-                                                            PlayOrder::Shuffle => {
-                                                                IconName::Shuffle
-                                                            }
-                                                            PlayOrder::RepeatOne => {
-                                                                IconName::Repeat1
-                                                            }
-                                                        })
-                                                        .size(px(12.5))
-                                                        .text_color(if self.order != PlayOrder::Order {
-                                                            pal.accent
-                                                        } else {
-                                                            pal.muted
-                                                        }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.0))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(pal.text)
-                                                            .child(self.order.label()),
-                                                    ),
-                                            ),
-                                    )
+                                    .child(order_popover)
                                     .child(
                                         studio_key(
                                             "btn-hold",
@@ -1208,8 +1309,8 @@ impl LinvernoApp {
                                             .flex_1()
                                             .child(render_level_meter(self.spectrum.level, pal)),
                                     ),
-                            ),
-                    ),
+                            )
+                    }),
             )
     }
 }

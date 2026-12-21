@@ -13,7 +13,7 @@ use crate::spectrum::ClipLevel;
 use crate::theme::Palette;
 use crate::ui::{
     StudioKeyTone, glacial_card_border, glacial_popover_shadows, recessed_bay_bg,
-    recessed_bay_border, recessed_bay_shadows, studio_key,
+    recessed_bay_shadows, studio_key,
 };
 use crate::{LinvernoApp, Page};
 
@@ -883,12 +883,10 @@ impl LinvernoApp {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(2.5))
-                            .p(px(2.5))
-                            .rounded(px(6.5))
+                            .gap(px(3.0))
+                            .p(px(3.0))
+                            .rounded(px(7.0))
                             .bg(recessed_bay_bg(pal))
-                            .border_1()
-                            .border_color(recessed_bay_border(pal))
                             .shadow(recessed_bay_shadows(pal))
                             .child(tab_btn(
                                 "tab-analyzer",

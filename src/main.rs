@@ -48,20 +48,30 @@ pub(crate) enum Page {
     Library,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlayOrder {
     Order,
+    RepeatAll,
     Shuffle,
     AlbumOrder,
     RepeatOne,
 }
 
 impl PlayOrder {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Order,
+        Self::RepeatAll,
+        Self::Shuffle,
+        Self::AlbumOrder,
+        Self::RepeatOne,
+    ];
+
     fn from_idx(i: u8) -> Self {
         match i {
             1 => Self::Shuffle,
             2 => Self::AlbumOrder,
             3 => Self::RepeatOne,
+            4 => Self::RepeatAll,
             _ => Self::Order,
         }
     }
@@ -72,24 +82,37 @@ impl PlayOrder {
             Self::Shuffle => 1,
             Self::AlbumOrder => 2,
             Self::RepeatOne => 3,
+            Self::RepeatAll => 4,
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Order => "Order",
+            Self::RepeatAll => "Repeat All",
             Self::Shuffle => "Shuffle",
             Self::AlbumOrder => "Alb Order",
             Self::RepeatOne => "Repeat 1",
         }
     }
 
-    pub(crate) fn next(self) -> Self {
+    pub(crate) fn menu_title(self) -> &'static str {
         match self {
-            Self::Order => Self::Shuffle,
-            Self::Shuffle => Self::AlbumOrder,
-            Self::AlbumOrder => Self::RepeatOne,
-            Self::RepeatOne => Self::Order,
+            Self::Order => "Order",
+            Self::RepeatAll => "Repeat All",
+            Self::Shuffle => "Shuffle",
+            Self::AlbumOrder => "Album Order",
+            Self::RepeatOne => "Repeat One",
+        }
+    }
+
+    pub(crate) fn menu_desc(self) -> &'static str {
+        match self {
+            Self::Order => "Sequential · Stop at end",
+            Self::RepeatAll => "Loop entire playlist",
+            Self::Shuffle => "True random Fisher-Yates",
+            Self::AlbumOrder => "Play current album tracks",
+            Self::RepeatOne => "Loop current track",
         }
     }
 }
@@ -1086,7 +1109,29 @@ impl LinvernoApp {
             }
         }
         let cur_idx = list.iter().position(|(s, _)| *s == cur_seq)?;
+        if self.order == PlayOrder::RepeatAll {
+            return Some(list[(cur_idx + 1) % list.len()].0);
+        }
         list.get(cur_idx + 1).map(|(s, _)| *s)
+    }
+
+    pub(crate) fn set_play_order(&mut self, order: PlayOrder, cx: &mut Context<Self>) {
+        if self.order == order {
+            return;
+        }
+        self.order = order;
+        self.preloaded_for_seq = None;
+        self.engine.clear_preload();
+        if self.order == PlayOrder::Shuffle {
+            let visible: Vec<usize> = self
+                .filtered_sorted_tracks()
+                .into_iter()
+                .map(|t| t.seq)
+                .collect();
+            self.rebuild_shuffle_deck(&visible, self.current_seq, None);
+        }
+        self.persist_settings();
+        cx.notify();
     }
 
     fn on_gapless_advanced(&mut self, next_seq: usize, cx: &mut Context<Self>) {
@@ -1197,7 +1242,7 @@ impl LinvernoApp {
 
         let pos = cur_idx.unwrap_or(0) as isize;
         let next = pos + delta;
-        if auto && (next < 0 || next >= list.len() as isize) {
+        if auto && self.order != PlayOrder::RepeatAll && (next < 0 || next >= list.len() as isize) {
             return None;
         }
         let wrapped = next.rem_euclid(list.len() as isize) as usize;
@@ -2208,4 +2253,25 @@ fn main() {
                 .detach();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlayOrder;
+
+    #[test]
+    fn play_order_five_modes_roundtrip_and_preserve_legacy_indices() {
+        assert_eq!(PlayOrder::ALL.len(), 5);
+        assert_eq!(PlayOrder::from_idx(0), PlayOrder::Order);
+        assert_eq!(PlayOrder::from_idx(1), PlayOrder::Shuffle);
+        assert_eq!(PlayOrder::from_idx(2), PlayOrder::AlbumOrder);
+        assert_eq!(PlayOrder::from_idx(3), PlayOrder::RepeatOne);
+        assert_eq!(PlayOrder::from_idx(4), PlayOrder::RepeatAll);
+        for &mode in &PlayOrder::ALL {
+            assert_eq!(PlayOrder::from_idx(mode.to_idx()), mode);
+            assert!(!mode.label().is_empty());
+            assert!(!mode.menu_title().is_empty());
+            assert!(!mode.menu_desc().is_empty());
+        }
+    }
 }

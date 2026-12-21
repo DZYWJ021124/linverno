@@ -465,16 +465,16 @@ pub fn render_level_meter(level: f32, pal: Palette) -> impl IntoElement {
             let oy: f32 = bounds.origin.y.into();
             let r = px(h * 0.45);
             let trough_top = if pal.dark {
-                lerp_hsla(pal.bg, pal.track_bg, 0.35)
+                lerp_hsla(pal.bg, pal.track_bg, 0.20)
             } else {
-                lerp_hsla(pal.line, pal.track_bg, 0.45)
+                lerp_hsla(pal.line, pal.track_bg, 0.35)
             };
             let trough_bot = if pal.dark {
-                pal.track_bg
+                lerp_hsla(pal.track_bg, pal.panel, 0.20)
             } else {
-                lerp_hsla(pal.track_bg, pal.panel, 0.30)
+                lerp_hsla(pal.track_bg, pal.panel, 0.45)
             };
-            // Recessed studio metering trough
+            // Borderless recessed studio metering trough
             window.paint_quad(PaintQuad {
                 bounds,
                 corner_radii: Corners::all(r),
@@ -483,8 +483,8 @@ pub fn render_level_meter(level: f32, pal: Palette) -> impl IntoElement {
                     linear_color_stop(trough_top, 0.0),
                     linear_color_stop(trough_bot, 1.0),
                 ),
-                border_widths: Edges::all(px(1.0)),
-                border_color: pal.line.alpha(if pal.dark { 0.65 } else { 0.85 }),
+                border_widths: Edges::default(),
+                border_color: transparent_black(),
                 border_style: BorderStyle::Solid,
             });
 

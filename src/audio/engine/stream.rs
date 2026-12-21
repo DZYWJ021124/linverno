@@ -1,0 +1,687 @@
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use wasapi::{AudioClient, AudioRenderClient, Handle};
+
+use crate::audio::decoder::AudioSource;
+use crate::audio::dsd::{DsdWire, pack_dsd_silence};
+use crate::audio::fft::FftAnalyzer;
+use crate::audio::resampler::SincResampler;
+
+use super::wasapi_io::pack_pcm_samples;
+use super::{LOOKAHEAD_SECS, PendingGapless, PreloadedTrack, SignalPathInfo, VISUAL_LEAD_SECS};
+
+pub(super) struct ActiveStream {
+    pub(super) audio_client: AudioClient,
+    pub(super) render_client: AudioRenderClient,
+    pub(super) event: Option<Handle>,
+    pub(super) is_exclusive_events: bool,
+    pub(super) buffer_frames: usize,
+    pub(super) last_write_t: Option<Instant>,
+    pub(super) needs_prefill: bool,
+    pub(super) out_rate: u32,
+    pub(super) fft_rate: u32,
+    pub(super) out_channels: usize,
+    pub(super) out_bits: u16,
+    pub(super) out_valid_bits: u16,
+    pub(super) out_float: bool,
+    pub(super) block_align: usize,
+    pub(super) chain_label: String,
+    pub(super) device_name: String,
+    pub(super) wasapi_mode: &'static str,
+    // Bit-perfect DSD passthrough state (`None` for PCM output)
+    pub(super) dsd_wire: Option<DsdWire>,
+    pub(super) dop_marker_phase: bool,
+    pub(super) preamble_frames: usize,
+    // Lookahead queues for zero-phase audio-visual FFT sync (pre-decoded future samples)
+    pub(super) pcm_lookahead: VecDeque<f32>,
+    pub(super) dsd_lookahead: VecDeque<u8>,
+    pub(super) source_eof: bool,
+    // Polyphase Kaiser-windowed Sinc resampler + reusable zero-alloc scratch buffers
+    pub(super) resampler: Option<SincResampler>,
+    pub(super) raw_scratch: Vec<f32>,
+    pub(super) tmp_wire: Vec<u8>,
+}
+
+impl ActiveStream {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn make_base(
+        audio_client: AudioClient,
+        render_client: AudioRenderClient,
+        event: Option<Handle>,
+        is_exclusive_events: bool,
+        out_rate: u32,
+        fft_rate: u32,
+        out_channels: usize,
+        out_bits: u16,
+        out_valid_bits: u16,
+        out_float: bool,
+        block_align: usize,
+        chain_label: String,
+        device_name: String,
+        wasapi_mode: &'static str,
+        dsd_wire: Option<DsdWire>,
+        preamble_frames: usize,
+    ) -> Self {
+        let buffer_frames = audio_client.get_buffer_size().unwrap_or(0) as usize;
+        let lookahead_cap = (((out_rate as f64) * (LOOKAHEAD_SECS + 0.06)) as usize).max(4096);
+        Self {
+            audio_client,
+            render_client,
+            event,
+            is_exclusive_events,
+            buffer_frames,
+            last_write_t: None,
+            needs_prefill: true,
+            out_rate,
+            fft_rate,
+            out_channels,
+            out_bits,
+            out_valid_bits,
+            out_float,
+            block_align,
+            chain_label,
+            device_name,
+            wasapi_mode,
+            dsd_wire,
+            dop_marker_phase: false,
+            preamble_frames,
+            pcm_lookahead: VecDeque::with_capacity(if dsd_wire.is_none() {
+                lookahead_cap * out_channels
+            } else {
+                0
+            }),
+            dsd_lookahead: VecDeque::with_capacity(if dsd_wire.is_some() {
+                lookahead_cap * block_align
+            } else {
+                0
+            }),
+            source_eof: false,
+            resampler: None,
+            raw_scratch: Vec::with_capacity(8192 * out_channels.max(2)),
+            tmp_wire: Vec::with_capacity(if dsd_wire.is_some() {
+                4096 * block_align
+            } else {
+                0
+            }),
+        }
+    }
+
+    pub(super) fn signal_path_info(
+        &self,
+        src: &AudioSource,
+        fallback_note: &Option<String>,
+    ) -> SignalPathInfo {
+        let output_format = match self.dsd_wire {
+            Some(DsdWire::Dop24In32) => {
+                format!("DoP 1.1 ({}/{}-bit PCM)", self.out_valid_bits, self.out_bits)
+            }
+            Some(DsdWire::Dop24) => "DoP 1.1 (24-bit Packed)".to_string(),
+            Some(DsdWire::Native32) => "Native DSD (U32_LE)".to_string(),
+            Some(DsdWire::Native16) => "Native DSD (U16_LE)".to_string(),
+            None if self.out_float => format!("{}-bit IEEE Float", self.out_bits),
+            None if self.out_valid_bits != self.out_bits => {
+                format!("{}/{}-bit Int PCM", self.out_valid_bits, self.out_bits)
+            }
+            None => format!("{}-bit Int PCM", self.out_bits),
+        };
+        let period_ms = if self.out_rate > 0 && self.buffer_frames > 0 {
+            (self.buffer_frames as f64 * 1000.0 / self.out_rate as f64) as f32
+        } else {
+            0.0
+        };
+        let dsd_info = src.dsd_info();
+        let src_rate = dsd_info.map(|(r, _)| r).unwrap_or_else(|| src.sample_rate());
+        let resampler_active = self.dsd_wire.is_none() && src.sample_rate() != self.out_rate;
+        SignalPathInfo {
+            source_rate: src_rate,
+            source_channels: src.channels(),
+            source_is_dsd: src.is_dsd(),
+            source_dsd_tier: dsd_info.map(|(_, t)| t.to_string()),
+            wasapi_mode: self.wasapi_mode.to_string(),
+            output_rate: self.out_rate,
+            output_format,
+            buffer_frames: self.buffer_frames,
+            period_ms,
+            device_name: self.device_name.clone(),
+            resampler_active,
+            bit_perfect_dsd: self.dsd_wire.is_some(),
+            fallback_note: fallback_note.clone(),
+        }
+    }
+
+    pub(super) fn arm_preamble(&mut self) {
+        if self.dsd_wire.is_some() {
+            self.preamble_frames = ((self.out_rate as f64) * 0.025).round() as usize;
+        }
+    }
+
+    pub(super) fn reset_resampler(&mut self) {
+        if let Some(ref mut rs) = self.resampler {
+            rs.reset();
+        }
+        self.pcm_lookahead.clear();
+        self.dsd_lookahead.clear();
+        self.source_eof = false;
+    }
+
+    #[inline]
+    fn pcm_lookahead_frames(&self) -> usize {
+        self.pcm_lookahead.len() / self.out_channels.max(1)
+    }
+
+    #[inline]
+    fn dsd_lookahead_frames(&self) -> usize {
+        self.dsd_lookahead.len() / self.block_align.max(1)
+    }
+
+    #[inline]
+    fn lookahead_target_frames(&self) -> usize {
+        ((self.out_rate as f64) * LOOKAHEAD_SECS).ceil() as usize
+    }
+
+    /// Seconds of decoded audio currently sitting in lookahead + resampler buffers (not yet in WASAPI).
+    pub(super) fn queued_lookahead_secs(&self, src_rate: u32) -> f64 {
+        let q = if self.dsd_wire.is_some() {
+            self.dsd_lookahead_frames()
+        } else {
+            self.pcm_lookahead_frames()
+        };
+        let rs_secs = self
+            .resampler
+            .as_ref()
+            .map(|r| r.buffered_src_frames() / src_rate.max(1) as f64)
+            .unwrap_or(0.0);
+        q as f64 / self.out_rate.max(1) as f64 + rs_secs
+    }
+
+    /// Estimated unplayed frames currently buffered inside the WASAPI endpoint.
+    ///
+    /// In `EventsExclusive`, `IAudioClient::GetCurrentPadding()` does not reflect smooth sub-period
+    /// progress on many drivers (`usbaudio2.sys`), so we interpolate linearly across the active
+    /// period since the last hardware write event.
+    pub(super) fn estimated_hw_padding_frames(&self) -> usize {
+        if self.is_exclusive_events {
+            match self.last_write_t {
+                Some(t) => {
+                    let elapsed = (t.elapsed().as_secs_f64() * self.out_rate.max(1) as f64)
+                        .round() as usize;
+                    self.buffer_frames.saturating_sub(elapsed)
+                }
+                None => 0,
+            }
+        } else {
+            self.audio_client.get_current_padding().unwrap_or(0) as usize
+        }
+    }
+
+    /// Total seconds between decoded source cursor and the audio currently emerging from the DAC.
+    pub(super) fn total_unplayed_secs(&self, src_rate: u32) -> f64 {
+        let pad = self.estimated_hw_padding_frames();
+        let q = if self.dsd_wire.is_some() {
+            self.dsd_lookahead_frames()
+        } else {
+            self.pcm_lookahead_frames()
+        };
+        let rs_secs = self
+            .resampler
+            .as_ref()
+            .map(|r| r.buffered_src_frames() / src_rate.max(1) as f64)
+            .unwrap_or(0.0);
+        (q + pad) as f64 / self.out_rate.max(1) as f64 + rs_secs
+    }
+
+    /// Exact lag (in `fft_rate` samples) from newest FFT ring sample back to the frame currently
+    /// emerging from the DAC, adjusted for `VISUAL_LEAD_SECS` and user `av_sync_offset_ms`
+    /// (positive offset compensates Bluetooth/wireless headphone latency).
+    pub(super) fn fft_lag_samples(&self, av_sync_offset_ms: i32) -> isize {
+        let pad = self.estimated_hw_padding_frames();
+        let lead = ((self.fft_rate as f64) * VISUAL_LEAD_SECS).round() as isize;
+        let extra = ((self.fft_rate as f64) * (av_sync_offset_ms as f64 / 1000.0)).round() as isize;
+        if self.dsd_wire.is_some() {
+            let total_wire = self.dsd_lookahead_frames() + pad;
+            let lag_fft = ((total_wire as f64) * (self.fft_rate as f64)
+                / (self.out_rate.max(1) as f64))
+                .round() as isize;
+            lag_fft - lead + extra
+        } else {
+            (self.pcm_lookahead_frames() + pad) as isize - lead + extra
+        }
+    }
+
+    /// Reads raw frames from `source`, respecting optional CUE `end_secs` boundary.
+    /// Zero heap allocations (reuses `self.raw_scratch`).
+    fn read_source_clamped(
+        raw_scratch: &mut Vec<f32>,
+        source: &mut AudioSource,
+        max_frames: usize,
+        end_secs: Option<f64>,
+    ) -> (usize, bool) {
+        let src_ch = source.channels().max(1);
+        let src_rate = source.sample_rate().max(1) as f64;
+        let mut limit = max_frames;
+        let mut hit_end = false;
+        if let Some(end) = end_secs {
+            let rem_secs = end - source.position_secs();
+            if rem_secs <= 0.0 {
+                return (0, true);
+            }
+            let rem_frames = (rem_secs * src_rate).ceil() as usize;
+            if rem_frames <= limit {
+                limit = rem_frames;
+                hit_end = true;
+            }
+        }
+        if limit == 0 {
+            return (0, true);
+        }
+        let need_samples = limit * src_ch;
+        if raw_scratch.len() < need_samples {
+            raw_scratch.resize(need_samples, 0.0);
+        }
+        let got = source.read_frames(&mut raw_scratch[..need_samples]);
+        let eof = got < limit || (hit_end && got == limit);
+        (got, eof)
+    }
+
+    /// Decodes/resamples `req_frames` of pre-volume interleaved f32 audio into `dst`.
+    /// Returns `(frames_produced, hit_source_eof)`. Zero heap allocations in steady state.
+    fn pull_pcm_chunk(
+        &mut self,
+        source: &mut AudioSource,
+        end_secs: Option<f64>,
+        req_frames: usize,
+        dst: &mut Vec<f32>,
+    ) -> (usize, bool) {
+        let src_rate = source.sample_rate().max(1);
+        let src_ch = source.channels().max(1);
+        let out_ch = self.out_channels;
+        dst.resize(req_frames * out_ch, 0.0);
+
+        if src_rate == self.out_rate {
+            self.resampler = None;
+            let (got, hit_eof) =
+                Self::read_source_clamped(&mut self.raw_scratch, source, req_frames, end_secs);
+            if src_ch == out_ch {
+                dst[..got * out_ch].copy_from_slice(&self.raw_scratch[..got * out_ch]);
+            } else {
+                for f in 0..got {
+                    for c in 0..out_ch {
+                        let sc = c.min(src_ch - 1);
+                        dst[f * out_ch + c] = self.raw_scratch[f * src_ch + sc];
+                    }
+                }
+            }
+            (got, hit_eof)
+        } else {
+            let need_new = self
+                .resampler
+                .as_ref()
+                .map(|r| !r.matches(src_rate, self.out_rate, src_ch))
+                .unwrap_or(true);
+            if need_new {
+                self.resampler = Some(SincResampler::new(src_rate, self.out_rate, src_ch));
+            }
+            let rs = self.resampler.as_mut().unwrap();
+
+            let mut total_written = 0_usize;
+            let mut hit_eof = false;
+
+            while total_written < req_frames {
+                let got_out = rs.produce(
+                    &mut dst[total_written * out_ch..],
+                    req_frames - total_written,
+                    out_ch,
+                );
+                total_written += got_out;
+                if total_written >= req_frames {
+                    break;
+                }
+                let (got_in, src_eof) =
+                    Self::read_source_clamped(&mut self.raw_scratch, source, 1024, end_secs);
+                if got_in > 0 {
+                    rs.push_input(&self.raw_scratch, got_in);
+                }
+                if src_eof {
+                    rs.mark_eof();
+                    let flushed = rs.produce(
+                        &mut dst[total_written * out_ch..],
+                        req_frames - total_written,
+                        out_ch,
+                    );
+                    total_written += flushed;
+                    hit_eof = true;
+                    break;
+                }
+            }
+            (total_written, hit_eof)
+        }
+    }
+
+    /// Tops up the PCM lookahead queue to at least `min_frames`, feeding newly decoded samples to FFT.
+    /// When `source` hits EOF and a compatible `preloaded` next track is ready, seamlessly swaps into
+    /// Track B without stopping WASAPI or emitting a single silent sample (true gapless playback!).
+    #[allow(clippy::too_many_arguments)]
+    fn top_up_pcm(
+        &mut self,
+        source: &mut AudioSource,
+        cur_end_secs: &mut Option<f64>,
+        cur_dur_secs: f64,
+        exclusive: bool,
+        preloaded: &mut Option<PreloadedTrack>,
+        pending_gapless: &mut Option<PendingGapless>,
+        min_frames: usize,
+        tmp_f32: &mut Vec<f32>,
+        fft: &mut FftAnalyzer,
+    ) {
+        let out_ch = self.out_channels;
+        while !self.source_eof && self.pcm_lookahead_frames() < min_frames {
+            let need = (min_frames - self.pcm_lookahead_frames()).max(512);
+            let (got, hit_eof) = self.pull_pcm_chunk(source, *cur_end_secs, need, tmp_f32);
+            if got > 0 {
+                let slice = &tmp_f32[..got * out_ch];
+                fft.push_interleaved(slice, out_ch);
+                self.pcm_lookahead.extend(slice.iter().copied());
+            }
+            if hit_eof {
+                // Attempt sample-accurate gapless handoff into preloaded next track
+                let can_chain = pending_gapless.is_none()
+                    && preloaded.as_ref().is_some_and(|next| {
+                        !next.source.is_dsd()
+                            && next.source.channels() == source.channels()
+                            && (!exclusive || next.source.sample_rate() == source.sample_rate())
+                    });
+
+                if can_chain {
+                    if let Some(next) = preloaded.take() {
+                        let boundary_frames = self.pcm_lookahead_frames();
+                        let rate_changed = next.source.sample_rate() != source.sample_rate();
+                        *source = next.source;
+                        *cur_end_secs = next.end_secs;
+                        if rate_changed {
+                            self.resampler = None;
+                        }
+                        *pending_gapless = Some(PendingGapless {
+                            boundary_frames,
+                            prev_dur_secs: cur_dur_secs,
+                            track_seq: next.track_seq,
+                            path: next.path,
+                            rg_gain_db: next.rg_gain_db,
+                            rg_peak: next.rg_peak,
+                            start_secs: next.start_secs,
+                            end_secs: next.end_secs,
+                        });
+                        // Keep topping up lookahead straight into Track B with 0 silent samples!
+                        continue;
+                    }
+                }
+                self.source_eof = true;
+                break;
+            }
+            if got == 0 {
+                self.source_eof = true;
+                break;
+            }
+        }
+    }
+
+    /// Tops up the bit-perfect DSD wire lookahead queue and feeds its 44.1 kHz CIC3 monitor tap to FFT.
+    /// Zero heap allocations (reuses `self.tmp_wire`).
+    fn top_up_dsd(
+        &mut self,
+        dsd: &mut crate::audio::dsd::DsdDecoder,
+        wire: DsdWire,
+        min_frames: usize,
+        tap_f32: &mut Vec<f32>,
+        fft: &mut FftAnalyzer,
+    ) {
+        let out_ch = self.out_channels;
+        let frame_bytes = self.block_align;
+        let tap_ch = dsd.channels().clamp(1, 2);
+        while !self.source_eof && self.dsd_lookahead_frames() < min_frames {
+            let need = (min_frames - self.dsd_lookahead_frames()).max(512);
+            let need_bytes = need * frame_bytes;
+            if self.tmp_wire.len() < need_bytes {
+                self.tmp_wire.resize(need_bytes, 0);
+            }
+            let got = dsd.read_bitstream_and_tap(
+                wire,
+                need,
+                out_ch,
+                &mut self.tmp_wire[..need_bytes],
+                &mut self.dop_marker_phase,
+                tap_f32,
+            );
+            if got > 0 {
+                self.dsd_lookahead
+                    .extend(self.tmp_wire[..got * frame_bytes].iter().copied());
+                if !tap_f32.is_empty() {
+                    fft.push_interleaved(tap_f32, tap_ch);
+                }
+            }
+            if got < need {
+                self.source_eof = true;
+                break;
+            }
+        }
+    }
+
+    /// Pulls `n_out_frames` through the zero-phase lookahead queue and writes to WASAPI.
+    /// Returns `Ok((eof, frames_written, gapless_crossed))` or `Err(...)` if the audio device disconnected.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_and_write(
+        &mut self,
+        source: &mut AudioSource,
+        cur_end_secs: &mut Option<f64>,
+        cur_dur_secs: f64,
+        exclusive: bool,
+        preloaded: &mut Option<PreloadedTrack>,
+        pending_gapless: &mut Option<PendingGapless>,
+        n_out_frames: usize,
+        volume: f32,
+        norm_gain_cur: &mut f32,
+        norm_gain_target: f32,
+        fade_in_rem: &mut usize,
+        out_f32: &mut Vec<f32>,
+        out_bytes: &mut Vec<u8>,
+        fft: &mut FftAnalyzer,
+    ) -> Result<(bool, usize, bool), String> {
+        if n_out_frames == 0 {
+            return Ok((false, 0, false));
+        }
+
+        let lookahead_target = self.lookahead_target_frames();
+
+        // ── Bit-Perfect DSD Bitstream Path (DoP 1.1 / Native DSD U32/U16) ──
+        if let Some(wire) = self.dsd_wire {
+            if let Some(dsd) = source.as_dsd_mut() {
+                let out_ch = self.out_channels;
+                let frame_bytes = self.block_align;
+                out_bytes.resize(n_out_frames * frame_bytes, 0);
+
+                let mut off_frames = 0_usize;
+                if self.preamble_frames > 0 {
+                    let pre = self.preamble_frames.min(n_out_frames);
+                    pack_dsd_silence(
+                        wire,
+                        pre,
+                        out_ch,
+                        &mut out_bytes[..pre * frame_bytes],
+                        &mut self.dop_marker_phase,
+                    );
+                    self.preamble_frames -= pre;
+                    off_frames += pre;
+                }
+
+                let rem_frames = n_out_frames - off_frames;
+                let mut eof = false;
+                let mut written_data = 0_usize;
+                if self.preamble_frames == 0 && rem_frames > 0 {
+                    self.top_up_dsd(dsd, wire, rem_frames + lookahead_target, out_f32, fft);
+                    let pop_frames = rem_frames.min(self.dsd_lookahead_frames());
+                    let pop_bytes = pop_frames * frame_bytes;
+                    let dst_off = off_frames * frame_bytes;
+                    for b in &mut out_bytes[dst_off..dst_off + pop_bytes] {
+                        *b = self.dsd_lookahead.pop_front().unwrap_or(0);
+                    }
+                    written_data = pop_frames;
+                    if pop_frames < rem_frames {
+                        let tail = rem_frames - pop_frames;
+                        pack_dsd_silence(
+                            wire,
+                            tail,
+                            out_ch,
+                            &mut out_bytes[(off_frames + pop_frames) * frame_bytes..],
+                            &mut self.dop_marker_phase,
+                        );
+                    }
+                    if self.source_eof && self.dsd_lookahead.is_empty() {
+                        eof = true;
+                    }
+                }
+
+                self.render_client
+                    .write_to_device(out_bytes, None)
+                    .map_err(|e| format!("WASAPI write failed: {e}"))?;
+                return Ok((eof, off_frames + written_data, false));
+            }
+        }
+
+        // ── PCM Path (Shared & Exclusive, native & Sinc-resampled, gapless-capable) ──
+        let out_ch = self.out_channels;
+        self.top_up_pcm(
+            source,
+            cur_end_secs,
+            cur_dur_secs,
+            exclusive,
+            preloaded,
+            pending_gapless,
+            n_out_frames + lookahead_target,
+            out_f32,
+            fft,
+        );
+
+        let pop_frames = n_out_frames.min(self.pcm_lookahead_frames());
+        out_f32.resize(n_out_frames * out_ch, 0.0);
+        for s in &mut out_f32[..pop_frames * out_ch] {
+            *s = self.pcm_lookahead.pop_front().unwrap_or(0.0);
+        }
+        if pop_frames < n_out_frames {
+            out_f32[pop_frames * out_ch..].fill(0.0);
+        }
+
+        let mut gapless_crossed = false;
+        if let Some(pg) = pending_gapless.as_mut() {
+            if pop_frames >= pg.boundary_frames {
+                pg.boundary_frames = 0;
+                gapless_crossed = true;
+            } else {
+                pg.boundary_frames -= pop_frames;
+            }
+        }
+
+        let eof = self.source_eof && self.pcm_lookahead.is_empty();
+        let written_frames = pop_frames;
+
+        // Apply volume + smooth 5 ms slewed loudness normalization + anti-click short fade-in
+        let slew_step = 1.0 / ((self.out_rate as f32 * 0.005).max(1.0));
+        let mut out_clipped = false;
+        for f in 0..n_out_frames {
+            let diff = norm_gain_target - *norm_gain_cur;
+            if diff.abs() <= slew_step {
+                *norm_gain_cur = norm_gain_target;
+            } else {
+                *norm_gain_cur += diff.signum() * slew_step;
+            }
+            let fade = if *fade_in_rem > 0 {
+                let g = 1.0 - (*fade_in_rem as f32 / 512.0);
+                *fade_in_rem -= 1;
+                g.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let g = volume * *norm_gain_cur * fade;
+            for c in 0..out_ch {
+                let scaled = out_f32[f * out_ch + c] * g;
+                if scaled.abs() > 0.999 {
+                    out_clipped = true;
+                }
+                out_f32[f * out_ch + c] = scaled.clamp(-1.0, 1.0);
+            }
+        }
+        if out_clipped {
+            fft.mark_output_clip();
+        }
+
+        // Pack into target WASAPI byte format (zero-padded LSB for 24-in-32, clamped integer ranges)
+        out_bytes.resize(n_out_frames * self.block_align, 0);
+        pack_pcm_samples(
+            out_f32,
+            out_bytes,
+            self.out_bits,
+            self.out_valid_bits,
+            self.out_float,
+        );
+
+        self.render_client
+            .write_to_device(out_bytes, None)
+            .map_err(|e| format!("WASAPI write failed: {e}"))?;
+        Ok((eof, written_frames, gapless_crossed))
+    }
+
+    /// Pre-fills the initial endpoint buffer if needed, drains any stale event signal, and starts
+    /// the WASAPI stream. On resume from a non-reset pause (`needs_prefill == false`), starts the
+    /// stream directly without calling `GetBuffer()` on an already-filled Exclusive buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefill_and_start(
+        &mut self,
+        source: &mut AudioSource,
+        cur_end_secs: &mut Option<f64>,
+        cur_dur_secs: f64,
+        exclusive: bool,
+        preloaded: &mut Option<PreloadedTrack>,
+        pending_gapless: &mut Option<PendingGapless>,
+        volume: f32,
+        norm_gain_cur: &mut f32,
+        norm_gain_target: f32,
+        fade_in_rem: &mut usize,
+        out_f32: &mut Vec<f32>,
+        out_bytes: &mut Vec<u8>,
+        fft: &mut FftAnalyzer,
+    ) -> Result<(), String> {
+        if self.needs_prefill {
+            if let Some(ref ev) = self.event {
+                let _ = ev.wait_for_event(0);
+            }
+            let avail = self
+                .audio_client
+                .get_available_space_in_frames()
+                .map_err(|e| format!("WASAPI get_available_space: {e}"))?
+                as usize;
+            if avail > 0 {
+                self.fill_and_write(
+                    source,
+                    cur_end_secs,
+                    cur_dur_secs,
+                    exclusive,
+                    preloaded,
+                    pending_gapless,
+                    avail,
+                    volume,
+                    norm_gain_cur,
+                    norm_gain_target,
+                    fade_in_rem,
+                    out_f32,
+                    out_bytes,
+                    fft,
+                )?;
+            }
+        }
+        self.audio_client
+            .start_stream()
+            .map_err(|e| format!("WASAPI start_stream: {e}"))?;
+        self.needs_prefill = false;
+        self.last_write_t = Some(Instant::now());
+        Ok(())
+    }
+}

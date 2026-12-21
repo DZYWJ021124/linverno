@@ -1,0 +1,721 @@
+mod library_ops;
+mod playback;
+mod render;
+mod shortcuts;
+
+use std::cell::Cell;
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
+use gpui_kit::*;
+
+use crate::audio::{AudioDeviceInfo, AudioEngine, AudioSnapshot, DsdMode};
+use crate::capture;
+use crate::library::{SortMode, TrackEntry, collect_track_metas, track_key};
+use crate::shuffle::ShuffleRng;
+use crate::spectrum::SpectrumState;
+use crate::storage::{
+    AppSettings, load_library, load_settings, save_library, save_settings, save_settings_async,
+};
+use crate::tags::TrackMeta;
+use crate::theme::apply_gpui_theme;
+use crate::transition::ThemeTransition;
+use crate::win_integration::{
+    IpcEvent, MediaKeyCommand, SingleInstanceGuard, SmtcBridge, restore_and_focus_window,
+};
+
+#[derive(Clone)]
+pub(crate) struct CoverLightbox {
+    pub(crate) image: Option<Arc<RenderImage>>,
+    pub(crate) orig_dims: Option<(u32, u32)>,
+    pub(crate) title: String,
+    pub(crate) subtitle: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page {
+    Analyzer,
+    Library,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlayOrder {
+    Order,
+    RepeatAll,
+    Shuffle,
+    AlbumOrder,
+    RepeatOne,
+}
+
+impl PlayOrder {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Order,
+        Self::RepeatAll,
+        Self::Shuffle,
+        Self::AlbumOrder,
+        Self::RepeatOne,
+    ];
+
+    pub(crate) fn from_idx(i: u8) -> Self {
+        match i {
+            1 => Self::Shuffle,
+            2 => Self::AlbumOrder,
+            3 => Self::RepeatOne,
+            4 => Self::RepeatAll,
+            _ => Self::Order,
+        }
+    }
+
+    pub(crate) fn to_idx(self) -> u8 {
+        match self {
+            Self::Order => 0,
+            Self::Shuffle => 1,
+            Self::AlbumOrder => 2,
+            Self::RepeatOne => 3,
+            Self::RepeatAll => 4,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Order => "Order",
+            Self::RepeatAll => "Repeat All",
+            Self::Shuffle => "Shuffle",
+            Self::AlbumOrder => "Alb Order",
+            Self::RepeatOne => "Repeat 1",
+        }
+    }
+
+    pub(crate) fn menu_title(self) -> &'static str {
+        match self {
+            Self::Order => "Order",
+            Self::RepeatAll => "Repeat All",
+            Self::Shuffle => "Shuffle",
+            Self::AlbumOrder => "Album Order",
+            Self::RepeatOne => "Repeat One",
+        }
+    }
+
+    pub(crate) fn menu_desc(self) -> &'static str {
+        match self {
+            Self::Order => "Sequential · Stop at end",
+            Self::RepeatAll => "Loop entire playlist",
+            Self::Shuffle => "True random Fisher-Yates",
+            Self::AlbumOrder => "Play current album tracks",
+            Self::RepeatOne => "Loop current track",
+        }
+    }
+}
+
+pub(crate) struct LinvernoApp {
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) engine: AudioEngine,
+    pub(crate) snap: AudioSnapshot,
+    pub(crate) devices: Vec<AudioDeviceInfo>,
+    pub(crate) selected_device_id: Option<String>,
+    last_ended_gen: u64,
+    last_gapless_gen: u64,
+    pub(crate) preloaded_for_seq: Option<usize>,
+
+    // Preferences
+    pub(crate) dark: bool,
+    pub(crate) page: Page,
+    pub(crate) order: PlayOrder,
+    pub(crate) exclusive: bool,
+    pub(crate) dsd_mode: DsdMode,
+    pub(crate) norm_on: bool,
+    pub(crate) norm_album_mode: bool,
+    pub(crate) norm_target_lufs: f64,
+    pub(crate) av_sync_offset_ms: i32,
+    pub(crate) fps_cap: u32,
+    pub(crate) volume_pct: f32,
+    pub(crate) muted_prev_vol: Option<f32>,
+    pub(crate) last_dir: Option<PathBuf>,
+    pub(crate) no_save: bool,
+
+    // Persisted window geometry snapshot (updated on bounds changes & close)
+    win_x: Option<f32>,
+    win_y: Option<f32>,
+    win_w: Option<f32>,
+    win_h: Option<f32>,
+    win_maximized: bool,
+
+    // Widgets
+    pub(crate) vol_slider: Entity<SliderState>,
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) search_query: String,
+    pub(crate) lib_scroll: UniformListScrollHandle,
+
+    // Library & playback state
+    pub(crate) tracks: Vec<TrackEntry>,
+    pub(crate) visible_entries_cache: Rc<Vec<TrackEntry>>,
+    visible_cache_dirty: bool,
+    pub(crate) next_seq: usize,
+    pub(crate) sort_mode: SortMode,
+    pub(crate) current_seq: Option<usize>,
+    pub(crate) selected_seq: Option<usize>,
+    pub(crate) selected_seqs: HashSet<usize>,
+    pub(crate) selection_anchor: Option<usize>,
+    pub(crate) cover_image: Option<Arc<RenderImage>>,
+    cover_png: Option<Vec<u8>>,
+    cover_gen: u64,
+    pub(crate) cover_lightbox: Option<CoverLightbox>,
+    cover_lightbox_gen: u64,
+    pub(crate) status_hint: Option<String>,
+    pub(crate) up_next: VecDeque<usize>,
+    pub(crate) clear_confirm_until: Option<Instant>,
+    pub(crate) track_info_seq: Option<usize>,
+
+    // Interactive waveform hover/scrub + overflowing long-title marquee
+    pub(crate) wave_hover_ratio: Option<f32>,
+    pub(crate) wave_scrubbing: bool,
+    pub(crate) title_marquee_secs: f32,
+    pub(crate) title_hovered: bool,
+    pub(crate) title_overflow: Rc<Cell<bool>>,
+
+    // Spectrum & on-demand RAF loop
+    pub(crate) spectrum: SpectrumState,
+    pub(crate) wave_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    theme_anim: Option<ThemeTransition>,
+    pub(crate) tab_slide_pos: f32, // 0.0 = Analyzer, 1.0 = Library
+    tab_anim_from: f32,
+    tab_anim_to: f32,
+    tab_anim_elapsed: f32,
+    tab_anim_active: bool,
+    raf_running: bool,
+    last_frame: Instant,
+    pub(crate) fps_budget_ms: f32,
+    last_paint: Instant,
+    last_pos_save: Instant,
+    shuffle_rng: ShuffleRng,
+    shuffle_deck: Vec<usize>,
+    shuffle_pos: usize,
+    synthetic_size_pending: u8,
+    was_hidden: bool,
+
+    // Windows OS integration (SMTC media keys + Single-Instance Named Pipe IPC)
+    smtc: SmtcBridge,
+    ipc_guard: Option<SingleInstanceGuard>,
+    device_lost_poll: Option<Arc<std::sync::atomic::AtomicBool>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl LinvernoApp {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        cli_add: Vec<PathBuf>,
+        cli_play: bool,
+        cli_light: bool,
+        cli_norm: bool,
+        cli_fps: Option<u32>,
+        cli_vol: Option<f32>,
+        no_save: bool,
+        ipc_guard: Option<SingleInstanceGuard>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut settings = if no_save {
+            AppSettings::default()
+        } else {
+            load_settings()
+        };
+        if cli_light {
+            settings.dark = false;
+        }
+        if cli_norm {
+            settings.norm_on = true;
+        }
+        if let Some(f) = cli_fps {
+            settings.fps_cap = f;
+        }
+        if let Some(v) = cli_vol {
+            settings.volume_pct = v.clamp(0.0, 100.0);
+        }
+
+        let dsd_mode = DsdMode::from_str(&settings.dsd_mode);
+        let engine = AudioEngine::new(
+            settings.volume_pct,
+            settings.exclusive,
+            dsd_mode,
+            settings.device_id.clone(),
+            settings.norm_on,
+            settings.norm_target_lufs,
+            settings.av_sync_offset_ms,
+            no_save,
+        );
+        let devices = engine.devices();
+
+        let vol_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(settings.volume_pct)
+        });
+
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search tracks..."));
+
+        let sub_vol = cx.subscribe(&vol_slider, |this, _, event: &SliderEvent, cx| {
+            if let SliderEvent::Change(val) = event {
+                this.volume_pct = val.end().clamp(0.0, 100.0);
+                this.engine.set_volume_pct(this.volume_pct);
+                this.persist_settings();
+                cx.notify();
+            }
+        });
+
+        let sub_search = cx.subscribe(&search_input, |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.search_query = state.read(cx).value().to_string();
+                this.mark_library_dirty();
+                cx.notify();
+            }
+        });
+
+        let sub_bounds = cx.observe_window_bounds(window, |this, win, _cx| {
+            this.record_window_bounds(win);
+            if this.synthetic_size_pending > 0 {
+                this.synthetic_size_pending -= 1;
+                return;
+            }
+            let posted = capture::post_swapchain_sync(this.dark, false);
+            this.synthetic_size_pending = this.synthetic_size_pending.saturating_add(posted);
+        });
+
+        let sub_visibility = cx.observe_window_visibility(window, |this, vis, win, cx| match vis {
+            WindowVisibility::Hidden => {
+                this.was_hidden = true;
+                this.engine.set_fft_active(false);
+            }
+            WindowVisibility::Visible => {
+                this.engine.set_fft_active(true);
+                if this.was_hidden {
+                    this.was_hidden = false;
+                    this.schedule_swapchain_resync(40, true, win, cx);
+                }
+                this.ensure_raf(win, cx);
+            }
+        });
+
+        let sub_appearance = cx.observe_window_appearance(window, |this, win, cx| {
+            this.schedule_swapchain_resync(60, true, win, cx);
+        });
+
+        let sub_display = cx.observe_window_display(window, |this, win, cx| {
+            this.schedule_swapchain_resync(50, true, win, cx);
+        });
+
+        let sub_activation = cx.observe_window_activation(window, |this, win, _cx| {
+            if win.is_window_active() {
+                let posted = capture::post_swapchain_sync(this.dark, false);
+                this.synthetic_size_pending = this.synthetic_size_pending.saturating_add(posted);
+            }
+        });
+
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        let mut next_seq = 0_usize;
+
+        if !no_save {
+            for meta in load_library() {
+                let key = track_key(&meta);
+                if seen.insert(key) {
+                    tracks.push(TrackEntry::new(next_seq, meta));
+                    next_seq += 1;
+                }
+            }
+        }
+
+        // Import any CLI --add / positional paths (supports audio files, folders, .m3u8, .cue)
+        let mut first_cli_seq = None;
+        if !cli_add.is_empty() {
+            let (added, _) = collect_track_metas(&cli_add, &mut seen);
+            for meta in added {
+                let seq = next_seq;
+                if first_cli_seq.is_none() {
+                    first_cli_seq = Some(seq);
+                }
+                tracks.push(TrackEntry::new(seq, meta));
+                next_seq += 1;
+            }
+        }
+
+        let restore_key = settings.last_track_key.clone();
+        let restore_pos = settings.last_pos_secs.max(0.0);
+
+        let now = Instant::now();
+        let mut app = Self {
+            focus_handle: cx.focus_handle(),
+            engine,
+            snap: AudioSnapshot::default(),
+            devices,
+            selected_device_id: settings.device_id,
+            last_ended_gen: 0,
+            last_gapless_gen: 0,
+            preloaded_for_seq: None,
+            dark: settings.dark,
+            page: Page::Analyzer,
+            order: PlayOrder::from_idx(settings.order_idx),
+            exclusive: settings.exclusive,
+            dsd_mode,
+            norm_on: settings.norm_on,
+            norm_album_mode: settings.norm_album_mode,
+            norm_target_lufs: settings.norm_target_lufs,
+            av_sync_offset_ms: settings.av_sync_offset_ms,
+            fps_cap: settings.fps_cap,
+            volume_pct: settings.volume_pct,
+            muted_prev_vol: None,
+            last_dir: settings.last_dir,
+            no_save,
+            win_x: settings.win_x,
+            win_y: settings.win_y,
+            win_w: settings.win_w,
+            win_h: settings.win_h,
+            win_maximized: settings.win_maximized,
+            vol_slider,
+            search_input,
+            search_query: String::new(),
+            lib_scroll: UniformListScrollHandle::new(),
+            tracks,
+            visible_entries_cache: Rc::new(Vec::new()),
+            visible_cache_dirty: true,
+            next_seq,
+            sort_mode: SortMode::from_idx(settings.sort_idx),
+            current_seq: None,
+            selected_seq: None,
+            selected_seqs: HashSet::new(),
+            selection_anchor: None,
+            cover_image: None,
+            cover_png: None,
+            cover_gen: 0,
+            cover_lightbox: None,
+            cover_lightbox_gen: 0,
+            status_hint: None,
+            up_next: VecDeque::new(),
+            clear_confirm_until: None,
+            track_info_seq: None,
+            wave_hover_ratio: None,
+            wave_scrubbing: false,
+            title_marquee_secs: 0.0,
+            title_hovered: false,
+            title_overflow: Rc::new(Cell::new(false)),
+            spectrum: SpectrumState::new(settings.db_floor),
+            wave_bounds: Rc::new(Cell::new(None)),
+            theme_anim: None,
+            tab_slide_pos: 0.0,
+            tab_anim_from: 0.0,
+            tab_anim_to: 0.0,
+            tab_anim_elapsed: 0.0,
+            tab_anim_active: false,
+            raf_running: false,
+            last_frame: now,
+            fps_budget_ms: 0.0,
+            last_paint: now,
+            last_pos_save: now,
+            shuffle_rng: ShuffleRng::from_os_entropy(),
+            shuffle_deck: Vec::new(),
+            shuffle_pos: 0,
+            synthetic_size_pending: 0,
+            was_hidden: false,
+            smtc: SmtcBridge::new(),
+            ipc_guard,
+            device_lost_poll: None,
+            _subscriptions: vec![
+                sub_vol,
+                sub_search,
+                sub_bounds,
+                sub_visibility,
+                sub_appearance,
+                sub_display,
+                sub_activation,
+            ],
+        };
+
+        capture::sync_dwm_dark_mode(app.dark);
+
+        // Persist exact final window bounds + playback position synchronously right when window closes
+        let weak_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |win, app_cx| {
+            let _ = weak_close.update(app_cx, |this, _cx| {
+                this.record_window_bounds(win);
+                this.snap = this.engine.snapshot();
+                this.persist_settings_sync();
+            });
+            true
+        });
+
+        // Start playback from CLI or restore last active track & position (paused)
+        if cli_play && !app.tracks.is_empty() {
+            let start_seq = first_cli_seq.unwrap_or(app.tracks[0].seq);
+            app.play_seq_at(start_seq, true, 0.0, window, cx);
+        } else if !no_save {
+            if let Some(ref key) = restore_key {
+                if let Some(seq) = app
+                    .tracks
+                    .iter()
+                    .find(|t| &t.path_key == key)
+                    .map(|t| t.seq)
+                {
+                    app.play_seq_at(seq, false, restore_pos as f64, window, cx);
+                }
+            }
+        }
+
+        // Start lightweight background pump for Windows SMTC media keys & Single-Instance IPC
+        // (stays 0.0% CPU and zero repaints while idle; wakes UI immediately on real OS events!)
+        app.start_os_event_pump(window, cx);
+
+        // Verify persisted library file availability asynchronously (never blocks cold startup
+        // and never silently deletes tracks from temporarily disconnected external drives).
+        app.start_async_availability_check(cx);
+
+        window.focus(&app.focus_handle, cx);
+        app
+    }
+
+    fn record_window_bounds(&mut self, window: &Window) {
+        match window.window_bounds() {
+            WindowBounds::Windowed(b) => {
+                self.win_maximized = false;
+                self.win_x = Some(f32::from(b.origin.x));
+                self.win_y = Some(f32::from(b.origin.y));
+                self.win_w = Some(f32::from(b.size.width));
+                self.win_h = Some(f32::from(b.size.height));
+            }
+            WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => {
+                self.win_maximized = true;
+                let w = f32::from(b.size.width);
+                let h = f32::from(b.size.height);
+                if w >= 600.0 && h >= 420.0 {
+                    self.win_x = Some(f32::from(b.origin.x));
+                    self.win_y = Some(f32::from(b.origin.y));
+                    self.win_w = Some(w);
+                    self.win_h = Some(h);
+                }
+            }
+        }
+    }
+
+    fn start_os_event_pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let smtc_wake = self.smtc.wake_flag.clone();
+        let ipc_wake = self.ipc_guard.as_ref().map(|g| g.wake_flag.clone());
+        let device_lost_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lost_bg = device_lost_flag.clone();
+        self.device_lost_poll = Some(device_lost_flag);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            // Brief startup delay so GPUI's native Win32 HWND is visible before SMTC attaches
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let _ = weak.update_in(cx, |this, _win, _cx| {
+                this.smtc.try_attach();
+                this.sync_smtc();
+            });
+
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(140))
+                    .await;
+                let has_smtc = smtc_wake.swap(false, std::sync::atomic::Ordering::AcqRel);
+                let has_ipc = ipc_wake
+                    .as_ref()
+                    .map(|f| f.swap(false, std::sync::atomic::Ordering::AcqRel))
+                    .unwrap_or(false);
+                let watch_lost = lost_bg.load(std::sync::atomic::Ordering::Relaxed);
+                // Strictly ZERO UI-thread wakeups while idle (0.00% CPU!)
+                if !has_smtc && !has_ipc && !watch_lost {
+                    continue;
+                }
+                let alive = weak.update_in(cx, |this, win, cx| {
+                    this.drain_os_events(win, cx);
+                    if this.snap.device_lost {
+                        let fresh = this.engine.snapshot();
+                        if !fresh.device_lost || fresh.is_playing {
+                            this.snap = fresh;
+                            this.devices = this.engine.devices();
+                            if let Some(ref f) = this.device_lost_poll {
+                                f.store(this.snap.device_lost, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            this.ensure_raf(win, cx);
+                            cx.notify();
+                        }
+                    } else if let Some(ref f) = this.device_lost_poll {
+                        f.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn drain_os_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut media_cmds = Vec::new();
+        while let Ok(cmd) = self.smtc.rx.try_recv() {
+            media_cmds.push(cmd);
+        }
+        for cmd in media_cmds {
+            match cmd {
+                MediaKeyCommand::Play => {
+                    if !self.snap.is_playing {
+                        self.toggle_play(window, cx);
+                    }
+                }
+                MediaKeyCommand::Pause => {
+                    if self.snap.is_playing {
+                        self.toggle_play(window, cx);
+                    }
+                }
+                MediaKeyCommand::Stop => self.stop(window, cx),
+                MediaKeyCommand::Next => self.step_track(1, window, cx),
+                MediaKeyCommand::Previous => self.step_track(-1, window, cx),
+            }
+        }
+
+        let mut ipc_events = Vec::new();
+        if let Some(ref guard) = self.ipc_guard {
+            while let Ok(ev) = guard.rx.try_recv() {
+                ipc_events.push(ev);
+            }
+        }
+        for ev in ipc_events {
+            restore_and_focus_window();
+            match ev {
+                IpcEvent::Activate => {
+                    cx.notify();
+                }
+                IpcEvent::OpenPaths(paths) => {
+                    self.import_paths_async(paths, true, true, window, cx);
+                }
+            }
+        }
+    }
+
+    pub(super) fn sync_smtc(&mut self) {
+        self.smtc
+            .update_status(self.snap.is_loaded, self.snap.is_playing);
+        if let Some(cur) = self.current_track() {
+            let title = cur.meta.title.clone();
+            let artist = cur.meta.artist.clone();
+            let album = cur.meta.album.clone();
+            let png = self.cover_png.clone();
+            self.smtc
+                .update_metadata(&title, &artist, &album, png.as_deref());
+        } else {
+            self.smtc.update_metadata("", "", "", None);
+        }
+    }
+
+    fn schedule_swapchain_resync(
+        &mut self,
+        delay_ms: u64,
+        force_recreate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
+            let _ = weak.update_in(cx, |this, win, cx| {
+                apply_gpui_theme(this.dark, Some(win), cx);
+                let posted = capture::post_swapchain_sync(this.dark, force_recreate);
+                this.synthetic_size_pending = this.synthetic_size_pending.saturating_add(posted);
+                win.refresh();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn build_settings_snapshot(&self) -> AppSettings {
+        let last_track_key = self.current_track().map(|t| t.path_key.clone());
+        AppSettings {
+            dark: self.dark,
+            volume_pct: self.volume_pct,
+            db_floor: self.spectrum.db_floor,
+            fps_cap: self.fps_cap,
+            exclusive: self.exclusive,
+            dsd_mode: self.dsd_mode.as_str().to_string(),
+            norm_on: self.norm_on,
+            norm_album_mode: self.norm_album_mode,
+            norm_target_lufs: self.norm_target_lufs,
+            av_sync_offset_ms: self.av_sync_offset_ms,
+            order_idx: self.order.to_idx(),
+            sort_idx: self.sort_mode.to_idx(),
+            device_id: self.selected_device_id.clone(),
+            last_dir: self.last_dir.clone(),
+            win_x: self.win_x,
+            win_y: self.win_y,
+            win_w: self.win_w,
+            win_h: self.win_h,
+            win_maximized: self.win_maximized,
+            last_track_key,
+            last_pos_secs: self.snap.position_secs,
+        }
+    }
+
+    pub(crate) fn persist_settings(&self) {
+        if self.no_save {
+            return;
+        }
+        save_settings_async(self.build_settings_snapshot());
+    }
+
+    pub(crate) fn persist_settings_sync(&self) {
+        if self.no_save {
+            return;
+        }
+        save_settings(&self.build_settings_snapshot());
+    }
+
+    pub(crate) fn persist_library(&self) {
+        if self.no_save {
+            return;
+        }
+        let metas: Vec<TrackMeta> = self.tracks.iter().map(|t| t.meta.clone()).collect();
+        save_library(&metas);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlayOrder;
+    use super::render::ease_out_quart;
+
+    #[test]
+    fn play_order_five_modes_roundtrip_and_preserve_legacy_indices() {
+        assert_eq!(PlayOrder::ALL.len(), 5);
+        assert_eq!(PlayOrder::from_idx(0), PlayOrder::Order);
+        assert_eq!(PlayOrder::from_idx(1), PlayOrder::Shuffle);
+        assert_eq!(PlayOrder::from_idx(2), PlayOrder::AlbumOrder);
+        assert_eq!(PlayOrder::from_idx(3), PlayOrder::RepeatOne);
+        assert_eq!(PlayOrder::from_idx(4), PlayOrder::RepeatAll);
+        for &mode in &PlayOrder::ALL {
+            assert_eq!(PlayOrder::from_idx(mode.to_idx()), mode);
+            assert!(!mode.label().is_empty());
+            assert!(!mode.menu_title().is_empty());
+            assert!(!mode.menu_desc().is_empty());
+        }
+    }
+
+    #[test]
+    fn tab_slide_easing_is_smooth_monotonic_and_clamped() {
+        assert_eq!(ease_out_quart(0.0), 0.0);
+        assert_eq!(ease_out_quart(1.0), 1.0);
+        let mut prev = 0.0_f32;
+        for step in 1..=20 {
+            let v = ease_out_quart(step as f32 / 20.0);
+            assert!(v > prev && v <= 1.0);
+            prev = v;
+        }
+    }
+}

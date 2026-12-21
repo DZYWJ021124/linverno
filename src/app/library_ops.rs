@@ -1,0 +1,514 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::*;
+
+use crate::library::{SortMode, TrackEntry, collect_track_metas};
+
+use super::LinvernoApp;
+
+impl LinvernoApp {
+    pub(super) fn start_async_availability_check(&self, cx: &mut Context<Self>) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        let paths: Vec<(usize, PathBuf)> = self
+            .tracks
+            .iter()
+            .map(|t| (t.seq, t.meta.path.clone()))
+            .collect();
+        cx.spawn(async move |weak, cx| {
+            let missing: HashSet<usize> = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .filter_map(|(seq, p)| if p.exists() { None } else { Some(seq) })
+                        .collect()
+                })
+                .await;
+            if missing.is_empty() {
+                return;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                for t in &mut this.tracks {
+                    if missing.contains(&t.seq) {
+                        t.offline = true;
+                    }
+                }
+                this.mark_library_dirty();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn reveal_in_explorer(&self, path: &std::path::Path) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let arg = format!("/select,\"{}\"", path.display());
+            let _ = std::process::Command::new("explorer.exe")
+                .raw_arg(arg)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+    }
+
+    pub(crate) fn mark_library_dirty(&mut self) {
+        self.visible_cache_dirty = true;
+    }
+
+    pub(crate) fn ensure_visible_cache(&mut self) {
+        if !self.visible_cache_dirty {
+            return;
+        }
+        let rows: Vec<TrackEntry> = self
+            .filtered_sorted_tracks()
+            .into_iter()
+            .cloned()
+            .collect();
+        self.visible_entries_cache = Rc::new(rows);
+        self.visible_cache_dirty = false;
+    }
+
+    pub(crate) fn filtered_sorted_tracks(&self) -> Vec<&TrackEntry> {
+        let q = self.search_query.trim().to_lowercase();
+        let mut list: Vec<&TrackEntry> = self
+            .tracks
+            .iter()
+            .filter(|t| {
+                if q.is_empty() {
+                    return true;
+                }
+                t.title_lc.contains(&q)
+                    || t.artist_lc.contains(&q)
+                    || t.album_lc.contains(&q)
+                    || t.spec_lc.contains(&q)
+            })
+            .collect();
+
+        match self.sort_mode {
+            SortMode::Import => list.sort_by_key(|t| t.seq),
+            SortMode::TitleAsc => list.sort_by(|a, b| a.title_lc.cmp(&b.title_lc)),
+            SortMode::TitleDesc => list.sort_by(|a, b| b.title_lc.cmp(&a.title_lc)),
+            SortMode::ArtistAsc => list.sort_by(|a, b| a.artist_lc.cmp(&b.artist_lc)),
+            SortMode::ArtistDesc => list.sort_by(|a, b| b.artist_lc.cmp(&a.artist_lc)),
+            SortMode::AlbumAsc => list.sort_by(|a, b| {
+                a.album_lc
+                    .cmp(&b.album_lc)
+                    .then_with(|| a.meta.disc_number.cmp(&b.meta.disc_number))
+                    .then_with(|| a.meta.track_number.cmp(&b.meta.track_number))
+                    .then_with(|| a.title_lc.cmp(&b.title_lc))
+            }),
+            SortMode::AlbumDesc => list.sort_by(|a, b| {
+                b.album_lc
+                    .cmp(&a.album_lc)
+                    .then_with(|| a.meta.disc_number.cmp(&b.meta.disc_number))
+                    .then_with(|| a.meta.track_number.cmp(&b.meta.track_number))
+                    .then_with(|| a.title_lc.cmp(&b.title_lc))
+            }),
+            SortMode::DurationAsc => list.sort_by(|a, b| {
+                a.meta
+                    .duration_secs
+                    .total_cmp(&b.meta.duration_secs)
+                    .then_with(|| a.title_lc.cmp(&b.title_lc))
+            }),
+            SortMode::DurationDesc => list.sort_by(|a, b| {
+                b.meta
+                    .duration_secs
+                    .total_cmp(&a.meta.duration_secs)
+                    .then_with(|| a.title_lc.cmp(&b.title_lc))
+            }),
+        }
+        list
+    }
+
+    pub(crate) fn import_paths_async(
+        &mut self,
+        inputs: Vec<PathBuf>,
+        auto_play_first: bool,
+        force_play_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if inputs.is_empty() {
+            return;
+        }
+        if let Some(first_dir) = inputs.iter().find_map(|p| {
+            if p.is_dir() {
+                Some(p.clone())
+            } else {
+                p.parent().map(|pp| pp.to_path_buf())
+            }
+        }) {
+            self.last_dir = Some(first_dir);
+            self.persist_settings();
+        }
+
+        let existing: HashSet<String> = self.tracks.iter().map(|t| t.path_key.clone()).collect();
+        let first_input_key = inputs.first().map(|p| crate::library::canonical_key(p));
+        self.status_hint = Some("Scanning audio files...".into());
+        cx.notify();
+
+        let win_handle = window.window_handle();
+        cx.spawn(async move |weak, cx| {
+            let metas = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut seen = existing;
+                    collect_track_metas(&inputs, &mut seen)
+                })
+                .await;
+
+            let _ = cx.update(|app| {
+                let _ = win_handle.update(app, |_, window, app| {
+                    let _ = weak.update(app, |this, cx| {
+                        let (added, skipped) = metas;
+                        let added_count = added.len();
+                        let mut first_new_seq = None;
+                        for meta in added {
+                            let seq = this.next_seq;
+                            if first_new_seq.is_none() {
+                                first_new_seq = Some(seq);
+                            }
+                            this.tracks.push(TrackEntry::new(seq, meta));
+                            this.next_seq += 1;
+                        }
+                        this.mark_library_dirty();
+                        this.persist_library();
+                        this.status_hint = Some(if skipped > 0 {
+                            format!("+{added_count} added · {skipped} skipped")
+                        } else {
+                            format!("+{added_count} added")
+                        });
+                        if force_play_first {
+                            let target = first_new_seq.or_else(|| {
+                                first_input_key.as_ref().and_then(|k| {
+                                    this.tracks
+                                        .iter()
+                                        .find(|t| &t.path_key == k)
+                                        .map(|t| t.seq)
+                                })
+                            });
+                            if let Some(seq) = target {
+                                this.play_seq(seq, true, window, cx);
+                            }
+                        } else if auto_play_first && this.current_seq.is_none() {
+                            if let Some(seq) = first_new_seq {
+                                this.play_seq(seq, true, window, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_add_files_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let start_dir = self.last_dir.clone();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |weak, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut dlg = rfd::FileDialog::new()
+                        .add_filter(
+                            "Audio & Playlists",
+                            &[
+                                "flac", "wav", "mp3", "m4a", "alac", "aac", "ogg", "aiff", "aif",
+                                "dsf", "dff", "m3u", "m3u8", "cue",
+                            ],
+                        )
+                        .add_filter("Playlists & CUE", &["m3u", "m3u8", "cue"]);
+                    if let Some(dir) = start_dir {
+                        if dir.exists() {
+                            dlg = dlg.set_directory(dir);
+                        }
+                    }
+                    dlg.pick_files().unwrap_or_default()
+                })
+                .await;
+            if !picked.is_empty() {
+                let _ = cx.update(|app| {
+                    let _ = win_handle.update(app, |_, window, app| {
+                        let _ = weak.update(app, |this, cx| {
+                            this.import_paths_async(picked, true, false, window, cx);
+                        });
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_add_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let start_dir = self.last_dir.clone();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |weak, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut dlg = rfd::FileDialog::new();
+                    if let Some(dir) = start_dir {
+                        if dir.exists() {
+                            dlg = dlg.set_directory(dir);
+                        }
+                    }
+                    dlg.pick_folder()
+                })
+                .await;
+            if let Some(folder) = picked {
+                let _ = cx.update(|app| {
+                    let _ = win_handle.update(app, |_, window, app| {
+                        let _ = weak.update(app, |this, cx| {
+                            this.import_paths_async(vec![folder], false, false, window, cx);
+                        });
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_single(&mut self, seq: usize) {
+        self.selected_seqs.clear();
+        self.selected_seqs.insert(seq);
+        self.selected_seq = Some(seq);
+        self.selection_anchor = Some(seq);
+    }
+
+    pub(crate) fn select_range_to(&mut self, visible: &[usize], target_idx: usize) {
+        if visible.is_empty() || target_idx >= visible.len() {
+            return;
+        }
+        let anchor_idx = self
+            .selection_anchor
+            .and_then(|a| visible.iter().position(|&s| s == a))
+            .unwrap_or(target_idx);
+        let lo = anchor_idx.min(target_idx);
+        let hi = anchor_idx.max(target_idx);
+        self.selected_seqs.clear();
+        for &s in &visible[lo..=hi] {
+            self.selected_seqs.insert(s);
+        }
+        self.selected_seq = Some(visible[target_idx]);
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(visible[anchor_idx]);
+        }
+    }
+
+    pub(super) fn move_library_selection(
+        &mut self,
+        delta: isize,
+        extend: bool,
+        jump_edge: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let visible: Vec<usize> = self
+            .filtered_sorted_tracks()
+            .into_iter()
+            .map(|t| t.seq)
+            .collect();
+        if visible.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .selected_seq
+            .and_then(|s| visible.iter().position(|&v| v == s));
+
+        let new_idx = match jump_edge {
+            Some(false) => 0,
+            Some(true) => visible.len() - 1,
+            None => match cur_idx {
+                Some(i) => (i as isize + delta).clamp(0, visible.len() as isize - 1) as usize,
+                None => {
+                    if delta >= 0 {
+                        0
+                    } else {
+                        visible.len() - 1
+                    }
+                }
+            },
+        };
+
+        if extend {
+            if self.selection_anchor.is_none() {
+                if let Some(i) = cur_idx {
+                    self.selection_anchor = Some(visible[i]);
+                } else {
+                    self.selection_anchor = Some(visible[new_idx]);
+                }
+            }
+            self.select_range_to(&visible, new_idx);
+        } else {
+            self.select_single(visible[new_idx]);
+        }
+        self.lib_scroll
+            .scroll_to_item(new_idx, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_selected_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut to_remove = self.selected_seqs.clone();
+        if let Some(seq) = self.selected_seq {
+            to_remove.insert(seq);
+        }
+        if to_remove.is_empty() {
+            return;
+        }
+
+        let visible_before: Vec<usize> = self
+            .filtered_sorted_tracks()
+            .into_iter()
+            .map(|t| t.seq)
+            .collect();
+        let first_idx = visible_before
+            .iter()
+            .position(|s| to_remove.contains(s))
+            .unwrap_or(0);
+
+        if let Some(cur) = self.current_seq {
+            if to_remove.contains(&cur) {
+                self.stop(window, cx);
+                self.current_seq = None;
+                self.cover_image = None;
+                self.cover_png = None;
+                self.sync_smtc();
+            }
+        }
+
+        let before_len = self.tracks.len();
+        self.tracks.retain(|t| !to_remove.contains(&t.seq));
+        self.mark_library_dirty();
+        self.up_next.retain(|s| !to_remove.contains(s));
+        if self.track_info_seq.is_some_and(|s| to_remove.contains(&s)) {
+            self.track_info_seq = None;
+        }
+        let removed_count = before_len.saturating_sub(self.tracks.len());
+
+        let visible_after: Vec<usize> = self
+            .filtered_sorted_tracks()
+            .into_iter()
+            .map(|t| t.seq)
+            .collect();
+        self.selected_seqs.clear();
+        if !visible_after.is_empty() {
+            let next_idx = first_idx.min(visible_after.len() - 1);
+            let next_seq = visible_after[next_idx];
+            self.select_single(next_seq);
+            self.lib_scroll
+                .scroll_to_item(next_idx, ScrollStrategy::Nearest);
+        } else {
+            self.selected_seq = None;
+            self.selection_anchor = None;
+        }
+
+        if removed_count > 0 {
+            self.status_hint = Some(format!("-{removed_count} removed"));
+        }
+        self.preloaded_for_seq = None;
+        self.engine.clear_preload();
+        self.persist_library();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_offline_tracks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let to_remove: HashSet<usize> = self
+            .tracks
+            .iter()
+            .filter(|t| t.offline)
+            .map(|t| t.seq)
+            .collect();
+        if to_remove.is_empty() {
+            return;
+        }
+        if let Some(cur) = self.current_seq {
+            if to_remove.contains(&cur) {
+                self.stop(window, cx);
+                self.current_seq = None;
+                self.cover_image = None;
+                self.cover_png = None;
+                self.cover_lightbox = None;
+                self.sync_smtc();
+            }
+        }
+        let count = to_remove.len();
+        self.tracks.retain(|t| !to_remove.contains(&t.seq));
+        self.up_next.retain(|s| !to_remove.contains(s));
+        self.selected_seqs.retain(|s| !to_remove.contains(s));
+        if self.selected_seq.is_some_and(|s| to_remove.contains(&s)) {
+            self.selected_seq = self.selected_seqs.iter().next().copied();
+        }
+        if self.selection_anchor.is_some_and(|s| to_remove.contains(&s)) {
+            self.selection_anchor = self.selected_seq;
+        }
+        if self.track_info_seq.is_some_and(|s| to_remove.contains(&s)) {
+            self.track_info_seq = None;
+        }
+        self.mark_library_dirty();
+        self.preloaded_for_seq = None;
+        self.engine.clear_preload();
+        self.status_hint = Some(format!("-{count} offline cleaned"));
+        self.persist_library();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn is_clear_confirm_active(&self) -> bool {
+        self.clear_confirm_until
+            .is_some_and(|deadline| Instant::now() < deadline)
+    }
+
+    pub(crate) fn request_clear_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        if self.is_clear_confirm_active() {
+            self.clear_confirm_until = None;
+            self.clear_library(window, cx);
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        self.clear_confirm_until = Some(deadline);
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(3100))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.clear_confirm_until == Some(deadline) {
+                    this.clear_confirm_until = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn clear_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop(window, cx);
+        self.tracks.clear();
+        self.mark_library_dirty();
+        self.up_next.clear();
+        self.clear_confirm_until = None;
+        self.track_info_seq = None;
+        self.current_seq = None;
+        self.selected_seq = None;
+        self.selected_seqs.clear();
+        self.selection_anchor = None;
+        self.cover_image = None;
+        self.cover_png = None;
+        self.status_hint = None;
+        self.sync_smtc();
+        self.persist_library();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+}

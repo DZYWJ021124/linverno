@@ -1,0 +1,869 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use wasapi::initialize_mta;
+
+use crate::audio::decoder::AudioSource;
+use crate::audio::dsd::DsdMode;
+use crate::audio::fft::FftAnalyzer;
+use crate::audio::loudness::{
+    self, DEFAULT_TARGET_LUFS, NormSource, normalize_gain_db, normalize_gain_db_from_tag,
+};
+
+use super::scan::{loudness_cache_key, spawn_waveform_scan};
+use super::stream::ActiveStream;
+use super::wasapi_io::{MmcssGuard, enumerate_devices, should_write_after_wait};
+use super::{AudioDeviceInfo, AudioSnapshot, Cmd, PendingGapless, PreloadedTrack};
+
+/// Self-contained state machine for the dedicated WASAPI/DSP audio thread, replacing a 1,340-line
+/// procedural loop with focused helpers (`publish`, `refresh_norm`, `reopen_stream_and_resume`,
+/// `try_prefill_and_start`).
+struct PlaybackWorker {
+    rx: mpsc::Receiver<Cmd>,
+    tx: mpsc::Sender<Cmd>,
+    shared: Arc<Mutex<AudioSnapshot>>,
+    devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
+    fft_active: Arc<AtomicBool>,
+    scan_gen: Arc<AtomicU64>,
+    volume: f32,
+    exclusive: bool,
+    dsd_mode: DsdMode,
+    device_id: Option<String>,
+    norm_on: bool,
+    norm_target_lufs: f64,
+    av_sync_offset_ms: i32,
+    no_save: bool,
+
+    source: Option<AudioSource>,
+    current_path: Option<PathBuf>,
+    cur_start_secs: f64,
+    cur_end_secs: Option<f64>,
+    stream: Option<ActiveStream>,
+    preloaded: Option<PreloadedTrack>,
+    preload_gen: Arc<AtomicU64>,
+    pending_gapless: Option<PendingGapless>,
+    playing: bool,
+    device_lost: bool,
+    was_playing_before_loss: bool,
+    cur_rg_gain: Option<f32>,
+    cur_rg_peak: Option<f32>,
+    cur_scanned_lufs: Option<(f64, f64)>,
+    norm_gain_db: f32,
+    norm_source: NormSource,
+    norm_gain_cur: f32,
+    norm_gain_target: f32,
+    fade_in_rem: usize,
+    last_error: Option<String>,
+    last_chain: String,
+    last_bit_perfect: bool,
+
+    fft: FftAnalyzer,
+    last_fft_t: Instant,
+    out_f32: Vec<f32>,
+    out_bytes: Vec<u8>,
+    applied_gen: u64,
+}
+
+impl PlaybackWorker {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        rx: mpsc::Receiver<Cmd>,
+        tx: mpsc::Sender<Cmd>,
+        shared: Arc<Mutex<AudioSnapshot>>,
+        devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
+        fft_active: Arc<AtomicBool>,
+        scan_gen: Arc<AtomicU64>,
+        volume: f32,
+        exclusive: bool,
+        dsd_mode: DsdMode,
+        device_id: Option<String>,
+        norm_on: bool,
+        norm_target_lufs: f64,
+        av_sync_offset_ms: i32,
+        no_save: bool,
+    ) -> Self {
+        Self {
+            rx,
+            tx,
+            shared,
+            devices,
+            fft_active,
+            scan_gen,
+            volume,
+            exclusive,
+            dsd_mode,
+            device_id,
+            norm_on,
+            norm_target_lufs: if norm_target_lufs.is_finite() {
+                norm_target_lufs
+            } else {
+                DEFAULT_TARGET_LUFS
+            },
+            av_sync_offset_ms,
+            no_save,
+            source: None,
+            current_path: None,
+            cur_start_secs: 0.0,
+            cur_end_secs: None,
+            stream: None,
+            preloaded: None,
+            preload_gen: Arc::new(AtomicU64::new(0)),
+            pending_gapless: None,
+            playing: false,
+            device_lost: false,
+            was_playing_before_loss: false,
+            cur_rg_gain: None,
+            cur_rg_peak: None,
+            cur_scanned_lufs: None,
+            norm_gain_db: 0.0,
+            norm_source: NormSource::Off,
+            norm_gain_cur: 1.0,
+            norm_gain_target: 1.0,
+            fade_in_rem: 0,
+            last_error: None,
+            last_chain: "SHARED · DEFAULT".to_string(),
+            last_bit_perfect: false,
+            fft: FftAnalyzer::new(),
+            last_fft_t: Instant::now(),
+            out_f32: Vec::with_capacity(8192),
+            out_bytes: Vec::with_capacity(32768),
+            applied_gen: 0,
+        }
+    }
+
+    fn is_cue_slice(&self) -> bool {
+        self.cur_start_secs > 0.0 || self.cur_end_secs.is_some()
+    }
+
+    fn current_dur_secs(&self) -> f64 {
+        match &self.source {
+            Some(src) => match self.cur_end_secs {
+                Some(e) => (e - self.cur_start_secs).max(0.0),
+                None => (src.duration_secs() - self.cur_start_secs).max(0.0),
+            },
+            None => 0.0,
+        }
+    }
+
+    /// Recomputes effective loudness normalization gain & source badge.
+    /// Pass `snap_immediate = true` on new track/stream opens, `false` to slew smoothly mid-track.
+    fn refresh_norm(&mut self, snap_immediate: bool) {
+        let (db, src_tag, target_lin) = if !self.norm_on || self.source.is_none() {
+            (0.0, NormSource::Off, 1.0)
+        } else if self.last_bit_perfect {
+            (0.0, NormSource::BitstreamNa, 1.0)
+        } else if let Some(rg) = self.cur_rg_gain {
+            let db = normalize_gain_db_from_tag(rg, self.cur_rg_peak, self.norm_target_lufs);
+            let lin = 10.0_f32.powf(db / 20.0).clamp(0.05, 4.0);
+            (db, NormSource::Tag, lin)
+        } else if let Some((lufs, pk)) = self.cur_scanned_lufs {
+            let db = normalize_gain_db(lufs, Some(pk), self.norm_target_lufs);
+            let lin = 10.0_f32.powf(db / 20.0).clamp(0.05, 4.0);
+            (db, NormSource::Scan, lin)
+        } else if !self.no_save && !self.is_cue_slice() {
+            if let Some((lufs, pk)) = self.current_path.as_ref().and_then(|p| loudness::cache_get(p))
+            {
+                self.cur_scanned_lufs = Some((lufs, pk));
+                let db = normalize_gain_db(lufs, Some(pk), self.norm_target_lufs);
+                let lin = 10.0_f32.powf(db / 20.0).clamp(0.05, 4.0);
+                (db, NormSource::Cache, lin)
+            } else {
+                (0.0, NormSource::Scanning, 1.0)
+            }
+        } else {
+            (0.0, NormSource::Scanning, 1.0)
+        };
+
+        self.norm_gain_db = db;
+        self.norm_source = src_tag;
+        self.norm_gain_target = target_lin;
+        if snap_immediate {
+            self.norm_gain_cur = target_lin;
+        }
+    }
+
+    fn publish(&self, inc_ended: bool, gapless_seq_committed: Option<usize>) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.applied_gen = self.applied_gen;
+            g.is_playing = self.playing;
+            g.is_loaded = self.source.is_some();
+            g.device_lost = self.device_lost;
+            if let Some(src) = &self.source {
+                if let (Some(pg), Some(s)) = (self.pending_gapless.as_ref(), self.stream.as_ref()) {
+                    // During the 115 ms lookahead overlap at Track A's tail, keep progress smoothly on Track A
+                    let pad = s.estimated_hw_padding_frames();
+                    let rem = (pg.boundary_frames + pad) as f64 / s.out_rate.max(1) as f64;
+                    g.position_secs = (pg.prev_dur_secs - rem).max(0.0) as f32;
+                    if pg.prev_dur_secs > 0.0 {
+                        g.duration_secs = pg.prev_dur_secs as f32;
+                    }
+                } else {
+                    let unplayed = self
+                        .stream
+                        .as_ref()
+                        .map(|s| s.total_unplayed_secs(src.sample_rate()))
+                        .unwrap_or(0.0);
+                    let dur = self.current_dur_secs();
+                    g.position_secs =
+                        (src.position_secs() - unplayed - self.cur_start_secs).max(0.0) as f32;
+                    if dur > 0.0 {
+                        g.duration_secs = dur as f32;
+                    }
+                }
+                g.sample_rate = src.sample_rate();
+            } else {
+                g.position_secs = 0.0;
+                g.duration_secs = 0.0;
+            }
+            g.rms = if self.playing { self.fft.rms } else { 0.0 };
+            g.clipped = self.playing && self.fft.clipped;
+            if self.playing {
+                g.bands_db = self.fft.bands_db;
+            } else {
+                g.bands_db.fill(-120.0);
+            }
+            g.chain_label = self.last_chain.clone();
+            g.signal_path = match (self.stream.as_ref(), self.source.as_ref()) {
+                (Some(s), Some(src)) => Some(s.signal_path_info(src, &self.last_error)),
+                _ => None,
+            };
+            g.is_bit_perfect = self.last_bit_perfect;
+            g.norm_gain_db = self.norm_gain_db;
+            g.norm_source = self.norm_source;
+            g.error = self.last_error.clone();
+            if inc_ended {
+                g.track_ended_gen = g.track_ended_gen.wrapping_add(1);
+            }
+            if let Some(gseq) = gapless_seq_committed {
+                g.gapless_advanced_gen = g.gapless_advanced_gen.wrapping_add(1);
+                g.gapless_seq = Some(gseq);
+            }
+        }
+    }
+
+    fn rewind_unplayed(&mut self) {
+        if let (Some(src), Some(s)) = (self.source.as_mut(), self.stream.as_ref()) {
+            let unplayed = s.queued_lookahead_secs(src.sample_rate());
+            if unplayed > 0.001 {
+                src.seek((src.position_secs() - unplayed).max(self.cur_start_secs));
+            }
+        }
+    }
+
+    fn open_stream_into_state(&mut self) -> bool {
+        let Some(src) = &self.source else {
+            self.stream = None;
+            self.last_chain = if self.exclusive {
+                "EXCL · IDLE"
+            } else {
+                "SHARED · IDLE"
+            }
+            .into();
+            self.last_bit_perfect = false;
+            self.last_error = None;
+            return false;
+        };
+        match ActiveStream::open(
+            self.device_id.as_deref(),
+            self.exclusive,
+            self.dsd_mode,
+            src.sample_rate(),
+            src.channels(),
+            src.dsd_info(),
+        ) {
+            Ok((s, warn)) => {
+                self.last_chain = s.chain_label.clone();
+                self.last_bit_perfect = s.dsd_wire.is_some();
+                self.last_error = warn;
+                self.stream = Some(s);
+                true
+            }
+            Err(e) => {
+                self.stream = None;
+                self.last_chain = "OUTPUT ERROR".into();
+                self.last_bit_perfect = false;
+                self.last_error = Some(e);
+                false
+            }
+        }
+    }
+
+    fn try_prefill_and_start(&mut self) -> bool {
+        let seg_dur = self.current_dur_secs();
+        let (Some(s), Some(src_ref)) = (self.stream.as_mut(), self.source.as_mut()) else {
+            return false;
+        };
+        self.fade_in_rem = 512;
+        s.arm_preamble();
+        s.prefill_and_start(
+            src_ref,
+            &mut self.cur_end_secs,
+            seg_dur,
+            self.exclusive,
+            &mut self.preloaded,
+            &mut self.pending_gapless,
+            self.volume,
+            &mut self.norm_gain_cur,
+            self.norm_gain_target,
+            &mut self.fade_in_rem,
+            &mut self.out_f32,
+            &mut self.out_bytes,
+            &mut self.fft,
+        )
+        .is_ok()
+    }
+
+    /// Stops & rewinds the active stream, negotiates a fresh WASAPI stream with current
+    /// `(device_id, exclusive, dsd_mode)`, recomputes normalization, and resumes smoothly if playing.
+    fn reopen_stream_and_resume(&mut self, mark_lost_on_fail: bool) {
+        let was_playing = self.playing || self.was_playing_before_loss;
+        self.rewind_unplayed();
+        if let Some(s) = self.stream.take() {
+            let _ = s.audio_client.stop_stream();
+        }
+        self.pending_gapless = None;
+        self.fft.clear();
+        self.playing = false;
+        self.device_lost = false;
+        if mark_lost_on_fail {
+            self.was_playing_before_loss = false;
+        }
+
+        if self.source.is_some() {
+            let opened = self.open_stream_into_state();
+            if !opened && mark_lost_on_fail {
+                self.device_lost = true;
+                self.was_playing_before_loss = was_playing;
+            }
+            self.refresh_norm(true);
+            if was_playing && self.try_prefill_and_start() {
+                self.playing = true;
+            }
+        } else {
+            self.last_bit_perfect = false;
+            self.last_chain = if self.exclusive {
+                "EXCL · DEFAULT".into()
+            } else {
+                "SHARED · DEFAULT".into()
+            };
+        }
+    }
+
+    fn handle_cmd(&mut self, cmd: Cmd) -> bool {
+        match cmd {
+            Cmd::Shutdown => {
+                if let Some(ref s) = self.stream {
+                    let _ = s.audio_client.stop_stream();
+                }
+                return false;
+            }
+            Cmd::RefreshDevices => {
+                if let Ok(mut d) = self.devices.lock() {
+                    *d = enumerate_devices();
+                }
+            }
+            Cmd::SetVolume(v) => {
+                self.volume = v.clamp(0.0, 1.0);
+            }
+            Cmd::SetAvSyncOffset(seq, ms) => {
+                self.applied_gen = self.applied_gen.max(seq);
+                self.av_sync_offset_ms = ms.clamp(-50, 200);
+                self.publish(false, None);
+            }
+            Cmd::SetNormTarget(seq, target_lufs) => {
+                self.applied_gen = self.applied_gen.max(seq);
+                if target_lufs.is_finite() {
+                    self.norm_target_lufs = target_lufs.clamp(-24.0, -9.0);
+                }
+                self.refresh_norm(false);
+                self.publish(false, None);
+            }
+            Cmd::SetNorm {
+                seq,
+                rg_gain_db,
+                rg_peak,
+                norm_on: want,
+            } => {
+                self.applied_gen = self.applied_gen.max(seq);
+                self.norm_on = want;
+                self.cur_rg_gain = rg_gain_db;
+                self.cur_rg_peak = rg_peak;
+                self.refresh_norm(false);
+                self.publish(false, None);
+            }
+            Cmd::LoudnessReady {
+                cache_key,
+                lufs,
+                peak_db,
+            } => {
+                let cur_key = self
+                    .current_path
+                    .as_ref()
+                    .map(|p| loudness_cache_key(p, self.cur_start_secs, self.cur_end_secs));
+                if cur_key.as_ref() == Some(&cache_key) {
+                    self.cur_scanned_lufs = Some((lufs, peak_db));
+                    self.refresh_norm(false);
+                    self.publish(false, None);
+                }
+            }
+            Cmd::PreloadNext {
+                track_seq,
+                path,
+                rg_gain_db,
+                rg_peak,
+                start_secs,
+                end_secs,
+            } => {
+                let already = self
+                    .preloaded
+                    .as_ref()
+                    .is_some_and(|p| p.track_seq == track_seq && p.path == path);
+                if !already {
+                    // Open & seek next track off the real-time audio thread to avoid
+                    // stalling a 10 ms Exclusive hardware period on slow disks / large files.
+                    let my_gen = self.preload_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    let pg_flag = self.preload_gen.clone();
+                    let tx_bg = self.tx.clone();
+                    thread::Builder::new()
+                        .name("linverno-preload".into())
+                        .spawn(move || {
+                            if pg_flag.load(Ordering::Acquire) != my_gen {
+                                return;
+                            }
+                            if let Ok(mut next_src) = AudioSource::open(&path) {
+                                if start_secs > 0.0 {
+                                    next_src.seek(start_secs);
+                                }
+                                if pg_flag.load(Ordering::Acquire) == my_gen {
+                                    let _ = tx_bg.send(Cmd::PreloadedReady(
+                                        my_gen,
+                                        Box::new(PreloadedTrack {
+                                            track_seq,
+                                            path,
+                                            source: next_src,
+                                            rg_gain_db,
+                                            rg_peak,
+                                            start_secs,
+                                            end_secs,
+                                        }),
+                                    ));
+                                }
+                            }
+                        })
+                        .ok();
+                }
+            }
+            Cmd::PreloadedReady(req_gen, track) => {
+                if self.preload_gen.load(Ordering::Acquire) == req_gen {
+                    self.preloaded = Some(*track);
+                }
+            }
+            Cmd::ClearPreload => {
+                self.preload_gen.fetch_add(1, Ordering::AcqRel);
+                self.preloaded = None;
+            }
+            Cmd::Load {
+                seq,
+                path,
+                auto_play,
+                rg_gain_db,
+                rg_peak,
+                norm_on: want_norm,
+                start_secs,
+                end_secs,
+                initial_pos_secs,
+            } => {
+                self.applied_gen = self.applied_gen.max(seq);
+                if let Some(s) = self.stream.take() {
+                    let _ = s.audio_client.stop_stream();
+                }
+                self.preload_gen.fetch_add(1, Ordering::AcqRel);
+                self.preloaded = None;
+                self.pending_gapless = None;
+                self.playing = false;
+                self.device_lost = false;
+                self.was_playing_before_loss = false;
+                self.fft.clear();
+                self.norm_on = want_norm;
+                self.cur_rg_gain = rg_gain_db;
+                self.cur_rg_peak = rg_peak;
+                self.cur_scanned_lufs = None;
+                self.cur_start_secs = start_secs.max(0.0);
+                self.cur_end_secs = end_secs;
+
+                match AudioSource::open(&path) {
+                    Ok(mut src) => {
+                        let seek_target = self.cur_start_secs + initial_pos_secs.max(0.0);
+                        if seek_target > 0.0 {
+                            src.seek(seek_target);
+                        }
+                        self.current_path = Some(path.clone());
+                        self.source = Some(src);
+                        if !self.open_stream_into_state() {
+                            self.device_lost = true;
+                            self.was_playing_before_loss = auto_play;
+                        }
+                        self.refresh_norm(true);
+
+                        let need_lufs = !self.last_bit_perfect
+                            && self.cur_rg_gain.is_none()
+                            && (self.is_cue_slice() || self.cur_scanned_lufs.is_none());
+                        spawn_waveform_scan(
+                            path,
+                            self.cur_start_secs,
+                            self.cur_end_secs,
+                            self.shared.clone(),
+                            self.scan_gen.clone(),
+                            self.tx.clone(),
+                            self.no_save,
+                            need_lufs,
+                        );
+
+                        if auto_play && self.try_prefill_and_start() {
+                            self.playing = true;
+                        }
+                    }
+                    Err(e) => {
+                        self.source = None;
+                        self.current_path = None;
+                        self.last_bit_perfect = false;
+                        self.norm_gain_db = 0.0;
+                        self.norm_source = NormSource::Off;
+                        self.norm_gain_target = 1.0;
+                        self.norm_gain_cur = 1.0;
+                        self.last_error = Some(e);
+                    }
+                }
+                self.publish(false, None);
+            }
+            Cmd::Play(seq) => {
+                self.applied_gen = self.applied_gen.max(seq);
+                if self.source.is_some() && !self.playing {
+                    if self.stream.is_none() {
+                        let opened = self.open_stream_into_state();
+                        self.device_lost = !opened;
+                        self.was_playing_before_loss = !opened;
+                        self.refresh_norm(true);
+                    }
+                    if self.stream.is_some() {
+                        if self.try_prefill_and_start() {
+                            self.playing = true;
+                            self.device_lost = false;
+                        } else {
+                            self.stream = None;
+                            self.device_lost = true;
+                            self.was_playing_before_loss = true;
+                            self.last_error =
+                                Some("Audio device disconnected · reconnecting…".into());
+                        }
+                    }
+                }
+                self.publish(false, None);
+            }
+            Cmd::Pause(seq) => {
+                self.applied_gen = self.applied_gen.max(seq);
+                self.was_playing_before_loss = false;
+                if self.playing {
+                    self.playing = false;
+                    if let Some(ref s) = self.stream {
+                        let _ = s.audio_client.stop_stream();
+                    }
+                }
+                self.publish(false, None);
+            }
+            Cmd::Stop(seq) => {
+                self.applied_gen = self.applied_gen.max(seq);
+                self.playing = false;
+                self.device_lost = false;
+                self.was_playing_before_loss = false;
+                self.preload_gen.fetch_add(1, Ordering::AcqRel);
+                self.preloaded = None;
+                self.pending_gapless = None;
+                if let Some(s) = self.stream.take() {
+                    let _ = s.audio_client.stop_stream();
+                }
+                if let Some(ref mut src) = self.source {
+                    src.seek(self.cur_start_secs);
+                }
+                self.fft.clear();
+                self.publish(false, None);
+            }
+            Cmd::Seek(seq, secs) => {
+                self.applied_gen = self.applied_gen.max(seq);
+                self.pending_gapless = None;
+                if let Some(ref mut src) = self.source {
+                    src.seek(self.cur_start_secs + secs.max(0.0));
+                    if let Some(ref mut s) = self.stream {
+                        s.reset_resampler();
+                        s.arm_preamble();
+                        if !self.playing {
+                            let _ = s.audio_client.reset_stream();
+                            s.needs_prefill = true;
+                            s.last_write_t = None;
+                        }
+                    }
+                    self.fade_in_rem = 256;
+                    self.fft.clear();
+                }
+                self.publish(false, None);
+            }
+            Cmd::SetExclusive(seq, want) => {
+                self.applied_gen = self.applied_gen.max(seq);
+                if self.exclusive != want {
+                    self.exclusive = want;
+                    self.reopen_stream_and_resume(false);
+                }
+                self.publish(false, None);
+            }
+            Cmd::SetDsdMode(seq, want_mode) => {
+                self.applied_gen = self.applied_gen.max(seq);
+                if self.dsd_mode != want_mode {
+                    self.dsd_mode = want_mode;
+                    if self.source.as_ref().is_some_and(|s| s.is_dsd()) {
+                        self.reopen_stream_and_resume(false);
+                    }
+                }
+                self.publish(false, None);
+            }
+            Cmd::SelectDevice(seq, id) => {
+                self.applied_gen = self.applied_gen.max(seq);
+                self.device_id = id;
+                if self.current_path.is_some() && self.source.is_some() {
+                    self.reopen_stream_and_resume(true);
+                } else {
+                    self.reopen_stream_and_resume(false);
+                }
+                self.publish(false, None);
+            }
+        }
+        true
+    }
+
+    fn try_reconnect_lost_device(&mut self) {
+        let fresh = enumerate_devices();
+        if let Ok(mut d) = self.devices.lock() {
+            *d = fresh;
+        }
+        if self.open_stream_into_state() {
+            self.device_lost = false;
+            if self.was_playing_before_loss && self.try_prefill_and_start() {
+                self.playing = true;
+            }
+            self.publish(false, None);
+        }
+    }
+
+    fn tick_active_playback(&mut self) {
+        let mut ended = false;
+        let mut lost = false;
+        let mut gapless_committed: Option<usize> = None;
+        let mut crossed_pg: Option<PendingGapless> = None;
+        let seg_dur = self.current_dur_secs();
+
+        if let (Some(s), Some(src)) = (self.stream.as_mut(), self.source.as_mut()) {
+            let wait_ms = 6_u64
+                .saturating_sub(self.last_fft_t.elapsed().as_millis() as u64)
+                .clamp(1, 6) as u32;
+            let should_write = if let Some(ref ev) = s.event {
+                let signaled = ev.wait_for_event(wait_ms).is_ok();
+                should_write_after_wait(s.is_exclusive_events, signaled)
+            } else {
+                thread::sleep(Duration::from_millis(wait_ms.min(4) as u64));
+                true
+            };
+
+            if should_write {
+                match s.audio_client.get_available_space_in_frames() {
+                    Ok(avail) => {
+                        let avail = avail as usize;
+                        if avail > 0 {
+                            match s.fill_and_write(
+                                src,
+                                &mut self.cur_end_secs,
+                                seg_dur,
+                                self.exclusive,
+                                &mut self.preloaded,
+                                &mut self.pending_gapless,
+                                avail,
+                                self.volume,
+                                &mut self.norm_gain_cur,
+                                self.norm_gain_target,
+                                &mut self.fade_in_rem,
+                                &mut self.out_f32,
+                                &mut self.out_bytes,
+                                &mut self.fft,
+                            ) {
+                                Ok((eof, _, crossed)) => {
+                                    s.last_write_t = Some(Instant::now());
+                                    if crossed {
+                                        crossed_pg = self.pending_gapless.take();
+                                    }
+                                    if eof {
+                                        ended = true;
+                                    }
+                                }
+                                Err(_) => lost = true,
+                            }
+                        }
+                    }
+                    Err(_) => lost = true,
+                }
+            } else if s.is_exclusive_events
+                && s.last_write_t
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
+                && (s.audio_client.get_current_padding().is_err()
+                    || s.last_write_t
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(2000)))
+            {
+                lost = true;
+            }
+        }
+
+        if let Some(pg) = crossed_pg {
+            self.current_path = Some(pg.path.clone());
+            self.cur_start_secs = pg.start_secs;
+            self.cur_end_secs = pg.end_secs;
+            self.cur_rg_gain = pg.rg_gain_db;
+            self.cur_rg_peak = pg.rg_peak;
+            self.cur_scanned_lufs = None;
+            // Slews smoothly over 5 ms (no jump click!)
+            self.refresh_norm(false);
+            let need_lufs = !self.last_bit_perfect
+                && self.cur_rg_gain.is_none()
+                && (self.is_cue_slice() || self.cur_scanned_lufs.is_none());
+            spawn_waveform_scan(
+                pg.path,
+                self.cur_start_secs,
+                self.cur_end_secs,
+                self.shared.clone(),
+                self.scan_gen.clone(),
+                self.tx.clone(),
+                self.no_save,
+                need_lufs,
+            );
+            gapless_committed = Some(pg.track_seq);
+        }
+
+        if !lost
+            && (self.last_fft_t.elapsed() >= Duration::from_millis(6)
+                || gapless_committed.is_some())
+        {
+            if let Some(ref s) = self.stream {
+                let full = self.fft_active.load(Ordering::Relaxed);
+                let lag = s.fft_lag_samples(self.av_sync_offset_ms);
+                self.fft.compute(s.fft_rate, lag, full);
+                self.last_fft_t = Instant::now();
+                self.publish(false, gapless_committed);
+            }
+        }
+
+        if lost {
+            self.rewind_unplayed();
+            if let Some(s) = self.stream.take() {
+                let _ = s.audio_client.stop_stream();
+            }
+            self.playing = false;
+            self.device_lost = true;
+            self.was_playing_before_loss = true;
+            self.pending_gapless = None;
+            self.fft.clear();
+            self.last_error = Some("Audio device disconnected · waiting for reconnect…".into());
+            self.last_chain = "DEVICE DISCONNECTED".into();
+            self.last_bit_perfect = false;
+            if let Ok(mut d) = self.devices.lock() {
+                *d = enumerate_devices();
+            }
+            self.publish(false, None);
+        } else if ended {
+            self.playing = false;
+            if let Some(s) = self.stream.take() {
+                let _ = s.audio_client.stop_stream();
+            }
+            self.pending_gapless = None;
+            self.fft.clear();
+            self.publish(true, None);
+        }
+    }
+
+    fn run(mut self) {
+        let _ = initialize_mta();
+        let _mmcss_guard = MmcssGuard::enter_pro_audio();
+
+        if let Ok(mut d) = self.devices.lock() {
+            *d = enumerate_devices();
+        }
+
+        loop {
+            // - Active playback: non-blocking command poll (WASAPI event paces tick at ~6 ms)
+            // - Disconnected device recovery: wake every 800 ms to probe device reconnection
+            // - Normal idle/paused: block completely on channel (0.0% CPU!)
+            let cmd_opt = if self.playing && self.stream.is_some() {
+                self.rx.try_recv().ok()
+            } else if self.device_lost && self.source.is_some() {
+                match self.rx.recv_timeout(Duration::from_millis(800)) {
+                    Ok(c) => Some(c),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        self.try_reconnect_lost_device();
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match self.rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => break,
+                }
+            };
+
+            if let Some(cmd) = cmd_opt {
+                if !self.handle_cmd(cmd) {
+                    break;
+                }
+                continue;
+            }
+
+            if self.playing {
+                self.tick_active_playback();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn audio_thread_main(
+    rx: mpsc::Receiver<Cmd>,
+    tx: mpsc::Sender<Cmd>,
+    shared: Arc<Mutex<AudioSnapshot>>,
+    devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
+    fft_active: Arc<AtomicBool>,
+    scan_gen: Arc<AtomicU64>,
+    volume: f32,
+    exclusive: bool,
+    dsd_mode: DsdMode,
+    device_id: Option<String>,
+    norm_on: bool,
+    norm_target_lufs: f64,
+    av_sync_offset_ms: i32,
+    no_save: bool,
+) {
+    PlaybackWorker::new(
+        rx,
+        tx,
+        shared,
+        devices,
+        fft_active,
+        scan_gen,
+        volume,
+        exclusive,
+        dsd_mode,
+        device_id,
+        norm_on,
+        norm_target_lufs,
+        av_sync_offset_ms,
+        no_save,
+    )
+    .run();
+}

@@ -183,6 +183,11 @@ pub(crate) struct LinvernoApp {
     pub(crate) spectrum: SpectrumState,
     pub(crate) wave_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     theme_anim: Option<ThemeTransition>,
+    pub(crate) tab_slide_pos: f32, // 0.0 = Analyzer, 1.0 = Library
+    tab_anim_from: f32,
+    tab_anim_to: f32,
+    tab_anim_elapsed: f32,
+    tab_anim_active: bool,
     raf_running: bool,
     last_frame: Instant,
     pub(crate) fps_budget_ms: f32,
@@ -398,6 +403,11 @@ impl LinvernoApp {
             spectrum: SpectrumState::new(settings.db_floor),
             wave_bounds: Rc::new(Cell::new(None)),
             theme_anim: None,
+            tab_slide_pos: 0.0,
+            tab_anim_from: 0.0,
+            tab_anim_to: 0.0,
+            tab_anim_elapsed: 0.0,
+            tab_anim_active: false,
             raf_running: false,
             last_frame: now,
             fps_budget_ms: 0.0,
@@ -888,6 +898,7 @@ impl LinvernoApp {
             && self.title_overflow.get()
             && (self.snap.is_playing || self.title_hovered);
         self.theme_anim.is_some()
+            || self.tab_anim_active
             || self.snap.applied_gen < self.engine.pending_gen()
             || self.snap.is_playing
             || self.snap.rms > 1e-6
@@ -895,6 +906,28 @@ impl LinvernoApp {
             || self.snap.norm_source == NormSource::Scanning
             || marquee_active
             || (!self.was_hidden && !self.spectrum.settled)
+    }
+
+    pub(crate) fn switch_page(&mut self, target: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let target_pos = match target {
+            Page::Analyzer => 0.0_f32,
+            Page::Library => 1.0_f32,
+        };
+        self.page = target;
+        if (self.tab_slide_pos - target_pos).abs() > 1e-4 {
+            self.tab_anim_from = self.tab_slide_pos;
+            self.tab_anim_to = target_pos;
+            self.tab_anim_elapsed = 0.0;
+            self.tab_anim_active = true;
+        } else {
+            self.tab_slide_pos = target_pos;
+            self.tab_anim_active = false;
+        }
+        if target == Page::Analyzer {
+            self.spectrum.settled = false;
+        }
+        self.ensure_raf(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn ensure_raf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1035,7 +1068,21 @@ impl LinvernoApp {
             capture::sync_dwm_dark_mode(self.dark);
         }
 
-        let should_paint = if self.fps_cap == 0 || wave_updated || anim_active {
+        let mut tab_anim_stepped = false;
+        if self.tab_anim_active {
+            const TAB_SLIDE_SECS: f32 = 0.24;
+            tab_anim_stepped = true;
+            self.tab_anim_elapsed += dt;
+            let raw = (self.tab_anim_elapsed / TAB_SLIDE_SECS).clamp(0.0, 1.0);
+            let eased = ease_out_quart(raw);
+            self.tab_slide_pos = self.tab_anim_from + (self.tab_anim_to - self.tab_anim_from) * eased;
+            if raw >= 1.0 {
+                self.tab_slide_pos = self.tab_anim_to;
+                self.tab_anim_active = false;
+            }
+        }
+
+        let should_paint = if self.fps_cap == 0 || wave_updated || anim_active || tab_anim_stepped {
             true
         } else {
             let target_ms = 1000.0 / self.fps_cap as f32;
@@ -1850,7 +1897,7 @@ impl LinvernoApp {
             match key {
                 "f" => {
                     if self.page != Page::Library {
-                        self.page = Page::Library;
+                        self.switch_page(Page::Library, window, cx);
                     }
                     let fh = self.search_input.focus_handle(cx);
                     window.focus(&fh, cx);
@@ -1995,16 +2042,12 @@ impl LinvernoApp {
                 }
             }
             "1" => {
-                self.page = Page::Analyzer;
-                self.spectrum.settled = false;
                 window.focus(&self.focus_handle, cx);
-                self.ensure_raf(window, cx);
-                cx.notify();
+                self.switch_page(Page::Analyzer, window, cx);
             }
             "2" => {
-                self.page = Page::Library;
                 window.focus(&self.focus_handle, cx);
-                cx.notify();
+                self.switch_page(Page::Library, window, cx);
             }
             "t" => self.toggle_theme(None, window, cx),
             "r" => {
@@ -2255,9 +2298,15 @@ fn main() {
         });
 }
 
+#[inline]
+fn ease_out_quart(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u * u
+}
+
 #[cfg(test)]
 mod tests {
-    use super::PlayOrder;
+    use super::{PlayOrder, ease_out_quart};
 
     #[test]
     fn play_order_five_modes_roundtrip_and_preserve_legacy_indices() {
@@ -2272,6 +2321,18 @@ mod tests {
             assert!(!mode.label().is_empty());
             assert!(!mode.menu_title().is_empty());
             assert!(!mode.menu_desc().is_empty());
+        }
+    }
+
+    #[test]
+    fn tab_slide_easing_is_smooth_monotonic_and_clamped() {
+        assert_eq!(ease_out_quart(0.0), 0.0);
+        assert_eq!(ease_out_quart(1.0), 1.0);
+        let mut prev = 0.0_f32;
+        for step in 1..=20 {
+            let v = ease_out_quart(step as f32 / 20.0);
+            assert!(v > prev && v <= 1.0);
+            prev = v;
         }
     }
 }

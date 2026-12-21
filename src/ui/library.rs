@@ -15,7 +15,7 @@ use crate::library::{SortMode, TrackEntry, fmt_time};
 use crate::theme::Palette;
 use crate::ui::{
     StudioKeyTone, glacial_card_bg, glacial_card_border, glacial_card_shadows,
-    glacial_popover_shadows, recessed_bay_bg, recessed_bay_shadows, studio_key,
+    glacial_popover_shadows, studio_key,
 };
 
 impl LinvernoApp {
@@ -437,15 +437,11 @@ impl LinvernoApp {
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap(px(5.0))
-                                    .p(px(3.5))
-                                    .rounded(px(7.5))
-                                    .bg(recessed_bay_bg(pal))
-                                    .shadow(recessed_bay_shadows(pal))
+                                    .gap(px(8.0))
                                     .child(
                                         studio_key("lib-add-files", StudioKeyTone::Neutral, pal)
-                                            .h(px(29.0))
-                                            .px(px(11.0))
+                                            .h(px(30.0))
+                                            .px(px(12.0))
                                             .on_click(cx.listener(|this, _, win, cx| {
                                                 this.open_add_files_dialog(win, cx);
                                             }))
@@ -469,8 +465,8 @@ impl LinvernoApp {
                                     )
                                     .child(
                                         studio_key("lib-add-folder", StudioKeyTone::Neutral, pal)
-                                            .h(px(29.0))
-                                            .px(px(11.0))
+                                            .h(px(30.0))
+                                            .px(px(12.0))
                                             .on_click(cx.listener(|this, _, win, cx| {
                                                 this.open_add_folder_dialog(win, cx);
                                             }))
@@ -494,8 +490,8 @@ impl LinvernoApp {
                                     )
                                     .child(
                                         studio_key("lib-remove", StudioKeyTone::Neutral, pal)
-                                            .h(px(29.0))
-                                            .px(px(11.0))
+                                            .h(px(30.0))
+                                            .px(px(12.0))
                                             .on_click(cx.listener(|this, _, win, cx| {
                                                 this.remove_selected_track(win, cx);
                                             }))
@@ -517,8 +513,8 @@ impl LinvernoApp {
                                             },
                                             pal,
                                         )
-                                        .h(px(29.0))
-                                        .px(px(11.0))
+                                        .h(px(30.0))
+                                        .px(px(12.0))
                                         .on_click(cx.listener(|this, _, win, cx| {
                                             this.request_clear_library(win, cx);
                                         }))

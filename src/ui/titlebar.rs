@@ -12,8 +12,8 @@ use crate::fonts::{FONT_BRAND, FONT_MONO};
 use crate::spectrum::ClipLevel;
 use crate::theme::Palette;
 use crate::ui::{
-    StudioKeyTone, glacial_card_border, glacial_popover_shadows, recessed_bay_bg,
-    recessed_bay_shadows, studio_key,
+    glacial_card_border, glacial_popover_shadows, mix_col, recessed_bay_bg,
+    recessed_bay_shadows, sliding_tab_thumb_style,
 };
 use crate::{LinvernoApp, Page};
 
@@ -757,45 +757,35 @@ impl LinvernoApp {
                     }),
             );
 
-        let tab_btn = |id: &'static str, lbl: &'static str, target: Page, active: bool| -> AnyElement {
-            let on_tab = cx.listener(move |this, _, win, cx| {
-                this.page = target;
-                win.focus(&this.focus_handle, cx);
-                if target == Page::Analyzer {
-                    this.spectrum.settled = false;
-                    this.ensure_raf(win, cx);
-                }
-                cx.notify();
-            });
-            if active {
-                studio_key(id, StudioKeyTone::Accent, pal)
-                    .h(px(24.0))
-                    .px(px(10.0))
-                    .rounded(px(4.5))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.accent)
-                    .on_click(on_tab)
-                    .child(lbl)
-                    .into_any_element()
-            } else {
-                div()
-                    .id(id)
-                    .h(px(24.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .rounded(px(4.5))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.muted)
-                    .hover(move |s| s.text_color(pal.text))
-                    .on_click(on_tab)
-                    .child(lbl)
-                    .into_any_element()
-            }
+        const TAB_W: f32 = 86.0;
+        const TAB_H: f32 = 25.0;
+        const TAB_GAP: f32 = 3.0;
+        const TAB_PAD: f32 = 3.0;
+        let slide_pos = self.tab_slide_pos.clamp(0.0, 1.0);
+        let (thumb_bg, thumb_shadows) = sliding_tab_thumb_style(pal);
+        let thumb_left = TAB_PAD + slide_pos * (TAB_W + TAB_GAP);
+
+        let tab_label = |id: &'static str, lbl: &'static str, target: Page, weight: f32| {
+            let fg = mix_col(pal.muted, pal.accent, weight);
+            let hover_fg = mix_col(pal.text, pal.accent, weight);
+            div()
+                .id(id)
+                .w(px(TAB_W))
+                .h(px(TAB_H))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .rounded(px(5.0))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .hover(move |s| s.text_color(hover_fg))
+                .on_click(cx.listener(move |this, _, win, cx| {
+                    win.focus(&this.focus_handle, cx);
+                    this.switch_page(target, win, cx);
+                }))
+                .child(lbl)
         };
 
         h_flex()
@@ -881,25 +871,43 @@ impl LinvernoApp {
                             ),
                     )
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .p(px(3.0))
-                            .rounded(px(7.0))
+                        div()
+                            .relative()
+                            .p(px(TAB_PAD))
+                            .rounded(px(7.5))
                             .bg(recessed_bay_bg(pal))
                             .shadow(recessed_bay_shadows(pal))
-                            .child(tab_btn(
-                                "tab-analyzer",
-                                "ANALYZER",
-                                Page::Analyzer,
-                                self.page == Page::Analyzer,
-                            ))
-                            .child(tab_btn(
-                                "tab-library",
-                                "LIBRARY",
-                                Page::Library,
-                                self.page == Page::Library,
-                            )),
+                            // Smoothly sliding raised frost-cyan thumb
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(TAB_PAD))
+                                    .left(px(thumb_left))
+                                    .w(px(TAB_W))
+                                    .h(px(TAB_H))
+                                    .rounded(px(5.0))
+                                    .bg(thumb_bg)
+                                    .shadow(thumb_shadows),
+                            )
+                            // Interactive equal-width labels with crossfading colors
+                            .child(
+                                h_flex()
+                                    .relative()
+                                    .items_center()
+                                    .gap(px(TAB_GAP))
+                                    .child(tab_label(
+                                        "tab-analyzer",
+                                        "ANALYZER",
+                                        Page::Analyzer,
+                                        1.0 - slide_pos,
+                                    ))
+                                    .child(tab_label(
+                                        "tab-library",
+                                        "LIBRARY",
+                                        Page::Library,
+                                        slide_pos,
+                                    )),
+                            ),
                     ),
             )
     }

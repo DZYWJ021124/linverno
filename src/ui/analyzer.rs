@@ -938,9 +938,9 @@ impl LinvernoApp {
                                 },
                                 pal,
                             )
-                            .h(px(32.0))
-                            .min_w(px(112.0))
-                            .px(px(12.0))
+                            .h(px(33.0))
+                            .min_w(px(114.0))
+                            .px(px(13.0))
                             .child(
                                 h_flex()
                                     .items_center()
@@ -1085,20 +1085,17 @@ impl LinvernoApp {
                         h_flex()
                             .w_full()
                             .items_center()
-                            .gap(px(10.0))
-                            // Primary Transport Bay: Prev · Play/Pause · Next · Stop (borderless)
+                            .gap(px(14.0))
+                            .pt(px(2.0))
+                            // Protruding 3D Transport Keys directly on frosted card (no sunken trench)
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap(px(5.0))
-                                    .p(px(4.0))
-                                    .rounded(px(8.0))
-                                    .bg(recessed_bay_bg(pal))
-                                    .shadow(recessed_bay_shadows(pal))
+                                    .gap(px(8.0))
                                     .child(
                                         studio_key("btn-prev", StudioKeyTone::Neutral, pal)
-                                            .h(px(32.0))
-                                            .px(px(12.0))
+                                            .h(px(33.0))
+                                            .px(px(13.0))
                                             .on_click(cx.listener(|this, _, win, cx| {
                                                 this.step_track(-1, win, cx);
                                             }))
@@ -1122,8 +1119,8 @@ impl LinvernoApp {
                                     )
                                     .child(
                                         studio_key("btn-play", play_tone, pal)
-                                            .h(px(32.0))
-                                            .min_w(px(106.0))
+                                            .h(px(33.0))
+                                            .min_w(px(108.0))
                                             .px(px(16.0))
                                             .on_click(cx.listener(|this, _, win, cx| {
                                                 this.toggle_play(win, cx);
@@ -1182,8 +1179,8 @@ impl LinvernoApp {
                                     )
                                     .child(
                                         studio_key("btn-next", StudioKeyTone::Neutral, pal)
-                                            .h(px(32.0))
-                                            .px(px(12.0))
+                                            .h(px(33.0))
+                                            .px(px(13.0))
                                             .on_click(cx.listener(|this, _, win, cx| {
                                                 this.step_track(1, win, cx);
                                             }))
@@ -1207,8 +1204,8 @@ impl LinvernoApp {
                                     )
                                     .child(
                                         studio_key("btn-stop", StudioKeyTone::Neutral, pal)
-                                            .h(px(32.0))
-                                            .px(px(12.0))
+                                            .h(px(33.0))
+                                            .px(px(13.0))
                                             .on_click(cx.listener(|this, _, win, cx| {
                                                 this.stop(win, cx);
                                             }))
@@ -1231,16 +1228,8 @@ impl LinvernoApp {
                                             ),
                                     ),
                             )
-                            // Playback Order dropdown bay (borderless, optically centered)
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .p(px(4.0))
-                                    .rounded(px(8.0))
-                                    .bg(recessed_bay_bg(pal))
-                                    .shadow(recessed_bay_shadows(pal))
-                                    .child(order_popover),
-                            )
+                            // Protruding Playback Order dropdown key (directly on frosted card)
+                            .child(order_popover)
                             .child(
                                 h_flex()
                                     .flex_1()

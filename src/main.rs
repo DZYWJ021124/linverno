@@ -37,13 +37,21 @@ use crate::spectrum::{SpectrumState, render_window_bg_bars};
 use crate::storage::{
     AppSettings, load_library, load_settings, save_library, save_settings, save_settings_async,
 };
-use crate::tags::{TrackMeta, read_cover_art};
+use crate::tags::{TrackMeta, read_cover_art, read_cover_art_hires};
 use crate::theme::{Palette, apply_gpui_palette, apply_gpui_theme};
 use crate::transition::{ThemeTransition, render_theme_transition_overlay};
 use crate::win_integration::{
     IpcEvent, MediaKeyCommand, SingleInstanceGuard, SmtcBridge, is_window_rect_visible,
     restore_and_focus_window, try_acquire_single_instance,
 };
+
+#[derive(Clone)]
+pub(crate) struct CoverLightbox {
+    pub(crate) image: Option<Arc<RenderImage>>,
+    pub(crate) orig_dims: Option<(u32, u32)>,
+    pub(crate) title: String,
+    pub(crate) subtitle: String,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
@@ -172,6 +180,8 @@ pub(crate) struct LinvernoApp {
     pub(crate) cover_image: Option<Arc<RenderImage>>,
     cover_png: Option<Vec<u8>>,
     cover_gen: u64,
+    pub(crate) cover_lightbox: Option<CoverLightbox>,
+    cover_lightbox_gen: u64,
     pub(crate) status_hint: Option<String>,
     pub(crate) up_next: VecDeque<usize>,
     pub(crate) clear_confirm_until: Option<Instant>,
@@ -399,6 +409,8 @@ impl LinvernoApp {
             cover_image: None,
             cover_png: None,
             cover_gen: 0,
+            cover_lightbox: None,
+            cover_lightbox_gen: 0,
             status_hint: None,
             up_next: VecDeque::new(),
             clear_confirm_until: None,
@@ -810,6 +822,78 @@ impl LinvernoApp {
         cx.notify();
     }
 
+    pub(crate) fn remove_up_next_at(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.up_next.len() {
+            self.up_next.remove(idx);
+            if idx == 0 {
+                self.preloaded_for_seq = None;
+                self.engine.clear_preload();
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn play_from_up_next(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(seq) = self.up_next.remove(idx) {
+            self.play_seq(seq, true, window, cx);
+        }
+    }
+
+    pub(crate) fn open_cover_lightbox(&mut self, cx: &mut Context<Self>) {
+        let Some(cur) = self.current_track().cloned() else {
+            return;
+        };
+        if self.cover_image.is_none() {
+            return;
+        }
+        self.cover_lightbox_gen = self.cover_lightbox_gen.wrapping_add(1);
+        let my_gen = self.cover_lightbox_gen;
+        let mut sub_parts = Vec::new();
+        if !cur.meta.artist.is_empty() {
+            sub_parts.push(cur.meta.artist.clone());
+        }
+        if !cur.meta.album.is_empty() {
+            sub_parts.push(cur.meta.album.clone());
+        }
+        self.cover_lightbox = Some(CoverLightbox {
+            image: self.cover_image.clone(),
+            orig_dims: None,
+            title: cur.meta.title.clone(),
+            subtitle: sub_parts.join("  ·  "),
+        });
+        let path = cur.meta.path.clone();
+        cx.spawn(async move |weak, cx| {
+            let hi = cx
+                .background_executor()
+                .spawn(async move { read_cover_art_hires(&path) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.cover_lightbox_gen == my_gen {
+                    if let (Some(lb), Some((img, w, h))) = (this.cover_lightbox.as_mut(), hi) {
+                        lb.image = Some(img);
+                        lb.orig_dims = Some((w, h));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn close_cover_lightbox(&mut self, cx: &mut Context<Self>) {
+        if self.cover_lightbox.is_some() {
+            self.cover_lightbox_gen = self.cover_lightbox_gen.wrapping_add(1);
+            self.cover_lightbox = None;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn reveal_in_explorer(&self, path: &std::path::Path) {
         #[cfg(windows)]
         {
@@ -879,6 +963,18 @@ impl LinvernoApp {
                     .cmp(&a.album_lc)
                     .then_with(|| a.meta.disc_number.cmp(&b.meta.disc_number))
                     .then_with(|| a.meta.track_number.cmp(&b.meta.track_number))
+                    .then_with(|| a.title_lc.cmp(&b.title_lc))
+            }),
+            SortMode::DurationAsc => list.sort_by(|a, b| {
+                a.meta
+                    .duration_secs
+                    .total_cmp(&b.meta.duration_secs)
+                    .then_with(|| a.title_lc.cmp(&b.title_lc))
+            }),
+            SortMode::DurationDesc => list.sort_by(|a, b| {
+                b.meta
+                    .duration_secs
+                    .total_cmp(&a.meta.duration_secs)
                     .then_with(|| a.title_lc.cmp(&b.title_lc))
             }),
         }
@@ -1113,6 +1209,50 @@ impl LinvernoApp {
         }
     }
 
+    /// Shared sequential / AlbumOrder / RepeatAll track stepping used by both live track
+    /// stepping (`pick_next_seq`) and gapless lookahead preloading (`peek_next_seq_for_gapless`).
+    fn step_linear_order(
+        &self,
+        list: &[(usize, String)],
+        cur_seq: Option<usize>,
+        delta: isize,
+        auto: bool,
+    ) -> Option<usize> {
+        if list.is_empty() {
+            return None;
+        }
+        if self.order == PlayOrder::AlbumOrder {
+            if let Some(cur) = self.current_track() {
+                let alb = &cur.meta.album;
+                let pool: Vec<usize> = list
+                    .iter()
+                    .filter(|(_, a)| a == alb)
+                    .map(|(s, _)| *s)
+                    .collect();
+                if !pool.is_empty() {
+                    let pos = pool
+                        .iter()
+                        .position(|&s| Some(s) == cur_seq)
+                        .unwrap_or(0) as isize;
+                    let next = pos + delta;
+                    if auto && (next < 0 || next >= pool.len() as isize) {
+                        return None;
+                    }
+                    let wrapped = next.rem_euclid(pool.len() as isize) as usize;
+                    return Some(pool[wrapped]);
+                }
+            }
+        }
+        let cur_idx = cur_seq.and_then(|s| list.iter().position(|(seq, _)| *seq == s));
+        let pos = cur_idx.unwrap_or(0) as isize;
+        let next = pos + delta;
+        if auto && self.order != PlayOrder::RepeatAll && (next < 0 || next >= list.len() as isize) {
+            return None;
+        }
+        let wrapped = next.rem_euclid(list.len() as isize) as usize;
+        Some(list[wrapped].0)
+    }
+
     /// Peeks the next automatic track for gapless preloading without breaking shuffle history.
     fn peek_next_seq_for_gapless(&mut self) -> Option<usize> {
         let cur_seq = self.current_seq?;
@@ -1145,24 +1285,7 @@ impl LinvernoApp {
             }
             return None;
         }
-        if self.order == PlayOrder::AlbumOrder {
-            if let Some(cur) = self.current_track() {
-                let alb = cur.meta.album.clone();
-                let pool: Vec<usize> = list
-                    .iter()
-                    .filter(|(_, a)| *a == alb)
-                    .map(|(s, _)| *s)
-                    .collect();
-                if let Some(pos) = pool.iter().position(|&s| s == cur_seq) {
-                    return pool.get(pos + 1).copied();
-                }
-            }
-        }
-        let cur_idx = list.iter().position(|(s, _)| *s == cur_seq)?;
-        if self.order == PlayOrder::RepeatAll {
-            return Some(list[(cur_idx + 1) % list.len()].0);
-        }
-        list.get(cur_idx + 1).map(|(s, _)| *s)
+        self.step_linear_order(&list, Some(cur_seq), 1, true)
     }
 
     pub(crate) fn set_play_order(&mut self, order: PlayOrder, cx: &mut Context<Self>) {
@@ -1241,10 +1364,6 @@ impl LinvernoApp {
         if list.is_empty() {
             return None;
         }
-        let cur_idx = self
-            .current_seq
-            .and_then(|s| list.iter().position(|(seq, _)| *seq == s));
-
         if self.order == PlayOrder::Shuffle {
             let visible: Vec<usize> = list.iter().map(|(s, _)| *s).collect();
             if visible.len() == 1 {
@@ -1267,36 +1386,7 @@ impl LinvernoApp {
             }
         }
 
-        if self.order == PlayOrder::AlbumOrder {
-            if let Some(cur) = self.current_track() {
-                let alb = cur.meta.album.clone();
-                let pool: Vec<usize> = list
-                    .iter()
-                    .filter(|(_, a)| *a == alb)
-                    .map(|(s, _)| *s)
-                    .collect();
-                if !pool.is_empty() {
-                    let pos = pool
-                        .iter()
-                        .position(|&s| Some(s) == self.current_seq)
-                        .unwrap_or(0) as isize;
-                    let next = pos + delta;
-                    if auto && (next < 0 || next >= pool.len() as isize) {
-                        return None;
-                    }
-                    let wrapped = next.rem_euclid(pool.len() as isize) as usize;
-                    return Some(pool[wrapped]);
-                }
-            }
-        }
-
-        let pos = cur_idx.unwrap_or(0) as isize;
-        let next = pos + delta;
-        if auto && self.order != PlayOrder::RepeatAll && (next < 0 || next >= list.len() as isize) {
-            return None;
-        }
-        let wrapped = next.rem_euclid(list.len() as isize) as usize;
-        Some(list[wrapped].0)
+        self.step_linear_order(&list, self.current_seq, delta, auto)
     }
 
     fn spawn_cover_load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -1304,6 +1394,8 @@ impl LinvernoApp {
         let my_gen = self.cover_gen;
         self.cover_image = None;
         self.cover_png = None;
+        self.cover_lightbox = None;
+        self.cover_lightbox_gen = self.cover_lightbox_gen.wrapping_add(1);
         cx.spawn(async move |weak, cx| {
             let art = cx
                 .background_executor()
@@ -1775,6 +1867,48 @@ impl LinvernoApp {
         cx.notify();
     }
 
+    pub(crate) fn remove_offline_tracks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let to_remove: HashSet<usize> = self
+            .tracks
+            .iter()
+            .filter(|t| t.offline)
+            .map(|t| t.seq)
+            .collect();
+        if to_remove.is_empty() {
+            return;
+        }
+        if let Some(cur) = self.current_seq {
+            if to_remove.contains(&cur) {
+                self.stop(window, cx);
+                self.current_seq = None;
+                self.cover_image = None;
+                self.cover_png = None;
+                self.cover_lightbox = None;
+                self.sync_smtc();
+            }
+        }
+        let count = to_remove.len();
+        self.tracks.retain(|t| !to_remove.contains(&t.seq));
+        self.up_next.retain(|s| !to_remove.contains(s));
+        self.selected_seqs.retain(|s| !to_remove.contains(s));
+        if self.selected_seq.is_some_and(|s| to_remove.contains(&s)) {
+            self.selected_seq = self.selected_seqs.iter().next().copied();
+        }
+        if self.selection_anchor.is_some_and(|s| to_remove.contains(&s)) {
+            self.selection_anchor = self.selected_seq;
+        }
+        if self.track_info_seq.is_some_and(|s| to_remove.contains(&s)) {
+            self.track_info_seq = None;
+        }
+        self.mark_library_dirty();
+        self.preloaded_for_seq = None;
+        self.engine.clear_preload();
+        self.status_hint = Some(format!("-{count} offline cleaned"));
+        self.persist_library();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
     pub(crate) fn is_clear_confirm_active(&self) -> bool {
         self.clear_confirm_until
             .is_some_and(|deadline| Instant::now() < deadline)
@@ -1891,11 +2025,17 @@ impl LinvernoApp {
         let shift = mods.shift;
         let alt = mods.alt;
 
-        // Global Esc: close Track Info modal first
-        if key == "escape" && !ctrl && !alt && self.track_info_seq.is_some() {
-            self.track_info_seq = None;
-            cx.notify();
-            return;
+        // Global Esc: close Cover Lightbox or Track Info modal first
+        if key == "escape" && !ctrl && !alt {
+            if self.cover_lightbox.is_some() {
+                self.close_cover_lightbox(cx);
+                return;
+            }
+            if self.track_info_seq.is_some() {
+                self.track_info_seq = None;
+                cx.notify();
+                return;
+            }
         }
 
         // Global Ctrl shortcuts (work on both Analyzer and Library pages)
@@ -2067,12 +2207,6 @@ impl LinvernoApp {
                 };
                 self.spectrum.set_db_floor(next);
                 self.persist_settings();
-                self.ensure_raf(window, cx);
-                cx.notify();
-            }
-            "f" => {
-                self.spectrum.frozen = !self.spectrum.frozen;
-                self.spectrum.settled = false;
                 self.ensure_raf(window, cx);
                 cx.notify();
             }
@@ -2282,6 +2416,9 @@ impl Render for LinvernoApp {
                     .and_then(|s| self.tracks.iter().find(|t| t.seq == s).cloned()),
                 |this, entry| this.child(self.render_track_info_modal(&entry, pal, cx)),
             )
+            .when_some(self.cover_lightbox.clone(), |this, lb| {
+                this.child(self.render_cover_lightbox_modal(&lb, pal, cx))
+            })
             .when_some(theme_overlay, |this, overlay| this.child(overlay))
     }
 }

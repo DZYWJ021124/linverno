@@ -45,7 +45,6 @@ pub struct SpectrumState {
     pub clipped: bool,
     pub clip_level: ClipLevel,
     pub clip_hold: f32,
-    pub frozen: bool,
     pub has_content: bool,
     pub settled: bool,
 }
@@ -71,7 +70,6 @@ impl SpectrumState {
             clipped: false,
             clip_level: ClipLevel::Off,
             clip_hold: 0.0,
-            frozen: false,
             has_content: false,
             settled: true,
         }
@@ -117,18 +115,6 @@ impl SpectrumState {
             self.clip_hold = (self.clip_hold - dt).max(0.0);
         }
         self.clipped = playing && self.clip_hold > 0.0;
-
-        if self.frozen && playing {
-            let warn_now = rms_db >= -10.0 || target_bands.iter().any(|&b| b >= -10.0);
-            self.clip_level = if self.clipped {
-                ClipLevel::Clip
-            } else if warn_now {
-                ClipLevel::Warn
-            } else {
-                ClipLevel::Off
-            };
-            return;
-        }
 
         // Instant transient attack (explosive snap on kicks/snares) + brisk release to open clear
         // separation beneath the frozen peak-hold nodes.
@@ -580,40 +566,6 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                 let _ = shaped.paint(
                     point(px(cx_pos.clamp(x0 + 8.0, x0 + area_w - tw - 8.0)), px(cy_pos)),
                     px(16.0),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
-
-            // 7. HOLD badge when frozen
-            if state.frozen && state.has_content {
-                let bx = x0 + 6.0;
-                let by = y0 + 6.0;
-                window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(point(px(bx), px(by)), size(px(44.0), px(20.0))),
-                    corner_radii: Corners::all(px(3.0)),
-                    background: pal.amber_soft.into(),
-                    border_widths: Edges::all(px(1.0)),
-                    border_color: pal.amber,
-                    border_style: BorderStyle::Solid,
-                });
-                let run = TextRun {
-                    len: 4,
-                    font,
-                    color: pal.amber,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped =
-                    window
-                        .text_system()
-                        .shape_line("HOLD".into(), px(10.0), &[run], None);
-                let _ = shaped.paint(
-                    point(px(bx + 8.0), px(by + 4.0)),
-                    px(12.0),
                     TextAlign::Left,
                     None,
                     window,

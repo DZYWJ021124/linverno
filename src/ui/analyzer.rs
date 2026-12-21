@@ -20,7 +20,7 @@ use crate::ui::{
     pal_darkness, recessed_bay_bg, recessed_bay_shadows, studio_key,
 };
 use crate::waveform::{render_level_meter, render_waveform_canvas};
-use crate::{LinvernoApp, PlayOrder};
+use crate::{CoverLightbox, LinvernoApp, PlayOrder};
 
 /// Renders the track title with full `Pa1 Serif SC` 21px ExtraBold clarity and automatic
 /// smooth marquee scrolling ONLY when the title overflows its container width.
@@ -488,7 +488,9 @@ impl LinvernoApp {
             list
         };
 
+        let has_cover = self.cover_image.is_some();
         let cover_box = div()
+            .id("album-cover-trigger")
             .size(px(80.0))
             .flex_shrink_0()
             .rounded(px(7.0))
@@ -498,6 +500,13 @@ impl LinvernoApp {
             .flex()
             .items_center()
             .justify_center()
+            .when(has_cover, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.opacity(0.92))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_cover_lightbox(cx);
+                    }))
+            })
             .child(if let Some(ref cover) = self.cover_image {
                 img(ImageSource::Render(cover.clone()))
                     .size_full()
@@ -738,12 +747,17 @@ impl LinvernoApp {
                                                                                 .child(format!("NEXT {up_next_count}")),
                                                                         ),
                                                                 )
-                                                                .content(move |_, _, _| {
+                                                                .content(move |_, _, pop_cx| {
                                                                     let e_clr = e_q_clr.clone();
+                                                                    let hover_q = mix_col(
+                                                                        pal.panel,
+                                                                        pal.accent,
+                                                                        lerp_f32(0.08, 0.14, d),
+                                                                    );
                                                                     let mut box_v = v_flex()
-                                                                        .w(px(280.0))
-                                                                        .p(px(12.0))
-                                                                        .gap(px(6.0))
+                                                                        .w(px(292.0))
+                                                                        .p(px(10.0))
+                                                                        .gap(px(4.0))
                                                                         .bg(pal.panel)
                                                                         .rounded(px(9.0))
                                                                         .shadow(glacial_popover_shadows(pal))
@@ -752,7 +766,8 @@ impl LinvernoApp {
                                                                                 .w_full()
                                                                                 .justify_between()
                                                                                 .items_center()
-                                                                                .pb(px(4.0))
+                                                                                .px(px(4.0))
+                                                                                .pb(px(5.0))
                                                                                 .border_b_1()
                                                                                 .border_color(pal.line.alpha(0.6))
                                                                                 .child(
@@ -769,18 +784,33 @@ impl LinvernoApp {
                                                                                         .cursor_pointer()
                                                                                         .text_xs()
                                                                                         .text_color(pal.amber)
-                                                                                        .on_click(move |_, _, app| {
+                                                                                        .on_click(pop_cx.listener(move |state, _, win, app| {
                                                                                             e_clr.update(app, |t, cx| t.clear_up_next(cx));
-                                                                                        })
+                                                                                            state.dismiss(win, app);
+                                                                                        }))
                                                                                         .child("Clear"),
                                                                                 ),
                                                                         );
                                                                     for (idx, (_, title_q)) in q_list.iter().enumerate() {
+                                                                        let e_play = e_q_clr.clone();
+                                                                        let e_rm = e_q_clr.clone();
                                                                         box_v = box_v.child(
                                                                             h_flex()
+                                                                                .id(("up-next-row", idx))
                                                                                 .w_full()
+                                                                                .px(px(5.0))
+                                                                                .py(px(4.0))
+                                                                                .rounded(px(5.0))
                                                                                 .gap(px(6.0))
                                                                                 .items_center()
+                                                                                .cursor_pointer()
+                                                                                .hover(move |s| s.bg(hover_q))
+                                                                                .on_click(pop_cx.listener(move |state, _, win, app| {
+                                                                                    e_play.update(app, |t, cx| {
+                                                                                        t.play_from_up_next(idx, win, cx);
+                                                                                    });
+                                                                                    state.dismiss(win, app);
+                                                                                }))
                                                                                 .child(
                                                                                     div()
                                                                                         .font_family(FONT_MONO)
@@ -791,16 +821,40 @@ impl LinvernoApp {
                                                                                 .child(
                                                                                     div()
                                                                                         .flex_1()
+                                                                                        .min_w(px(0.0))
                                                                                         .truncate()
                                                                                         .text_xs()
                                                                                         .text_color(pal.text)
                                                                                         .child(title_q.clone()),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .id(("up-next-rm", idx))
+                                                                                        .flex_shrink_0()
+                                                                                        .px(px(5.0))
+                                                                                        .py(px(1.0))
+                                                                                        .rounded(px(4.0))
+                                                                                        .font_family(FONT_MONO)
+                                                                                        .text_xs()
+                                                                                        .text_color(pal.muted)
+                                                                                        .hover(move |s| {
+                                                                                            s.bg(pal.amber_soft)
+                                                                                                .text_color(pal.amber)
+                                                                                        })
+                                                                                        .on_click(move |_, _, app| {
+                                                                                            app.stop_propagation();
+                                                                                            e_rm.update(app, |t, cx| {
+                                                                                                t.remove_up_next_at(idx, cx);
+                                                                                            });
+                                                                                        })
+                                                                                        .child("×"),
                                                                                 ),
                                                                         );
                                                                     }
                                                                     if up_next_count > q_list.len() {
                                                                         box_v = box_v.child(
                                                                             div()
+                                                                                .px(px(5.0))
                                                                                 .text_xs()
                                                                                 .text_color(pal.muted)
                                                                                 .child(format!("+{} more queued…", up_next_count - q_list.len())),
@@ -1245,6 +1299,118 @@ impl LinvernoApp {
                                     ),
                             )
                     }),
+            )
+    }
+
+    pub(crate) fn render_cover_lightbox_modal(
+        &self,
+        lb: &CoverLightbox,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let d = pal_darkness(pal);
+        let dims_label = lb
+            .orig_dims
+            .map(|(w, h)| format!("{w} × {h} px"))
+            .unwrap_or_else(|| "Loading…".to_string());
+        div()
+            .id("cover-lightbox-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(Hsla::black().alpha(lerp_f32(0.45, 0.70, d)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_cover_lightbox(cx);
+            }))
+            .child(
+                v_flex()
+                    .id("cover-lightbox-card")
+                    .w(px(468.0))
+                    .p(px(16.0))
+                    .gap(px(12.0))
+                    .bg(pal.panel)
+                    .rounded(px(11.0))
+                    .shadow(glacial_popover_shadows(pal))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .size(px(436.0))
+                            .rounded(px(8.0))
+                            .overflow_hidden()
+                            .bg(pal.panel_alt)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when_some(lb.image.clone(), |box_el, image| {
+                                box_el.child(
+                                    img(ImageSource::Render(image))
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_TITLE)
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(px(15.0))
+                                            .text_color(pal.text)
+                                            .truncate()
+                                            .child(lb.title.clone()),
+                                    )
+                                    .when(!lb.subtitle.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(pal.muted)
+                                                .truncate()
+                                                .child(lb.subtitle.clone()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.5))
+                                            .text_color(pal.muted)
+                                            .child(dims_label),
+                                    )
+                                    .child(
+                                        studio_key("cover-lb-close", StudioKeyTone::Neutral, pal)
+                                            .h(px(26.0))
+                                            .px(px(10.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.close_cover_lightbox(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(pal.text)
+                                                    .child("ESC"),
+                                            ),
+                                    ),
+                            ),
+                    ),
             )
     }
 }

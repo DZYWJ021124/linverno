@@ -35,14 +35,14 @@ fn render_brand_emblem(pal: Palette) -> impl IntoElement {
             let x0 = ox + (w - s) * 0.5;
             let y0 = oy + (h - s) * 0.5;
 
-            // 1. Soft rounded frost-cyan play triangle (slightly shifted right for optical balance)
-            let p1 = (x0 + s * 0.24, y0 + s * 0.14);
-            let p2 = (x0 + s * 0.90, y0 + s * 0.50);
-            let p3 = (x0 + s * 0.24, y0 + s * 0.86);
+            // 1. Soft rounded frost-cyan play triangle matching `assets/app.ico`
+            let p1 = (x0 + s * 0.28, y0 + s * 0.12);
+            let p2 = (x0 + s * 0.94, y0 + s * 0.50);
+            let p3 = (x0 + s * 0.28, y0 + s * 0.88);
             let blend_pt = |a: (f32, f32), b: (f32, f32), t: f32| -> Point<Pixels> {
                 point(px(a.0 + (b.0 - a.0) * t), px(a.1 + (b.1 - a.1) * t))
             };
-            let corner_t = 0.16_f32;
+            let corner_t = 0.15_f32;
             let mut tri = PathBuilder::fill();
             tri.move_to(blend_pt(p1, p2, corner_t));
             tri.line_to(blend_pt(p2, p1, corner_t));
@@ -74,22 +74,22 @@ fn render_brand_emblem(pal: Palette) -> impl IntoElement {
                 );
             }
 
-            // 2. Sculpted Cormorant Garamond Bold Italic `L` gliding over the play triangle
+            // 2. Sculpted Cormorant Garamond Bold Italic `L` sweeping cleanly across the triangle
             let mut font = window.text_style().font();
             font.family = FONT_BRAND.into();
             font.weight = FontWeight::BOLD;
             font.style = FontStyle::Italic;
 
-            let glyph_sz = px(s * 0.92);
-            let gx = x0 + s * 0.08;
-            let gy = y0 - s * 0.02;
+            let glyph_sz = px(s * 0.96);
+            let gx = x0 + s * 0.14;
+            let gy = y0 - s * 0.06;
 
-            // Subtle drop shadow underneath the `L` for crisp 3D separation from the cyan triangle
+            // Crisp soft drop shadow underneath the `L` for sculptural separation
             let sh_run = TextRun {
                 len: 1,
                 font: font.clone(),
                 color: lerp_color(rgb(0x092438).into(), Hsla::black(), d)
-                    .alpha(lerp_f32(0.32, 0.56, d)),
+                    .alpha(lerp_f32(0.36, 0.62, d)),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -98,15 +98,15 @@ fn render_brand_emblem(pal: Palette) -> impl IntoElement {
                 .text_system()
                 .shape_line("L".into(), glyph_sz, &[sh_run], None);
             let _ = sh_line.paint(
-                point(px(gx + 0.9), px(gy + 1.1)),
-                px(s),
+                point(px(gx + 1.0), px(gy + 1.2)),
+                px(s * 1.1),
                 TextAlign::Left,
                 None,
                 window,
                 cx,
             );
 
-            let fg_col = lerp_color(rgb(0xf8fcff).into(), rgb(0xedf8ff).into(), d);
+            let fg_col = lerp_color(rgb(0xffffff).into(), rgb(0xf0faff).into(), d);
             let fg_run = TextRun {
                 len: 1,
                 font,
@@ -120,7 +120,7 @@ fn render_brand_emblem(pal: Palette) -> impl IntoElement {
                 .shape_line("L".into(), glyph_sz, &[fg_run], None);
             let _ = fg_line.paint(
                 point(px(gx), px(gy)),
-                px(s),
+                px(s * 1.1),
                 TextAlign::Left,
                 None,
                 window,
@@ -128,7 +128,7 @@ fn render_brand_emblem(pal: Palette) -> impl IntoElement {
             );
         },
     )
-    .size(px(25.0))
+    .size(px(28.0))
     .flex_shrink_0()
 }
 

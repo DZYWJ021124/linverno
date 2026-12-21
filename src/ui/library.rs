@@ -9,7 +9,7 @@ use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::LinvernoApp;
+use crate::{LinvernoApp, Page};
 use crate::fonts::FONT_MONO;
 use crate::library::{SortMode, TrackEntry, fmt_time};
 use crate::theme::Palette;
@@ -105,6 +105,7 @@ impl LinvernoApp {
             let queued_seqs: Rc<HashSet<usize>> = Rc::new(self.up_next.iter().copied().collect());
             let show_track_num = matches!(sort_mode, SortMode::AlbumAsc | SortMode::AlbumDesc);
             let is_playing = self.snap.is_playing;
+            let offline_count_menu = self.tracks.iter().filter(|t| t.offline).count();
             let rows_data = sorted.clone();
 
             // O(1) virtualized uniform_list: renders ONLY visible viewport rows (~15) even with 10,000+ tracks!
@@ -124,6 +125,11 @@ impl LinvernoApp {
                     let artist = track.meta.artist.clone();
                     let album = track.meta.album.clone();
                     let spec = track.spec.clone();
+                    let dur_text = if track.meta.duration_secs > 0.0 {
+                        fmt_time(track.meta.duration_secs)
+                    } else {
+                        "—".to_string()
+                    };
                     let path_for_menu = track.meta.path.clone();
 
                     let row_bg = if is_sel {
@@ -212,8 +218,9 @@ impl LinvernoApp {
                                 let e_rev = e_ctx.clone();
                                 let e_info = e_ctx.clone();
                                 let e_rem = e_ctx.clone();
+                                let e_off = e_ctx.clone();
                                 let p_rev = path_for_menu.clone();
-                                menu.min_w(px(190.0))
+                                let mut m = menu.min_w(px(198.0))
                                     .item(PopupMenuItem::new("Play Now").on_click(
                                         move |_, win, app| {
                                             e_play.update(app, |t, cx| t.play_seq(seq, true, win, cx));
@@ -254,12 +261,25 @@ impl LinvernoApp {
                                                 t.remove_selected_track(win, cx);
                                             });
                                         },
-                                    ))
+                                    ));
+                                if offline_count_menu > 0 {
+                                    m = m.item(
+                                        PopupMenuItem::new(format!(
+                                            "Clean All Offline ({offline_count_menu})"
+                                        ))
+                                        .on_click(move |_, win, app| {
+                                            e_off.update(app, |t, cx| {
+                                                t.remove_offline_tracks(win, cx);
+                                            });
+                                        }),
+                                    );
+                                }
+                                m
                             })
                             .child(div().w(px(3.0)).h_full().flex_shrink_0().bg(left_bar_col))
                             .child(
                                 h_flex()
-                                    .w(relative(0.36))
+                                    .w(relative(0.33))
                                     .pl(px(9.0))
                                     .pr(px(6.0))
                                     .gap(px(7.0))
@@ -358,7 +378,7 @@ impl LinvernoApp {
                             )
                             .child(
                                 div()
-                                    .w(relative(0.24))
+                                    .w(relative(0.21))
                                     .px(px(10.0))
                                     .text_size(px(13.0))
                                     .line_height(px(21.0))
@@ -368,7 +388,7 @@ impl LinvernoApp {
                             )
                             .child(
                                 div()
-                                    .w(relative(0.22))
+                                    .w(relative(0.20))
                                     .px(px(10.0))
                                     .text_size(px(13.0))
                                     .line_height(px(21.0))
@@ -386,6 +406,17 @@ impl LinvernoApp {
                                     .truncate()
                                     .text_color(pal.accent_dim)
                                     .child(spec),
+                            )
+                            .child(
+                                div()
+                                    .w(relative(0.08))
+                                    .px(px(8.0))
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(11.5))
+                                    .line_height(px(18.0))
+                                    .text_right()
+                                    .text_color(if is_cur { pal.amber } else { pal.muted })
+                                    .child(dur_text),
                             ),
                     );
                 }
@@ -405,6 +436,7 @@ impl LinvernoApp {
             "Remove".to_string()
         };
         let clear_confirm = self.is_clear_confirm_active();
+        let offline_count = self.tracks.iter().filter(|t| t.offline).count();
         let q_count = self.up_next.len();
         let track_noun = if self.tracks.len() == 1 {
             "TRACK"
@@ -542,6 +574,24 @@ impl LinvernoApp {
                                         ),
                                     ),
                             )
+                            .when(offline_count > 0, |row| {
+                                row.child(
+                                    studio_key("lib-clean-offline", StudioKeyTone::Amber, pal)
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            this.remove_offline_tracks(win, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(pal.amber)
+                                                .child(format!("Clean {offline_count} Offline")),
+                                        ),
+                                )
+                            })
                             .when(q_count > 0, |row| {
                                 row.child(
                                     div()
@@ -623,7 +673,7 @@ impl LinvernoApp {
                             .child(header_cell(
                                 "hdr-title",
                                 "TITLE",
-                                0.36,
+                                0.33,
                                 sort_mode == SortMode::TitleAsc,
                                 sort_mode == SortMode::TitleDesc,
                                 Box::new(|this| this.sort_mode = this.sort_mode.cycle_title()),
@@ -631,7 +681,7 @@ impl LinvernoApp {
                             .child(header_cell(
                                 "hdr-artist",
                                 "ARTIST",
-                                0.24,
+                                0.21,
                                 sort_mode == SortMode::ArtistAsc,
                                 sort_mode == SortMode::ArtistDesc,
                                 Box::new(|this| this.sort_mode = this.sort_mode.cycle_artist()),
@@ -639,7 +689,7 @@ impl LinvernoApp {
                             .child(header_cell(
                                 "hdr-album",
                                 "ALBUM",
-                                0.22,
+                                0.20,
                                 sort_mode == SortMode::AlbumAsc,
                                 sort_mode == SortMode::AlbumDesc,
                                 Box::new(|this| this.sort_mode = this.sort_mode.cycle_album()),
@@ -653,6 +703,18 @@ impl LinvernoApp {
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(pal.muted)
                                     .child("SPEC"),
+                            )
+                            .child(
+                                header_cell(
+                                    "hdr-time",
+                                    "TIME",
+                                    0.08,
+                                    sort_mode == SortMode::DurationAsc,
+                                    sort_mode == SortMode::DurationDesc,
+                                    Box::new(|this| this.sort_mode = this.sort_mode.cycle_duration()),
+                                )
+                                .justify_end()
+                                .px(px(8.0)),
                             ),
                     )
                     .child(
@@ -667,6 +729,198 @@ impl LinvernoApp {
                             .child(Scrollbar::vertical(&self.lib_scroll)),
                     ),
             )
+            // Compact frosted-glass Mini Transport Strip while browsing Library
+            .when_some(self.current_track().cloned(), |page_v, cur| {
+                let dur = if self.snap.duration_secs > 0.0 {
+                    self.snap.duration_secs
+                } else {
+                    cur.meta.duration_secs
+                };
+                let pos = self.snap.position_secs.clamp(0.0, dur.max(0.0));
+                let ratio = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
+                let playing = self.snap.is_playing;
+                let mini_sub = if !cur.meta.artist.is_empty() {
+                    format!("{}  ·  {}", cur.meta.artist, cur.spec)
+                } else {
+                    cur.spec.clone()
+                };
+                let play_tone = if playing {
+                    StudioKeyTone::Amber
+                } else {
+                    StudioKeyTone::Accent
+                };
+                let play_fg = if playing { pal.amber } else { pal.accent };
+
+                page_v.child(
+                    v_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .bg(glacial_card_bg(pal, 0.86))
+                        .border_1()
+                        .border_color(glacial_card_border(pal))
+                        .rounded(px(8.0))
+                        .shadow(glacial_card_shadows(pal))
+                        .overflow_hidden()
+                        // Subtle 2px top progress hairline
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(2.0))
+                                .bg(pal.track_bg.alpha(0.65))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(ratio))
+                                        .bg(if playing { pal.accent } else { pal.accent_dim }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .h(px(46.0))
+                                .px(px(14.0))
+                                .justify_between()
+                                .items_center()
+                                .gap(px(14.0))
+                                // Clickable track preview -> jumps back to Analyzer smoothly
+                                .child(
+                                    h_flex()
+                                        .id("lib-mini-now-playing")
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            win.focus(&this.focus_handle, cx);
+                                            this.switch_page(Page::Analyzer, win, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .size(px(32.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(5.0))
+                                                .overflow_hidden()
+                                                .bg(pal.panel_alt)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(if let Some(ref cover) = self.cover_image {
+                                                    img(ImageSource::Render(cover.clone()))
+                                                        .size_full()
+                                                        .object_fit(ObjectFit::Cover)
+                                                        .into_any_element()
+                                                } else {
+                                                    Icon::new(IconName::Disc3)
+                                                        .size(px(15.0))
+                                                        .text_color(pal.accent_dim)
+                                                        .into_any_element()
+                                                }),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .gap(px(1.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.text)
+                                                        .truncate()
+                                                        .child(cur.meta.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(pal.muted)
+                                                        .truncate()
+                                                        .child(mini_sub),
+                                                ),
+                                        ),
+                                )
+                                // Compact transport keys + timecode
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(
+                                            h_flex()
+                                                .gap(px(3.0))
+                                                .font_family(FONT_MONO)
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(pal.accent)
+                                                        .child(fmt_time(pos)),
+                                                )
+                                                .child(div().text_color(pal.muted).child("/"))
+                                                .child(
+                                                    div()
+                                                        .text_color(pal.muted)
+                                                        .child(fmt_time(dur)),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    studio_key(
+                                                        "mini-prev",
+                                                        StudioKeyTone::Neutral,
+                                                        pal,
+                                                    )
+                                                    .size(px(28.0))
+                                                    .on_click(cx.listener(|this, _, win, cx| {
+                                                        this.step_track(-1, win, cx);
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::SkipBack)
+                                                            .size(px(12.0))
+                                                            .text_color(pal.text),
+                                                    ),
+                                                )
+                                                .child(
+                                                    studio_key("mini-play", play_tone, pal)
+                                                        .h(px(28.0))
+                                                        .w(px(36.0))
+                                                        .on_click(cx.listener(|this, _, win, cx| {
+                                                            this.toggle_play(win, cx);
+                                                        }))
+                                                        .child(
+                                                            Icon::new(if playing {
+                                                                IconName::Pause
+                                                            } else {
+                                                                IconName::Play
+                                                            })
+                                                            .size(px(12.5))
+                                                            .text_color(play_fg),
+                                                        ),
+                                                )
+                                                .child(
+                                                    studio_key(
+                                                        "mini-next",
+                                                        StudioKeyTone::Neutral,
+                                                        pal,
+                                                    )
+                                                    .size(px(28.0))
+                                                    .on_click(cx.listener(|this, _, win, cx| {
+                                                        this.step_track(1, win, cx);
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::SkipForward)
+                                                            .size(px(12.0))
+                                                            .text_color(pal.text),
+                                                    ),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
+            })
     }
 
     pub(crate) fn render_track_info_modal(

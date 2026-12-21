@@ -573,7 +573,7 @@ fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
     result
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortMode {
     Import,
     TitleAsc,
@@ -582,6 +582,8 @@ pub enum SortMode {
     ArtistDesc,
     AlbumAsc,
     AlbumDesc,
+    DurationAsc,
+    DurationDesc,
 }
 
 impl SortMode {
@@ -593,6 +595,8 @@ impl SortMode {
             4 => Self::ArtistDesc,
             5 => Self::AlbumAsc,
             6 => Self::AlbumDesc,
+            7 => Self::DurationAsc,
+            8 => Self::DurationDesc,
             _ => Self::Import,
         }
     }
@@ -606,6 +610,8 @@ impl SortMode {
             Self::ArtistDesc => 4,
             Self::AlbumAsc => 5,
             Self::AlbumDesc => 6,
+            Self::DurationAsc => 7,
+            Self::DurationDesc => 8,
         }
     }
 
@@ -630,6 +636,14 @@ impl SortMode {
             Self::AlbumAsc => Self::AlbumDesc,
             Self::AlbumDesc => Self::Import,
             _ => Self::AlbumAsc,
+        }
+    }
+
+    pub fn cycle_duration(self) -> Self {
+        match self {
+            Self::DurationAsc => Self::DurationDesc,
+            Self::DurationDesc => Self::Import,
+            _ => Self::DurationAsc,
         }
     }
 }
@@ -740,5 +754,16 @@ FILE "FourSeasons.wav" WAVE
             b'"',
         ];
         assert_eq!(decode_text_bytes(gbk_bytes), "TITLE \"维瓦尔第四季\"");
+    }
+
+    #[test]
+    fn sort_mode_duration_roundtrip_and_preserves_legacy_indices() {
+        for idx in 0..=8_u8 {
+            let mode = SortMode::from_idx(idx);
+            assert_eq!(mode.to_idx(), idx);
+        }
+        assert_eq!(SortMode::Import.cycle_duration(), SortMode::DurationAsc);
+        assert_eq!(SortMode::DurationAsc.cycle_duration(), SortMode::DurationDesc);
+        assert_eq!(SortMode::DurationDesc.cycle_duration(), SortMode::Import);
     }
 }

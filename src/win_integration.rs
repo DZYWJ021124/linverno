@@ -43,7 +43,6 @@ mod win {
     };
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HWND, POINT,
-        RECT,
     };
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
     use windows::Win32::Storage::FileSystem::{PIPE_ACCESS_INBOUND, ReadFile};
@@ -280,11 +279,6 @@ mod win {
             }
         }
 
-        #[allow(dead_code)]
-        pub fn is_attached(&self) -> bool {
-            self.smtc.is_some()
-        }
-
         /// Lazily binds SMTC to the app HWND once the GPUI window is created.
         pub fn try_attach(&mut self) {
             if self.smtc.is_some() {
@@ -442,9 +436,6 @@ mod win {
             }
         }
     }
-
-    #[allow(dead_code)]
-    fn _unused_rect_ref(_: RECT) {}
 }
 
 #[cfg(target_os = "windows")]
@@ -493,10 +484,6 @@ mod fallback {
                 rx,
                 wake_flag: Arc::new(AtomicBool::new(false)),
             }
-        }
-        #[allow(dead_code)]
-        pub fn is_attached(&self) -> bool {
-            false
         }
         pub fn try_attach(&mut self) {}
         pub fn update_status(&mut self, _is_loaded: bool, _is_playing: bool) {}

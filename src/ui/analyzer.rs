@@ -17,7 +17,7 @@ use crate::theme::Palette;
 use crate::ui::{
     StudioKeyTone, StudioPopoverTrigger, cool_shadow_base, glacial_card_bg, glacial_card_border,
     glacial_card_shadows, glacial_popover_shadows, lerp_f32, mix_col, pal_darkness,
-    recessed_bay_bg, recessed_bay_shadows, render_key_led, studio_key,
+    recessed_bay_bg, recessed_bay_shadows, studio_key,
 };
 use crate::waveform::{render_level_meter, render_waveform_canvas};
 use crate::{LinvernoApp, PlayOrder};
@@ -939,39 +939,32 @@ impl LinvernoApp {
                                 pal,
                             )
                             .h(px(32.0))
-                            .w(px(124.0))
-                            .px(px(10.0))
+                            .min_w(px(112.0))
+                            .px(px(12.0))
                             .child(
                                 h_flex()
-                                    .w_full()
                                     .items_center()
-                                    .justify_between()
-                                    .gap(px(5.0))
+                                    .justify_center()
+                                    .gap(px(6.0))
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(5.5))
-                                            .child(render_key_led(
-                                                (cur_order != PlayOrder::Order)
-                                                    .then_some(pal.accent),
-                                                pal,
-                                            ))
-                                            .child(
-                                                Icon::new(order_icon(cur_order))
-                                                    .size(px(12.5))
-                                                    .text_color(if cur_order != PlayOrder::Order {
-                                                        pal.accent
-                                                    } else {
-                                                        pal.muted
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(pal.text)
-                                                    .child(cur_order.label()),
-                                            ),
+                                        Icon::new(order_icon(cur_order))
+                                            .size(px(12.5))
+                                            .text_color(if cur_order != PlayOrder::Order {
+                                                pal.accent
+                                            } else {
+                                                pal.muted
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if cur_order != PlayOrder::Order {
+                                                pal.accent
+                                            } else {
+                                                pal.text
+                                            })
+                                            .child(cur_order.label()),
                                     )
                                     .child(
                                         Icon::new(if is_open {
@@ -1238,57 +1231,15 @@ impl LinvernoApp {
                                             ),
                                     ),
                             )
-                            // Mode & Analyzer Switch Bay: Order dropdown · HOLD latch (borderless)
+                            // Playback Order dropdown bay (borderless, optically centered)
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap(px(5.0))
                                     .p(px(4.0))
                                     .rounded(px(8.0))
                                     .bg(recessed_bay_bg(pal))
                                     .shadow(recessed_bay_shadows(pal))
-                                    .child(order_popover)
-                                    .child(
-                                        studio_key(
-                                            "btn-hold",
-                                            if self.spectrum.frozen {
-                                                StudioKeyTone::AmberLatched
-                                            } else {
-                                                StudioKeyTone::Neutral
-                                            },
-                                            pal,
-                                        )
-                                        .h(px(32.0))
-                                        .w(px(76.0))
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.spectrum.frozen = !this.spectrum.frozen;
-                                            this.spectrum.settled = false;
-                                            this.ensure_raf(win, cx);
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .gap(px(6.0))
-                                                .child(render_key_led(
-                                                    self.spectrum.frozen.then_some(pal.amber),
-                                                    pal,
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .font_family(FONT_MONO)
-                                                        .text_size(px(11.5))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(if self.spectrum.frozen {
-                                                            pal.amber
-                                                        } else {
-                                                            pal.text
-                                                        })
-                                                        .child("HOLD"),
-                                                ),
-                                        ),
-                                    ),
+                                    .child(order_popover),
                             )
                             .child(
                                 h_flex()

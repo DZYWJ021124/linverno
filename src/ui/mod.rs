@@ -165,8 +165,6 @@ pub(crate) enum StudioKeyTone {
     Accent,
     /// Backlit warm concert-amber playing / alert key.
     Amber,
-    /// Physically latched-down amber hardware switch (e.g. HOLD ON).
-    AmberLatched,
 }
 
 /// Builds a **borderless**, pure shadow-sculpted 3D tactile hardware keycap.
@@ -468,56 +466,6 @@ pub(crate) fn studio_key(
 
             (r_top, r_bot, r_sh, h_top, h_bot, h_sh, a_top, a_bot, a_sh)
         }
-        StudioKeyTone::AmberLatched => {
-            let r_top = mix_col(
-                mix_col(pal.panel_alt, pal.amber, 0.22),
-                mix_col(pal.bg, pal.amber, 0.21),
-                d,
-            );
-            let r_bot = mix_col(
-                mix_col(Hsla::white(), pal.amber, 0.18),
-                mix_col(pal.panel, pal.amber, 0.26),
-                d,
-            );
-            let r_sh = vec![
-                BoxShadow::new(px(0.0), px(0.0), pal.amber.alpha(lerp_f32(0.16, 0.28, d)))
-                    .blur_radius(px(10.0))
-                    .spread_radius(px(-2.0)),
-                BoxShadow::new(px(0.0), px(2.0), sh.alpha(lerp_f32(0.18, 0.58, d)))
-                    .blur_radius(px(4.5))
-                    .inset(),
-                BoxShadow::new(px(0.0), px(-1.0), warm_hi.alpha(lerp_f32(0.68, 0.22, d)))
-                    .blur_radius(px(2.0))
-                    .inset(),
-            ];
-
-            let h_top = mix_col(r_top, pal.amber, 0.08);
-            let h_bot = mix_col(r_bot, pal.amber, 0.08);
-            let h_sh = vec![
-                BoxShadow::new(px(0.0), px(0.0), pal.amber.alpha(lerp_f32(0.22, 0.36, d)))
-                    .blur_radius(px(12.0))
-                    .spread_radius(px(-1.0)),
-                BoxShadow::new(px(0.0), px(1.8), sh.alpha(lerp_f32(0.16, 0.54, d)))
-                    .blur_radius(px(4.2))
-                    .inset(),
-                BoxShadow::new(px(0.0), px(-1.0), warm_hi.alpha(lerp_f32(0.75, 0.28, d)))
-                    .blur_radius(px(2.0))
-                    .inset(),
-            ];
-
-            let a_top = mix_col(r_top, sh, 0.10);
-            let a_bot = mix_col(r_bot, sh, 0.08);
-            let a_sh = vec![
-                BoxShadow::new(px(0.0), px(2.2), sh.alpha(lerp_f32(0.26, 0.68, d)))
-                    .blur_radius(px(5.0))
-                    .inset(),
-                BoxShadow::new(px(0.0), px(-1.0), warm_hi.alpha(lerp_f32(0.50, 0.16, d)))
-                    .blur_radius(px(1.8))
-                    .inset(),
-            ];
-
-            (r_top, r_bot, r_sh, h_top, h_bot, h_sh, a_top, a_bot, a_sh)
-        }
     };
 
     let rest_bg = linear_gradient(
@@ -548,46 +496,6 @@ pub(crate) fn studio_key(
         .shadow(rest_shadows)
         .hover(move |s| s.bg(hov_bg).shadow(hov_shadows))
         .active(move |s| s.bg(act_bg).shadow(act_shadows))
-}
-
-/// Miniature 5.5×5.5 px recessed hardware LED pip inside latching/mode studio keys.
-pub(crate) fn render_key_led(lit_color: Option<Hsla>, pal: Palette) -> impl IntoElement {
-    let d = pal_darkness(pal);
-    let sh = cool_shadow_base(d);
-    if let Some(col) = lit_color {
-        let core = mix_col(col, Hsla::white(), lerp_f32(0.18, 0.34, d));
-        div()
-            .size(px(5.5))
-            .flex_shrink_0()
-            .rounded_full()
-            .bg(linear_gradient(
-                145.0,
-                linear_color_stop(core, 0.0),
-                linear_color_stop(col, 1.0),
-            ))
-            .shadow(vec![
-                BoxShadow::new(px(0.0), px(0.0), col.alpha(lerp_f32(0.55, 0.85, d)))
-                    .blur_radius(px(5.0)),
-                BoxShadow::new(px(0.0), px(0.5), Hsla::white().alpha(0.65)).inset(),
-            ])
-    } else {
-        let off = mix_col(pal.line, sh, lerp_f32(0.24, 0.50, d));
-        div()
-            .size(px(5.5))
-            .flex_shrink_0()
-            .rounded_full()
-            .bg(off)
-            .shadow(vec![
-                BoxShadow::new(px(0.0), px(0.8), sh.alpha(lerp_f32(0.32, 0.72, d)))
-                    .blur_radius(px(1.2))
-                    .inset(),
-                BoxShadow::new(
-                    px(0.0),
-                    px(0.8),
-                    ice_highlight_base(d).alpha(lerp_f32(0.75, 0.14, d)),
-                ),
-            ])
-    }
 }
 
 /// `Selectable` wrapper allowing any borderless `studio_key` to act as a `Popover` trigger

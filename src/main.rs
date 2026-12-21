@@ -2098,7 +2098,7 @@ impl Render for LinvernoApp {
                             .text_color(pal.muted)
                             .child(match self.page {
                                 Page::Analyzer => {
-                                    "L'inverno  ·  SPACE PLAY · M MUTE · ↑/↓ VOL · CTRL+←/→ TRACK · T THEME · R RANGE · N NORM · F HOLD · CTRL+F SEARCH"
+                                    "L'inverno  ·  SPACE PLAY · M MUTE · ↑/↓ VOL · CTRL+←/→ TRACK · T THEME · R RANGE · N NORM · CTRL+F SEARCH"
                                 }
                                 Page::Library => {
                                     "L'inverno  ·  ↑/↓ SELECT · RIGHT-CLICK MENU · ENTER PLAY · DEL REMOVE · CTRL+A ALL · CTRL+F SEARCH · ESC CLEAR"

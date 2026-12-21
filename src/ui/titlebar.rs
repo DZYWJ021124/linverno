@@ -11,6 +11,10 @@ use crate::audio::{DsdMode, NormSource, format_gain_db};
 use crate::fonts::{FONT_BRAND, FONT_MONO};
 use crate::spectrum::ClipLevel;
 use crate::theme::Palette;
+use crate::ui::{
+    StudioKeyTone, glacial_card_border, glacial_popover_shadows, recessed_bay_bg,
+    recessed_bay_border, recessed_bay_shadows, studio_key,
+};
 use crate::{LinvernoApp, Page};
 
 #[inline]
@@ -720,8 +724,9 @@ impl LinvernoApp {
                             .gap(px(8.0))
                             .bg(pal.panel)
                             .border_1()
-                            .border_color(pal.line)
-                            .rounded(px(6.0))
+                            .border_color(glacial_card_border(pal))
+                            .rounded(px(8.0))
+                            .shadow(glacial_popover_shadows(pal))
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -752,31 +757,45 @@ impl LinvernoApp {
                     }),
             );
 
-        let tab_btn = |id: &'static str, lbl: &'static str, target: Page, active: bool| {
-            div()
-                .id(id)
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(4.0))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if active { pal.accent } else { pal.muted })
-                .bg(if active {
-                    pal.accent_soft
-                } else {
-                    transparent_black()
-                })
-                .on_click(cx.listener(move |this, _, win, cx| {
-                    this.page = target;
-                    win.focus(&this.focus_handle, cx);
-                    if target == Page::Analyzer {
-                        this.spectrum.settled = false;
-                        this.ensure_raf(win, cx);
-                    }
-                    cx.notify();
-                }))
-                .child(lbl)
+        let tab_btn = |id: &'static str, lbl: &'static str, target: Page, active: bool| -> AnyElement {
+            let on_tab = cx.listener(move |this, _, win, cx| {
+                this.page = target;
+                win.focus(&this.focus_handle, cx);
+                if target == Page::Analyzer {
+                    this.spectrum.settled = false;
+                    this.ensure_raf(win, cx);
+                }
+                cx.notify();
+            });
+            if active {
+                studio_key(id, StudioKeyTone::Accent, pal)
+                    .h(px(24.0))
+                    .px(px(10.0))
+                    .rounded(px(4.5))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.accent)
+                    .on_click(on_tab)
+                    .child(lbl)
+                    .into_any_element()
+            } else {
+                div()
+                    .id(id)
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .rounded(px(4.5))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.muted)
+                    .hover(move |s| s.text_color(pal.text))
+                    .on_click(on_tab)
+                    .child(lbl)
+                    .into_any_element()
+            }
         };
 
         h_flex()
@@ -864,7 +883,13 @@ impl LinvernoApp {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(2.5))
+                            .p(px(2.5))
+                            .rounded(px(6.5))
+                            .bg(recessed_bay_bg(pal))
+                            .border_1()
+                            .border_color(recessed_bay_border(pal))
+                            .shadow(recessed_bay_shadows(pal))
                             .child(tab_btn(
                                 "tab-analyzer",
                                 "ANALYZER",

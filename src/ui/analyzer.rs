@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -14,6 +14,11 @@ use crate::fonts::{FONT_MONO, FONT_TITLE, title_font_fallbacks};
 use crate::library::fmt_time;
 use crate::spectrum::render_spectrum_canvas;
 use crate::theme::Palette;
+use crate::ui::{
+    StudioKeyTone, glacial_card_bg, glacial_card_border, glacial_card_shadows,
+    glacial_popover_shadows, lerp_f32, mix_col, pal_darkness, recessed_bay_bg,
+    recessed_bay_border, recessed_bay_shadows, render_key_led, studio_key,
+};
 use crate::waveform::{render_level_meter, render_waveform_canvas};
 use crate::{LinvernoApp, PlayOrder};
 
@@ -317,8 +322,9 @@ impl LinvernoApp {
                     .gap(px(7.0))
                     .bg(pal.panel)
                     .border_1()
-                    .border_color(pal.line)
-                    .rounded(px(6.0))
+                    .border_color(glacial_card_border(pal))
+                    .rounded(px(8.0))
+                    .shadow(glacial_popover_shadows(pal))
                     .child(
                         h_flex()
                             .w_full()
@@ -439,48 +445,68 @@ impl LinvernoApp {
             .collect();
         let e_q = cx.entity().clone();
 
+        let d = pal_darkness(pal);
         let play_fg = if self.snap.is_playing {
             pal.amber
         } else {
             pal.accent
         };
-        let play_hover = play_fg.alpha(if pal.dark { 0.32 } else { 0.26 });
-        let play_active = play_fg.alpha(if pal.dark { 0.42 } else { 0.36 });
-        let play_style = ButtonCustomVariant::new(cx)
-            .color(play_fg.alpha(0.85))
-            .foreground(play_fg)
-            .hover(play_hover)
-            .hover_foreground(play_fg)
-            .active(play_active)
-            .shadow(false);
+        let play_tone = if self.snap.is_playing {
+            StudioKeyTone::Amber
+        } else {
+            StudioKeyTone::Accent
+        };
+        let play_led_bar_col = mix_col(play_fg, Hsla::white(), lerp_f32(0.14, 0.30, d));
 
-        let hold_active_style = ButtonCustomVariant::new(cx)
-            .color(pal.amber.alpha(0.85))
-            .foreground(pal.amber)
-            .hover(pal.amber.alpha(if pal.dark { 0.32 } else { 0.26 }))
-            .hover_foreground(pal.amber)
-            .active(pal.amber.alpha(if pal.dark { 0.42 } else { 0.36 }))
-            .shadow(false);
+        let cover_shadows = {
+            let sh = mix_col(rgb(0x0c223a).into(), rgb(0x02070e).into(), d);
+            let mut list = vec![
+                BoxShadow::new(px(0.0), px(5.0), sh.alpha(lerp_f32(0.16, 0.50, d)))
+                    .blur_radius(px(12.0))
+                    .spread_radius(px(-2.0)),
+                BoxShadow::new(px(0.0), px(1.0), sh.alpha(lerp_f32(0.12, 0.38, d)))
+                    .blur_radius(px(2.0)),
+                BoxShadow::new(
+                    px(0.0),
+                    px(1.0),
+                    Hsla::white().alpha(lerp_f32(0.75, 0.22, d)),
+                )
+                .inset(),
+            ];
+            if self.snap.is_playing {
+                list.push(
+                    BoxShadow::new(
+                        px(0.0),
+                        px(0.0),
+                        pal.amber.alpha(lerp_f32(0.18, 0.28, d)),
+                    )
+                    .blur_radius(px(12.0))
+                    .spread_radius(px(-1.0)),
+                );
+            }
+            list
+        };
 
         let cover_box = div()
-            .size(px(78.0))
+            .size(px(80.0))
             .flex_shrink_0()
-            .rounded(px(6.0))
+            .rounded(px(7.0))
             .overflow_hidden()
             .bg(pal.panel_alt)
             .border_1()
             .border_color(if self.snap.is_playing {
-                pal.amber.alpha(0.65)
+                pal.amber.alpha(0.72)
             } else {
-                pal.line
+                glacial_card_border(pal)
             })
+            .shadow(cover_shadows)
             .flex()
             .items_center()
             .justify_center()
             .child(if let Some(ref cover) = self.cover_image {
                 img(ImageSource::Render(cover.clone()))
                     .size_full()
-                    .rounded(px(5.0))
+                    .rounded(px(6.0))
                     .object_fit(ObjectFit::Cover)
                     .into_any_element()
             } else {
@@ -503,17 +529,18 @@ impl LinvernoApp {
             .w_full()
             .p(px(18.0))
             .gap(px(14.0))
-            // Spectrum display card (+ floating device-disconnected recovery pill when applicable)
+            // Glacial frosted-glass spectrum display card
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h(px(230.0))
                     .w_full()
-                    .bg(pal.panel.alpha(0.82))
+                    .bg(glacial_card_bg(pal, 0.80))
                     .border_1()
-                    .border_color(pal.line.alpha(0.85))
-                    .rounded(px(6.0))
+                    .border_color(glacial_card_border(pal))
+                    .rounded(px(8.0))
+                    .shadow(glacial_card_shadows(pal))
                     .p(px(8.0))
                     .child(render_spectrum_canvas(spec_snapshot, pal))
                     .when(self.snap.device_lost, |card| {
@@ -531,10 +558,11 @@ impl LinvernoApp {
                                         .gap(px(7.0))
                                         .px(px(12.0))
                                         .py(px(5.0))
-                                        .rounded(px(5.0))
+                                        .rounded(px(6.0))
                                         .bg(pal.panel.alpha(0.95))
                                         .border_1()
                                         .border_color(pal.amber.alpha(0.75))
+                                        .shadow(glacial_popover_shadows(pal))
                                         .child(
                                             Icon::new(IconName::VolumeX)
                                                 .size(px(13.0))
@@ -551,17 +579,18 @@ impl LinvernoApp {
                         )
                     }),
             )
-            // Transport + Album Cover + Waveform card
+            // Glacial frosted-glass Transport + Album Cover + Recessed Waveform deck
             .child(
                 v_flex()
                     .w_full()
-                    .bg(pal.panel.alpha(0.84))
+                    .bg(glacial_card_bg(pal, 0.84))
                     .border_1()
-                    .border_color(pal.line.alpha(0.85))
-                    .rounded(px(6.0))
+                    .border_color(glacial_card_border(pal))
+                    .rounded(px(8.0))
+                    .shadow(glacial_card_shadows(pal))
                     .px(px(20.0))
                     .py(px(15.0))
-                    .gap(px(12.0))
+                    .gap(px(13.0))
                     .child(
                         h_flex()
                             .w_full()
@@ -726,8 +755,9 @@ impl LinvernoApp {
                                                                         .gap(px(6.0))
                                                                         .bg(pal.panel)
                                                                         .border_1()
-                                                                        .border_color(pal.line)
-                                                                        .rounded(px(6.0))
+                                                                        .border_color(glacial_card_border(pal))
+                                                                        .rounded(px(8.0))
+                                                                        .shadow(glacial_popover_shadows(pal))
                                                                         .child(
                                                                             h_flex()
                                                                                 .w_full()
@@ -794,16 +824,19 @@ impl LinvernoApp {
                                                     .child(signal_path_popover),
                                             ),
                                     )
-                                    // Waveform scrub bar (pixel-accurate hover preview + click/drag seek)
+                                    // Recessed precision waveform scrub bay
                                     .child(
                                         div()
                                             .id("waveform-scrub")
-                                            .h(px(42.0))
+                                            .h(px(44.0))
                                             .w_full()
                                             .cursor_pointer()
-                                            .bg(pal.panel_alt.alpha(0.80))
-                                            .rounded(px(4.0))
-                                            .px(px(4.0))
+                                            .bg(recessed_bay_bg(pal))
+                                            .border_1()
+                                            .border_color(recessed_bay_border(pal))
+                                            .rounded(px(6.0))
+                                            .shadow(recessed_bay_shadows(pal))
+                                            .px(px(5.0))
                                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                                 if !*hovered && !this.wave_scrubbing {
                                                     this.wave_hover_ratio = None;
@@ -888,214 +921,284 @@ impl LinvernoApp {
                                     ),
                             ),
                     )
-                    // Bottom row: Precision studio transport buttons + Real-time LEVEL meter
+                    // Bottom row: Sculpted 3D machined transport bays + Recessed studio LEVEL meter
                     .child(
                         h_flex()
                             .w_full()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(10.0))
+                            // Primary Transport Bay: Prev · Play/Pause · Next · Stop
                             .child(
-                                Button::new("btn-prev")
-                                    .rounded(px(4.0))
-                                    .h(px(31.0))
-                                    .px(px(12.0))
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.step_track(-1, win, cx);
-                                    }))
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                Icon::new(IconName::SkipBack)
-                                                    .size(px(12.5))
-                                                    .text_color(pal.muted),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(pal.text)
-                                                    .child("Prev"),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                Button::new("btn-play")
-                                    .custom(play_style)
-                                    .rounded(px(4.0))
-                                    .h(px(31.0))
-                                    .min_w(px(102.0))
-                                    .px(px(16.0))
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .p(px(3.5))
+                                    .rounded(px(7.5))
+                                    .bg(recessed_bay_bg(pal))
                                     .border_1()
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.toggle_play(win, cx);
-                                    }))
+                                    .border_color(recessed_bay_border(pal))
+                                    .shadow(recessed_bay_shadows(pal))
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(6.0))
+                                        studio_key("btn-prev", StudioKeyTone::Neutral, pal)
+                                            .h(px(32.0))
+                                            .px(px(12.0))
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.step_track(-1, win, cx);
+                                            }))
                                             .child(
-                                                Icon::new(if self.snap.is_playing {
-                                                    IconName::Pause
-                                                } else {
-                                                    IconName::Play
-                                                })
-                                                .size(px(13.0))
-                                                .text_color(play_fg),
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        Icon::new(IconName::SkipBack)
+                                                            .size(px(12.5))
+                                                            .text_color(pal.muted),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(pal.text)
+                                                            .child("Prev"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        studio_key("btn-play", play_tone, pal)
+                                            .h(px(32.0))
+                                            .min_w(px(106.0))
+                                            .px(px(16.0))
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.toggle_play(win, cx);
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap(px(6.5))
+                                                    .pb(px(1.5))
+                                                    .child(
+                                                        Icon::new(if self.snap.is_playing {
+                                                            IconName::Pause
+                                                        } else {
+                                                            IconName::Play
+                                                        })
+                                                        .size(px(13.0))
+                                                        .text_color(play_fg),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(play_fg)
+                                                            .child(if self.snap.is_playing {
+                                                                "Pause"
+                                                            } else {
+                                                                "Play"
+                                                            }),
+                                                    ),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(play_fg)
-                                                    .child(if self.snap.is_playing {
-                                                        "Pause"
-                                                    } else {
-                                                        "Play"
-                                                    }),
+                                                    .absolute()
+                                                    .bottom(px(2.5))
+                                                    .left_0()
+                                                    .right_0()
+                                                    .flex()
+                                                    .justify_center()
+                                                    .child(
+                                                        div()
+                                                            .w(px(22.0))
+                                                            .h(px(2.0))
+                                                            .rounded_full()
+                                                            .bg(play_led_bar_col)
+                                                            .shadow(vec![BoxShadow::new(
+                                                                px(0.0),
+                                                                px(0.0),
+                                                                play_fg.alpha(lerp_f32(
+                                                                    0.55, 0.90, d,
+                                                                )),
+                                                            )
+                                                            .blur_radius(px(4.5))]),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        studio_key("btn-next", StudioKeyTone::Neutral, pal)
+                                            .h(px(32.0))
+                                            .px(px(12.0))
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.step_track(1, win, cx);
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(pal.text)
+                                                            .child("Next"),
+                                                    )
+                                                    .child(
+                                                        Icon::new(IconName::SkipForward)
+                                                            .size(px(12.5))
+                                                            .text_color(pal.muted),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        studio_key("btn-stop", StudioKeyTone::Neutral, pal)
+                                            .h(px(32.0))
+                                            .px(px(12.0))
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.stop(win, cx);
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        Icon::new(IconName::Square)
+                                                            .size(px(11.0))
+                                                            .text_color(pal.muted),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(pal.text)
+                                                            .child("Stop"),
+                                                    ),
                                             ),
                                     ),
                             )
+                            // Mode & Analyzer Latching Switch Bay: Order · Hold
                             .child(
-                                Button::new("btn-next")
-                                    .rounded(px(4.0))
-                                    .h(px(31.0))
-                                    .px(px(12.0))
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.step_track(1, win, cx);
-                                    }))
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .p(px(3.5))
+                                    .rounded(px(7.5))
+                                    .bg(recessed_bay_bg(pal))
+                                    .border_1()
+                                    .border_color(recessed_bay_border(pal))
+                                    .shadow(recessed_bay_shadows(pal))
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(6.0))
+                                        studio_key("btn-order", StudioKeyTone::Neutral, pal)
+                                            .h(px(32.0))
+                                            .min_w(px(108.0))
+                                            .px(px(11.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.order = this.order.next();
+                                                this.preloaded_for_seq = None;
+                                                this.engine.clear_preload();
+                                                if this.order == PlayOrder::Shuffle {
+                                                    let visible: Vec<usize> = this
+                                                        .filtered_sorted_tracks()
+                                                        .into_iter()
+                                                        .map(|t| t.seq)
+                                                        .collect();
+                                                    this.rebuild_shuffle_deck(
+                                                        &visible,
+                                                        this.current_seq,
+                                                        None,
+                                                    );
+                                                }
+                                                this.persist_settings();
+                                                cx.notify();
+                                            }))
                                             .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(pal.text)
-                                                    .child("Next"),
-                                            )
-                                            .child(
-                                                Icon::new(IconName::SkipForward)
-                                                    .size(px(12.5))
-                                                    .text_color(pal.muted),
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(render_key_led(
+                                                        (self.order != PlayOrder::Order)
+                                                            .then_some(pal.accent),
+                                                        pal,
+                                                    ))
+                                                    .child(
+                                                        Icon::new(match self.order {
+                                                            PlayOrder::Order
+                                                            | PlayOrder::AlbumOrder => {
+                                                                IconName::ListMusic
+                                                            }
+                                                            PlayOrder::Shuffle => {
+                                                                IconName::Shuffle
+                                                            }
+                                                            PlayOrder::RepeatOne => {
+                                                                IconName::Repeat1
+                                                            }
+                                                        })
+                                                        .size(px(12.5))
+                                                        .text_color(if self.order != PlayOrder::Order {
+                                                            pal.accent
+                                                        } else {
+                                                            pal.muted
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(pal.text)
+                                                            .child(self.order.label()),
+                                                    ),
                                             ),
-                                    ),
-                            )
-                            .child(
-                                Button::new("btn-stop")
-                                    .rounded(px(4.0))
-                                    .h(px(31.0))
-                                    .px(px(12.0))
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.stop(win, cx);
-                                    }))
+                                    )
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                Icon::new(IconName::Square)
-                                                    .size(px(11.5))
-                                                    .text_color(pal.muted),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(pal.text)
-                                                    .child("Stop"),
-                                            ),
-                                    ),
-                            )
-                            .child(div().w(px(1.0)).h(px(18.0)).mx(px(4.0)).bg(pal.line.alpha(0.85)))
-                            .child(
-                                Button::new("btn-order")
-                                    .rounded(px(4.0))
-                                    .h(px(31.0))
-                                    .px(px(12.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.order = this.order.next();
-                                        this.preloaded_for_seq = None;
-                                        this.engine.clear_preload();
-                                        if this.order == PlayOrder::Shuffle {
-                                            let visible: Vec<usize> = this
-                                                .filtered_sorted_tracks()
-                                                .into_iter()
-                                                .map(|t| t.seq)
-                                                .collect();
-                                            this.rebuild_shuffle_deck(&visible, this.current_seq, None);
-                                        }
-                                        this.persist_settings();
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                Icon::new(match self.order {
-                                                    PlayOrder::Order | PlayOrder::AlbumOrder => {
-                                                        IconName::ListMusic
-                                                    }
-                                                    PlayOrder::Shuffle => IconName::Shuffle,
-                                                    PlayOrder::RepeatOne => IconName::Repeat1,
-                                                })
-                                                .size(px(12.5))
-                                                .text_color(pal.muted),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(pal.text)
-                                                    .child(self.order.label()),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                Button::new("btn-hold")
-                                    .when(self.spectrum.frozen, |b| b.custom(hold_active_style).border_1())
-                                    .rounded(px(4.0))
-                                    .h(px(31.0))
-                                    .px(px(12.0))
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.spectrum.frozen = !this.spectrum.frozen;
-                                        this.spectrum.settled = false;
-                                        this.ensure_raf(win, cx);
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(if self.spectrum.frozen {
-                                                FontWeight::SEMIBOLD
+                                        studio_key(
+                                            "btn-hold",
+                                            if self.spectrum.frozen {
+                                                StudioKeyTone::AmberLatched
                                             } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(if self.spectrum.frozen {
-                                                pal.amber
-                                            } else {
-                                                pal.text
-                                            })
-                                            .child(if self.spectrum.frozen {
-                                                "HOLD ON"
-                                            } else {
-                                                "Hold"
-                                            }),
+                                                StudioKeyTone::Neutral
+                                            },
+                                            pal,
+                                        )
+                                        .h(px(32.0))
+                                        .w(px(76.0))
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            this.spectrum.frozen = !this.spectrum.frozen;
+                                            this.spectrum.settled = false;
+                                            this.ensure_raf(win, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(6.0))
+                                                .child(render_key_led(
+                                                    self.spectrum.frozen.then_some(pal.amber),
+                                                    pal,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(if self.spectrum.frozen {
+                                                            pal.amber
+                                                        } else {
+                                                            pal.text
+                                                        })
+                                                        .child("HOLD"),
+                                                ),
+                                        ),
                                     ),
                             )
-                            .child(div().w(px(1.0)).h(px(18.0)).mx(px(4.0)).bg(pal.line.alpha(0.85)))
                             .child(
                                 h_flex()
                                     .flex_1()
                                     .items_center()
                                     .gap(px(10.0))
+                                    .pl(px(4.0))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.muted)
                                             .child("LEVEL"),

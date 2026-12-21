@@ -458,23 +458,47 @@ pub fn render_level_meter(level: f32, pal: Palette) -> impl IntoElement {
         move |bounds, _, window, _cx| {
             let w: f32 = bounds.size.width.into();
             let h: f32 = bounds.size.height.into();
-            if w <= 2.0 || h <= 2.0 {
+            if w <= 4.0 || h <= 4.0 {
                 return;
             }
-            let r = px(h * 0.5);
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let r = px(h * 0.45);
+            let trough_top = if pal.dark {
+                lerp_hsla(pal.bg, pal.track_bg, 0.35)
+            } else {
+                lerp_hsla(pal.line, pal.track_bg, 0.45)
+            };
+            let trough_bot = if pal.dark {
+                pal.track_bg
+            } else {
+                lerp_hsla(pal.track_bg, pal.panel, 0.30)
+            };
+            // Recessed studio metering trough
             window.paint_quad(PaintQuad {
                 bounds,
                 corner_radii: Corners::all(r),
-                background: pal.track_bg.into(),
-                border_widths: Edges::default(),
-                border_color: transparent_black(),
+                background: linear_gradient(
+                    180.0,
+                    linear_color_stop(trough_top, 0.0),
+                    linear_color_stop(trough_bot, 1.0),
+                ),
+                border_widths: Edges::all(px(1.0)),
+                border_color: pal.line.alpha(if pal.dark { 0.65 } else { 0.85 }),
                 border_style: BorderStyle::Solid,
             });
-            if level > 0.002 {
-                let fw = (w * level).max(h * 0.5).min(w);
+
+            let inner_x = ox + 1.5;
+            let inner_y = oy + 1.5;
+            let inner_w = (w - 3.0).max(0.0);
+            let inner_h = (h - 3.0).max(1.0);
+            let ir = px(inner_h * 0.45);
+
+            if level > 0.002 && inner_w > 2.0 {
+                let fw = (inner_w * level).max(inner_h * 0.6).min(inner_w);
                 let end_col = if level > 0.78 {
                     let t = ((level - 0.78) / 0.22).clamp(0.0, 1.0);
-                    lerp_hsla(pal.accent, pal.amber, t * 0.85)
+                    lerp_hsla(pal.accent, pal.amber, t * 0.90)
                 } else {
                     pal.accent
                 };
@@ -484,17 +508,45 @@ pub fn render_level_meter(level: f32, pal: Palette) -> impl IntoElement {
                     linear_color_stop(end_col, 1.0),
                 );
                 window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(bounds.origin, size(px(fw), px(h))),
-                    corner_radii: Corners::all(r),
+                    bounds: Bounds::new(point(px(inner_x), px(inner_y)), size(px(fw), px(inner_h))),
+                    corner_radii: Corners::all(ir),
                     background: grad,
                     border_widths: Edges::default(),
                     border_color: transparent_black(),
                     border_style: BorderStyle::Solid,
                 });
+                // Subtle glass specular glaze along top half of lit bar
+                let shine_h = (inner_h * 0.44).max(1.5);
+                window.paint_quad(PaintQuad {
+                    bounds: Bounds::new(
+                        point(px(inner_x + 0.5), px(inner_y)),
+                        size(px((fw - 1.0).max(1.0)), px(shine_h)),
+                    ),
+                    corner_radii: Corners::all(px(shine_h * 0.5)),
+                    background: Hsla::white().alpha(if pal.dark { 0.28 } else { 0.42 }).into(),
+                    border_widths: Edges::default(),
+                    border_color: transparent_black(),
+                    border_style: BorderStyle::Solid,
+                });
+            }
+
+            // Precision recessed segment graduation notches (subtle LED bar-graph feel)
+            let notch_col = if pal.dark {
+                pal.bg.alpha(0.55)
+            } else {
+                pal.panel.alpha(0.55)
+            };
+            let segments = ((inner_w / 10.0).round() as usize).clamp(8, 24);
+            for s in 1..segments {
+                let nx = (inner_x + (inner_w * s as f32 / segments as f32)).round();
+                window.paint_quad(fill(
+                    Bounds::new(point(px(nx), px(inner_y)), size(px(1.0), px(inner_h))),
+                    notch_col,
+                ));
             }
         },
     )
-    .h(px(8.0))
+    .h(px(10.0))
     .w_full()
 }
 

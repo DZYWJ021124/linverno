@@ -678,7 +678,7 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
             let base_y = oy + h;
             let max_h = (h * 0.78).max(16.0);
 
-            let mut pb = PathBuilder::fill();
+            let mut heights = [0.0_f32; BAND_N];
             let mut max_norm = 0.0_f32;
             let mut any_bar = false;
 
@@ -691,17 +691,65 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
                 if norm > max_norm {
                     max_norm = norm;
                 }
-                let bh = (norm.powf(1.08) * max_h).max(1.0);
-                let bx = grid.x0 + i as f32 * grid.step;
-                push_rect(&mut pb, bx, base_y - bh, grid.bw, bh);
+                heights[i] = (norm.powf(1.08) * max_h).max(1.0);
             }
 
             if !any_bar {
                 return;
             }
+
+            // 1. Soft frosted diffusion aura behind the bars so translucent cards read as frosted ice
+            //    glass rather than sharp stripes (1 low-vertex GPU polygon, zero blur pass overhead).
+            let mut smooth_h = [0.0_f32; BAND_N];
+            for i in 0..BAND_N {
+                let mut sum = 0.0_f32;
+                let mut wsum = 0.0_f32;
+                let lo = i.saturating_sub(4);
+                let hi = (i + 4).min(BAND_N - 1);
+                for j in lo..=hi {
+                    let dist = (j as f32 - i as f32).abs();
+                    let wt = (5.0 - dist).max(0.0);
+                    sum += heights[j] * wt;
+                    wsum += wt;
+                }
+                smooth_h[i] = if wsum > 0.0 { sum / wsum } else { 0.0 };
+            }
+            let mut halo = PathBuilder::fill();
+            halo.move_to(point(px(ox), px(base_y)));
+            halo.line_to(point(px(ox), px((base_y - smooth_h[0] * 1.12).max(oy))));
+            for i in (0..BAND_N).step_by(2) {
+                let cx_i = grid.x0 + i as f32 * grid.step + grid.bw * 0.5;
+                let hy = (base_y - smooth_h[i] * 1.12).max(oy);
+                halo.line_to(point(px(cx_i), px(hy)));
+            }
+            let last_hy = (base_y - smooth_h[BAND_N - 1] * 1.12).max(oy);
+            halo.line_to(point(px(ox + w), px(last_hy)));
+            halo.line_to(point(px(ox + w), px(base_y)));
+            halo.close();
+            if let Ok(halo_path) = halo.build() {
+                let halo_top_a = if pal.dark { 0.14 } else { 0.11 } * (0.40 + 0.60 * max_norm);
+                let halo_grad = linear_gradient(
+                    180.0,
+                    linear_color_stop(pal.accent.alpha(halo_top_a), 0.0),
+                    linear_color_stop(pal.accent_dim.alpha(0.01), 1.0),
+                );
+                window.paint_path(halo_path, halo_grad);
+            }
+
+            // 2. Softened 160-bar background layer batched into ONE Slug subpixel-AA GPU path
+            let mut pb = PathBuilder::fill();
+            for i in 0..BAND_N {
+                let bh = heights[i];
+                if bh <= 0.0 {
+                    continue;
+                }
+                let bx = grid.x0 + i as f32 * grid.step;
+                push_rect(&mut pb, bx, base_y - bh, grid.bw, bh);
+            }
+
             if let Ok(path) = pb.build() {
-                let top_alpha_max = if pal.dark { 0.30 } else { 0.24 };
-                let bot_alpha = if pal.dark { 0.04 } else { 0.03 };
+                let top_alpha_max = if pal.dark { 0.25 } else { 0.20 };
+                let bot_alpha = if pal.dark { 0.03 } else { 0.025 };
                 let bright_tip = if pal.dark {
                     Hsla::from(rgb(0x88f4fa))
                 } else {

@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::scroll::Scrollbar;
@@ -14,6 +13,11 @@ use crate::LinvernoApp;
 use crate::fonts::FONT_MONO;
 use crate::library::{SortMode, TrackEntry, fmt_time};
 use crate::theme::Palette;
+use crate::ui::{
+    StudioKeyTone, glacial_card_bg, glacial_card_border, glacial_card_shadows,
+    glacial_popover_shadows, recessed_bay_bg, recessed_bay_border, recessed_bay_shadows,
+    studio_key,
+};
 
 impl LinvernoApp {
     pub(crate) fn render_library_page(
@@ -405,13 +409,6 @@ impl LinvernoApp {
             "Remove".to_string()
         };
         let clear_confirm = self.is_clear_confirm_active();
-        let clear_confirm_style = ButtonCustomVariant::new(cx)
-            .color(pal.amber.alpha(0.85))
-            .foreground(pal.amber)
-            .hover(pal.amber.alpha(if pal.dark { 0.30 } else { 0.24 }))
-            .hover_foreground(pal.amber)
-            .active(pal.amber.alpha(if pal.dark { 0.40 } else { 0.34 }))
-            .shadow(false);
         let q_count = self.up_next.len();
         let stats = if sel_count > 1 {
             format!("{} TRACKS  ·  {} SELECTED", self.tracks.len(), sel_count)
@@ -427,7 +424,7 @@ impl LinvernoApp {
             .w_full()
             .p(px(18.0))
             .gap(px(12.0))
-            // Library toolbar: Import / Remove / Clear + Search input
+            // Library toolbar: Sculpted 3D action bay + Search input
             .child(
                 h_flex()
                     .w_full()
@@ -437,102 +434,116 @@ impl LinvernoApp {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .child(
-                                Button::new("lib-add-files")
-                                    .rounded(px(4.0))
-                                    .h(px(30.0))
-                                    .px(px(11.0))
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.open_add_files_dialog(win, cx);
-                                    }))
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .p(px(3.0))
+                                    .rounded(px(7.0))
+                                    .bg(recessed_bay_bg(pal))
+                                    .border_1()
+                                    .border_color(recessed_bay_border(pal))
+                                    .shadow(recessed_bay_shadows(pal))
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(6.0))
+                                        studio_key("lib-add-files", StudioKeyTone::Neutral, pal)
+                                            .h(px(29.0))
+                                            .px(px(11.0))
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.open_add_files_dialog(win, cx);
+                                            }))
                                             .child(
-                                                Icon::new(IconName::FolderPlus)
-                                                    .size(px(12.5))
-                                                    .text_color(pal.muted),
-                                            )
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        Icon::new(IconName::FolderPlus)
+                                                            .size(px(12.5))
+                                                            .text_color(pal.muted),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(pal.text)
+                                                            .child("Add Files"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        studio_key("lib-add-folder", StudioKeyTone::Neutral, pal)
+                                            .h(px(29.0))
+                                            .px(px(11.0))
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.open_add_folder_dialog(win, cx);
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        Icon::new(IconName::FolderOpen)
+                                                            .size(px(12.5))
+                                                            .text_color(pal.muted),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(pal.text)
+                                                            .child("Add Folder"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        studio_key("lib-remove", StudioKeyTone::Neutral, pal)
+                                            .h(px(29.0))
+                                            .px(px(11.0))
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.remove_selected_track(win, cx);
+                                            }))
                                             .child(
                                                 div()
-                                                    .text_size(px(12.5))
+                                                    .text_size(px(12.0))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(pal.text)
-                                                    .child("Add Files"),
+                                                    .child(remove_lbl),
                                             ),
-                                    ),
-                            )
-                            .child(
-                                Button::new("lib-add-folder")
-                                    .rounded(px(4.0))
-                                    .h(px(30.0))
-                                    .px(px(11.0))
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.open_add_folder_dialog(win, cx);
-                                    }))
+                                    )
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                Icon::new(IconName::FolderOpen)
-                                                    .size(px(12.5))
-                                                    .text_color(pal.muted),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(pal.text)
-                                                    .child("Add Folder"),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                Button::new("lib-remove")
-                                    .rounded(px(4.0))
-                                    .h(px(30.0))
-                                    .px(px(11.0))
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.remove_selected_track(win, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal.text)
-                                            .child(remove_lbl),
-                                    ),
-                            )
-                            .child(
-                                Button::new("lib-clear")
-                                    .rounded(px(4.0))
-                                    .h(px(30.0))
-                                    .px(px(11.0))
-                                    .when(clear_confirm, |b| b.custom(clear_confirm_style))
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.request_clear_library(win, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(if clear_confirm {
-                                                FontWeight::BOLD
+                                        studio_key(
+                                            "lib-clear",
+                                            if clear_confirm {
+                                                StudioKeyTone::Amber
                                             } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(if clear_confirm {
-                                                pal.amber
-                                            } else {
-                                                pal.muted
-                                            })
-                                            .child(if clear_confirm {
-                                                "Confirm Clear?"
-                                            } else {
-                                                "Clear"
-                                            }),
+                                                StudioKeyTone::Neutral
+                                            },
+                                            pal,
+                                        )
+                                        .h(px(29.0))
+                                        .px(px(11.0))
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            this.request_clear_library(win, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(if clear_confirm {
+                                                    FontWeight::BOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(if clear_confirm {
+                                                    pal.amber
+                                                } else {
+                                                    pal.muted
+                                                })
+                                                .child(if clear_confirm {
+                                                    "Confirm Clear?"
+                                                } else {
+                                                    "Clear"
+                                                }),
+                                        ),
                                     ),
                             )
                             .when(q_count > 0, |row| {
@@ -574,16 +585,17 @@ impl LinvernoApp {
                         ),
                     ),
             )
-            // Track list card
+            // Glacial frosted-glass track list card
             .child(
                 v_flex()
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
-                    .bg(pal.panel.alpha(0.86))
+                    .bg(glacial_card_bg(pal, 0.85))
                     .border_1()
-                    .border_color(pal.line.alpha(0.85))
-                    .rounded(px(6.0))
+                    .border_color(glacial_card_border(pal))
+                    .rounded(px(8.0))
+                    .shadow(glacial_card_shadows(pal))
                     .overflow_hidden()
                     .child(
                         h_flex()
@@ -721,8 +733,9 @@ impl LinvernoApp {
                     .gap(px(8.0))
                     .bg(pal.panel)
                     .border_1()
-                    .border_color(pal.line)
+                    .border_color(glacial_card_border(pal))
                     .rounded(px(8.0))
+                    .shadow(glacial_popover_shadows(pal))
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
@@ -781,9 +794,8 @@ impl LinvernoApp {
                             .justify_end()
                             .gap(px(8.0))
                             .child(
-                                Button::new("info-reveal")
-                                    .rounded(px(4.0))
-                                    .h(px(28.0))
+                                studio_key("info-reveal", StudioKeyTone::Neutral, pal)
+                                    .h(px(29.0))
                                     .px(px(12.0))
                                     .on_click(cx.listener(move |this, _, _, _| {
                                         this.reveal_in_explorer(&path_open);
@@ -791,20 +803,26 @@ impl LinvernoApp {
                                     .child(
                                         div()
                                             .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.text)
                                             .child("Reveal in Explorer"),
                                     ),
                             )
                             .child(
-                                Button::new("info-close")
-                                    .rounded(px(4.0))
-                                    .h(px(28.0))
-                                    .px(px(12.0))
+                                studio_key("info-close", StudioKeyTone::Accent, pal)
+                                    .h(px(29.0))
+                                    .px(px(14.0))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.track_info_seq = None;
                                         cx.notify();
                                     }))
-                                    .child(div().text_xs().text_color(pal.accent).child("Close")),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.accent)
+                                            .child("Close"),
+                                    ),
                             ),
                     ),
             )

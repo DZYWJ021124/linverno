@@ -3,7 +3,7 @@ use std::sync::Arc;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
-use crate::spectrum::BAND_N;
+use crate::spectrum::{BAND_N, BANDS_PER_DECADE, band_freq_bounds};
 
 /// Ring buffer holds 65536 mono samples (~1.48 s @ 44.1 kHz, ~682 ms @ 96 kHz, ~341 ms @ 192 kHz),
 /// providing ample past + future lookahead headroom for exact zero-phase symmetric windows AND
@@ -19,9 +19,6 @@ pub const RING_SIZE: usize = 65536;
 /// lookahead ring buffer (0 ms audio-visual phase lag) and unified via Parseval fractional-bin
 /// band integration so both pure sine waves (0 dBFS -> 0.0 dB) and broadband noise/music have
 /// ZERO amplitude step across crossover boundaries.
-const F_MIN: f32 = 20.0;
-const F_MAX: f32 = 24_000.0;
-
 struct FftTier {
     win_size: usize,
     fft_size: usize,
@@ -123,7 +120,6 @@ impl FftTier {
             return 1e-16;
         }
         let hi_clamped = hi_f.min(max_bin);
-        let width_bins = hi_clamped - lo_f;
 
         // 1. Interpolated peak-bin power (guarantees exact 0 dB for pure sine even when band < ENBW)
         let interp_pow = |b: f64| -> f64 {
@@ -135,32 +131,37 @@ impl FftTier {
 
         let mid_f = 0.5 * (lo_f + hi_clamped);
         let mut peak_raw = interp_pow(mid_f);
-        if width_bins >= 1.5 {
+        if hi_clamped >= lo_f.ceil() {
             let s = (lo_f.ceil() as usize).clamp(1, half - 1);
             let e = (hi_clamped.floor() as usize).clamp(s, half - 1);
-            let mut best = 0.0_f64;
-            let mut best_k = s;
             for k in s..=e {
-                if bin_pow[k] > best {
-                    best = bin_pow[k];
-                    best_k = k;
+                if bin_pow[k] > peak_raw {
+                    peak_raw = bin_pow[k];
                 }
             }
-            if best > peak_raw {
-                peak_raw = best;
-            }
-            // Log-domain parabolic peak refinement on the Hann main lobe
-            if best_k > 1 && best_k < half - 1 && best > 1e-24 {
-                let la = (bin_pow[best_k - 1] + 1e-30).ln();
-                let lb = (best + 1e-30).ln();
-                let lc = (bin_pow[best_k + 1] + 1e-30).ln();
-                let den = la - 2.0 * lb + lc;
-                if den < -1e-12 {
-                    let p = 0.5 * (la - lc) / den;
-                    if p > -1.0 && p < 1.0 {
-                        let est = (lb - 0.25 * (la - lc) * p).exp();
-                        if est > peak_raw {
-                            peak_raw = est;
+        }
+        // Log-domain parabolic peak refinement ONLY on true local maxima whose refined
+        // frequency `k + p` actually falls inside this band `[lo_f, hi_clamped]`.
+        // Prevents neighboring bands on a Hann lobe's shoulder from extrapolating a
+        // tone's peak out of its true reference bar.
+        if half >= 3 {
+            let k_lo = (lo_f.floor() as usize).clamp(1, half - 2);
+            let k_hi = (hi_clamped.ceil() as usize).clamp(k_lo, half - 2);
+            for k in k_lo..=k_hi {
+                let b = bin_pow[k];
+                if b > 1e-24 && b >= bin_pow[k - 1] && b >= bin_pow[k + 1] {
+                    let la = (bin_pow[k - 1] + 1e-30).ln();
+                    let lb = (b + 1e-30).ln();
+                    let lc = (bin_pow[k + 1] + 1e-30).ln();
+                    let den = la - 2.0 * lb + lc;
+                    if den < -1e-12 {
+                        let p = (0.5 * (la - lc) / den).clamp(-0.5, 0.5);
+                        let peak_f = k as f64 + p;
+                        if peak_f >= lo_f && peak_f <= hi_clamped {
+                            let est = (lb - 0.25 * (la - lc) * p).exp();
+                            if est > peak_raw {
+                                peak_raw = est;
+                            }
                         }
                     }
                 }
@@ -256,13 +257,11 @@ impl FftAnalyzer {
         let mut lo_hz = [0.0_f32; BAND_N];
         let mut hi_hz = [0.0_f32; BAND_N];
         let mut mid_hz = [0.0_f32; BAND_N];
-        let ratio = (F_MAX / F_MIN) as f64;
         for i in 0..BAND_N {
-            let u0 = i as f64 / BAND_N as f64;
-            let u1 = (i + 1) as f64 / BAND_N as f64;
-            lo_hz[i] = (F_MIN as f64 * ratio.powf(u0)) as f32;
-            hi_hz[i] = (F_MIN as f64 * ratio.powf(u1)) as f32;
-            mid_hz[i] = (lo_hz[i] * hi_hz[i]).sqrt();
+            let (lo, mid, hi) = band_freq_bounds(i);
+            lo_hz[i] = lo;
+            mid_hz[i] = mid;
+            hi_hz[i] = hi;
         }
 
         Self {
@@ -435,13 +434,13 @@ impl FftAnalyzer {
             &mut self.pow_hi,
         );
 
-        // Adaptive crossover frequencies: start crossfade only once band_width >= 1.15 * tier ENBW,
+        // Adaptive crossover frequencies: start crossfade only once band_width >= 1.10 * tier ENBW,
         // guaranteeing exact Parseval continuity across all sample rates (44.1 kHz .. 384 kHz).
-        // Per-band fractional width on 160-band 20..24k log axis is (24000/20)^(1/160) - 1 ≈ 0.04531.
-        const BAND_REL_W: f32 = 0.04531;
-        let x1_lo = (1.10 * t_mid.enbw_hz(sample_rate) / BAND_REL_W).clamp(360.0, 2000.0);
+        // Per-band fractional width on 50 bands/decade (IEC 61260 1/15-octave): 10^(1/50) - 1 ≈ 0.04713.
+        let band_rel_w = (10.0_f64.powf(1.0 / BANDS_PER_DECADE) - 1.0) as f32;
+        let x1_lo = (1.10 * t_mid.enbw_hz(sample_rate) / band_rel_w).clamp(360.0, 2000.0);
         let x1_hi = x1_lo * 1.45;
-        let x2_lo = (1.10 * t_hi.enbw_hz(sample_rate) / BAND_REL_W).clamp(1450.0, 6000.0);
+        let x2_lo = (1.10 * t_hi.enbw_hz(sample_rate) / band_rel_w).clamp(1450.0, 6000.0);
         let x2_hi = x2_lo * 1.45;
 
         for i in 0..BAND_N {
@@ -475,6 +474,41 @@ impl FftAnalyzer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labeled_reference_sines_peak_on_exact_reference_bars() {
+        let sr = 48_000_u32;
+        let mut fft = FftAnalyzer::new();
+        for mark in crate::spectrum::freq_grid() {
+            let Some(lbl) = mark.label else { continue };
+            fft.clear();
+            let total = 16384_usize;
+            let mut sig = Vec::with_capacity(total);
+            for n in 0..total {
+                let phase = 2.0 * std::f32::consts::PI * mark.freq_hz * (n as f32) / (sr as f32);
+                sig.push(phase.sin());
+            }
+            fft.push_interleaved(&sig, 1);
+            fft.compute(sr, 8192, true);
+
+            let best = fft
+                .bands_db
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap();
+            assert_eq!(
+                best.0, mark.band_idx,
+                "reference sine {lbl} ({:.0} Hz) peaked on bar {} instead of reference bar {}",
+                mark.freq_hz, best.0, mark.band_idx
+            );
+            assert!(
+                (*best.1 - 0.0).abs() < 0.75,
+                "reference sine {lbl} peak = {:.2} dB (expected ~0.0 dB)",
+                *best.1
+            );
+        }
+    }
 
     #[test]
     fn pure_sines_calibrate_to_0db_across_all_three_tiers() {

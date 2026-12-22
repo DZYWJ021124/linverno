@@ -203,6 +203,12 @@ fn smooth_crossfade(f: f32, f0: f32, f1: f32) -> f64 {
     }
 }
 
+/// True source digital flat-top clipping threshold (`>= 0.999` / `-0.0087 dBFS`) sustained for
+/// at least 3 consecutive samples on the SAME channel. Catches real hard-clipped masters while
+/// avoiding false red alarms on clean `-0.1 dBFS` brickwall-limited tracks or isolated 1-sample kisses.
+const SOURCE_CLIP_THRESH: f32 = 0.999;
+const SOURCE_CLIP_CONSEC: u8 = 3;
+
 pub struct FftAnalyzer {
     // Standard-rate tiers (<= 64 kHz: 8192 / 4096 / 1024)
     tier_1024: FftTier,
@@ -212,12 +218,15 @@ pub struct FftAnalyzer {
     tier_16384: FftTier,
 
     ring: Vec<f32>,
-    /// Per-frame maximum absolute amplitude across all input channels (prevents stereo L/R
-    /// cancellation from hiding single-channel 0 dBFS clipping).
-    peak_ring: Vec<f32>,
+    /// Per-frame flag (`1` = some channel sustained `>= SOURCE_CLIP_CONSEC` consecutive samples
+    /// `>= SOURCE_CLIP_THRESH` ending on this frame). Prevents stereo L/R cancellation from hiding
+    /// single-channel flat-top clipping while filtering out `-0.1 dBFS` non-clipped masters.
+    clip_ring: Vec<u8>,
+    ch_consec_over: [u8; 16],
     total_written: u64,
     last_scan_center: i64,
     last_clip_pos: Option<i64>,
+    pending_output_clip: bool,
 
     // Reusable work buffers (sized for max 32768-pt hi-res FFT)
     buf: Vec<Complex<f32>>,
@@ -271,10 +280,12 @@ impl FftAnalyzer {
             tier_8192,
             tier_16384,
             ring: vec![0.0; RING_SIZE],
-            peak_ring: vec![0.0; RING_SIZE],
+            clip_ring: vec![0; RING_SIZE],
+            ch_consec_over: [0; 16],
             total_written: 0,
             last_scan_center: 0,
             last_clip_pos: None,
+            pending_output_clip: false,
             buf: vec![Complex::new(0.0, 0.0); 32768],
             scratch: vec![Complex::new(0.0, 0.0); max_scratch],
             pow_lo: vec![0.0; 16384],
@@ -291,18 +302,20 @@ impl FftAnalyzer {
 
     pub fn clear(&mut self) {
         self.ring.fill(0.0);
-        self.peak_ring.fill(0.0);
+        self.clip_ring.fill(0);
+        self.ch_consec_over.fill(0);
         self.total_written = 0;
         self.last_scan_center = 0;
         self.last_clip_pos = None;
+        self.pending_output_clip = false;
         self.bands_db.fill(-120.0);
         self.rms = 0.0;
         self.clipped = false;
     }
 
-    /// Latches the clip flag when post-gain output exceeds digital full scale (`> 0.999`).
+    /// Latches the clip flag when post-gain output genuinely overflows digital full scale (`> 1.0`).
     pub fn mark_output_clip(&mut self) {
-        self.last_clip_pos = Some(self.last_scan_center);
+        self.pending_output_clip = true;
         self.clipped = true;
     }
 
@@ -315,18 +328,25 @@ impl FftAnalyzer {
         for f in 0..n_frames {
             let base = f * ch;
             let mut sum = 0.0_f32;
-            let mut ch_peak = 0.0_f32;
+            let mut frame_clipped = 0u8;
             for c in 0..ch {
                 let s = samples[base + c];
                 sum += s;
-                let a = s.abs();
-                if a > ch_peak {
-                    ch_peak = a;
+                if c < self.ch_consec_over.len() {
+                    if s.abs() >= SOURCE_CLIP_THRESH {
+                        let cnt = self.ch_consec_over[c].saturating_add(1);
+                        self.ch_consec_over[c] = cnt;
+                        if cnt >= SOURCE_CLIP_CONSEC {
+                            frame_clipped = 1;
+                        }
+                    } else {
+                        self.ch_consec_over[c] = 0;
+                    }
                 }
             }
             let pos = (self.total_written as usize) & mask;
             self.ring[pos] = sum * inv_ch;
-            self.peak_ring[pos] = ch_peak;
+            self.clip_ring[pos] = frame_clipped;
             self.total_written += 1;
         }
     }
@@ -370,9 +390,9 @@ impl FftAnalyzer {
         }
         self.rms = (sq / count.max(1) as f64).sqrt() as f32;
 
-        // Zero-skip per-channel clip detection across every sample played since last compute hop
-        // (checks max(|L|, |R|, ...) >= 0.985 / -0.13 dBFS and latches 250 ms so 30/60 FPS UI
-        // snapshots never miss a single-sample transient over).
+        // Zero-skip per-channel true flat-top clip detection across every sample played since last
+        // compute hop (>= 3 consecutive samples >= 0.999 on the same channel, plus instant latch
+        // for any post-gain > 1.0 output overload).
         let max_scan_back = (RING_SIZE as i64 / 4).min((sample_rate as i64).max(8192));
         let clip_start = if center >= self.last_scan_center
             && (center - self.last_scan_center) <= max_scan_back
@@ -384,14 +404,19 @@ impl FftAnalyzer {
             (center - rms_half).max(oldest)
         };
         let clip_end = (center + rms_half).min(newest_excl);
-        for idx in clip_start..clip_end {
-            if self.peak_ring[(idx as usize) & mask] >= 0.985 {
-                self.last_clip_pos = Some(center);
-                break;
+        if self.pending_output_clip {
+            self.pending_output_clip = false;
+            self.last_clip_pos = Some(center);
+        } else {
+            for idx in clip_start..clip_end {
+                if self.clip_ring[(idx as usize) & mask] != 0 {
+                    self.last_clip_pos = Some(center);
+                    break;
+                }
             }
         }
         self.last_scan_center = center;
-        // Brief ~62 ms latch so 30/60 FPS UI snapshots never miss a 1-sample transient over
+        // Brief ~62 ms latch so 30/60 FPS UI snapshots never miss a transient over
         // while still turning off crisply right after the hit.
         let latch_samples = (sample_rate as i64 / 16).max(2048);
         self.clipped = self
@@ -641,26 +666,41 @@ mod tests {
     }
 
     #[test]
-    fn clip_detects_single_channel_transient_and_latches_across_hops() {
+    fn clip_detects_sustained_flattop_and_ignores_clean_loud_masters() {
         let sr = 96_000_u32;
         let mut fft = FftAnalyzer::new();
         let total = 48_000_usize; // 0.5 s at 96 kHz
+
+        // 1. Clean -0.1 dBFS master (0.9885) + isolated 2-sample 0 dBFS touches must NOT clip
+        let mut clean = vec![0.9885_f32; total * 2];
+        clean[4_000 * 2] = 0.9999;
+        clean[4_001 * 2] = 0.9999; // only 2 consecutive samples on Left
+        clean[4_002 * 2 + 1] = 0.9999; // 3rd sample is on Right, not Left!
+        fft.push_interleaved(&clean, 2);
+        fft.compute(sr, (total - 6_000) as isize, false);
+        assert!(
+            !fft.clipped,
+            "clean -0.1 dBFS master and 2-sample isolated kiss must not false-trigger CLIP"
+        );
+
+        // 2. True >= 3-sample flat-top clip on Left channel only (Right = 0.0 -> mono 0.50)
+        fft.clear();
         let mut interleaved = vec![0.0_f32; total * 2];
-        // Single-sample clip ONLY on Left channel (Right = 0.0 => mono sum = 0.50 < 0.985)
-        // at an odd index to also verify hi-res zero-skip scanning!
         let clip_idx = 10_001_usize;
-        interleaved[clip_idx * 2] = 0.995;
+        for k in 0..3 {
+            interleaved[(clip_idx + k) * 2] = 0.9995;
+        }
         fft.push_interleaved(&interleaved, 2);
 
         // Before reaching clip_idx
         fft.compute(sr, (total - 5_000) as isize, false);
-        assert!(!fft.clipped, "should not clip before transient");
+        assert!(!fft.clipped, "should not clip before flat-top transient");
 
         // Jump past clip_idx by 25 ms (2400 samples): zero-skip scan must catch clip_idx & latch!
         fft.compute(sr, (total - (clip_idx + 2_400)) as isize, false);
         assert!(
             fft.clipped,
-            "must catch odd-sample single-channel clip even between hops"
+            "must catch 3-sample single-channel flat-top clip even between hops"
         );
 
         // Still latched 45 ms later so 30/60 FPS UI cannot miss it
@@ -670,5 +710,12 @@ mod tests {
         // Clears crisply after > 80 ms without further overs
         fft.compute(sr, (total - (clip_idx + 12_000)) as isize, false);
         assert!(!fft.clipped, "clip latch must clear crisply after clean audio");
+
+        // 3. Post-gain > 1.0 output overload latches immediately on next compute & clears cleanly
+        fft.mark_output_clip();
+        fft.compute(sr, (total - (clip_idx + 14_000)) as isize, false);
+        assert!(fft.clipped, "post-gain output overload must latch immediately");
+        fft.compute(sr, (total - (clip_idx + 24_000)) as isize, false);
+        assert!(!fft.clipped, "output overload latch must expire cleanly");
     }
 }

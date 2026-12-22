@@ -603,7 +603,7 @@ impl ActiveStream {
             let g = volume * *norm_gain_cur * fade;
             for c in 0..out_ch {
                 let scaled = out_f32[f * out_ch + c] * g;
-                if scaled.abs() > 0.999 {
+                if scaled.abs() > 1.0001 {
                     out_clipped = true;
                 }
                 out_f32[f * out_ch + c] = scaled.clamp(-1.0, 1.0);

@@ -53,7 +53,7 @@ pub fn freq_to_band_index(f: f32) -> usize {
 /// Two-tier studio warning / overload LED state:
 /// - `Off`: normal headroom
 /// - `Warn` (Amber): spectrum band or RMS level reached `>= -10 dB`
-/// - `Clip` (Red): per-channel 0 dBFS peak (`>= 0.985`) or post-gain output overload (`> 0.999`)
+/// - `Clip` (Red): per-channel source flat-top (`>= 3` consecutive samples `>= 0.999`) or post-gain output overload (`> 1.0`)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ClipLevel {
     Off,

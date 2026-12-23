@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::popover::Popover;
@@ -14,6 +15,12 @@ use crate::theme::{Palette, apply_gpui_palette, apply_gpui_theme};
 use crate::transition::{ThemeTransition, render_theme_transition_overlay};
 
 use super::{LinvernoApp, Page};
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct PlaybackSyncOutcome {
+    pub(super) ended_advanced: bool,
+    pub(super) state_changed: bool,
+}
 
 #[inline]
 pub(super) fn ease_out_quart(t: f32) -> f32 {
@@ -77,26 +84,26 @@ impl LinvernoApp {
         });
     }
 
-    fn on_animation_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.raf_running = false;
-        let now = Instant::now();
-        let dt = now
-            .duration_since(self.last_frame)
-            .as_secs_f32()
-            .clamp(0.001, 0.1);
-        self.last_frame = now;
-
-        self.drain_os_events(window, cx);
-
-        let prev_wave_ver = self.snap.waveform_version;
+    /// Synchronizes engine state with UI/OS state (gapless handoff, natural EOF auto-advance,
+    /// 3.5 s gapless preload, periodic position save, Windows SMTC timeline & Taskbar progress).
+    /// Invoked both by foreground `on_animation_frame` and by the background OS event pump when
+    /// Windows pauses `on_next_frame` (minimized / occluded / virtual desktop / locked screen).
+    pub(super) fn sync_playback_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PlaybackSyncOutcome {
         let prev_playing = self.snap.is_playing;
+        let prev_lost = self.snap.device_lost;
         self.snap = self.engine.snapshot();
         if let Some(ref f) = self.device_lost_poll {
-            f.store(self.snap.device_lost, std::sync::atomic::Ordering::Relaxed);
+            f.store(self.snap.device_lost, Ordering::Relaxed);
         }
 
-        if self.snap.is_playing != prev_playing {
-            self.sync_smtc();
+        let mut outcome = PlaybackSyncOutcome::default();
+        if prev_lost != self.snap.device_lost {
+            self.devices = self.engine.devices();
+            outcome.state_changed = true;
         }
 
         // Seamless gapless track advance (zero WASAPI reopen!)
@@ -104,14 +111,24 @@ impl LinvernoApp {
             self.last_gapless_gen = self.snap.gapless_advanced_gen;
             if let Some(next_seq) = self.snap.gapless_seq {
                 self.on_gapless_advanced(next_seq, cx);
+                outcome.state_changed = true;
             }
         }
 
-        // Auto-advance on natural EOF (when track wasn't gaplessly chained, e.g. rate change in Exclusive or DSD)
+        // Auto-advance on natural EOF (when track wasn't gaplessly chained, e.g. rate change in
+        // Exclusive or DSD). Checked BEFORE `is_playing != prev_playing` SMTC sync so OS media
+        // controls never flicker Paused -> Playing between consecutive tracks.
         if self.snap.track_ended_gen != self.last_ended_gen {
             self.last_ended_gen = self.snap.track_ended_gen;
             self.on_track_ended(window, cx);
-            return;
+            outcome.ended_advanced = true;
+            outcome.state_changed = true;
+            return outcome;
+        }
+
+        if self.snap.is_playing != prev_playing {
+            self.sync_smtc();
+            outcome.state_changed = true;
         }
 
         // Preload upcoming track ~3.5 seconds before EOF for sample-accurate gapless handoff
@@ -141,6 +158,40 @@ impl LinvernoApp {
             }
         }
 
+        // Periodically checkpoint playback position every 8 seconds during active playback
+        if self.snap.is_playing && self.last_pos_save.elapsed() >= Duration::from_secs(8) {
+            self.last_pos_save = Instant::now();
+            self.persist_settings();
+        }
+
+        // Throttled Windows SMTC timeline (4 s) & Taskbar progress (250 ms) sync
+        self.sync_smtc_timeline(false);
+        self.sync_taskbar_progress(false);
+
+        outcome
+    }
+
+    fn on_animation_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.raf_running = false;
+        let now = Instant::now();
+        self.last_raf_ms.store(
+            self.bg_epoch.elapsed().as_millis() as u64,
+            Ordering::Relaxed,
+        );
+        let dt = now
+            .duration_since(self.last_frame)
+            .as_secs_f32()
+            .clamp(0.001, 0.1);
+        self.last_frame = now;
+
+        self.drain_os_events(window, cx);
+
+        let prev_wave_ver = self.snap.waveform_version;
+        let outcome = self.sync_playback_state(window, cx);
+        if outcome.ended_advanced {
+            return;
+        }
+
         // Advance long-title marquee smoothly while playing or hovering
         if self.page == Page::Analyzer
             && self.title_overflow.get()
@@ -150,16 +201,6 @@ impl LinvernoApp {
         } else if !self.title_hovered && !self.snap.is_playing {
             self.title_marquee_secs = 0.0;
         }
-
-        // Periodically checkpoint playback position every 8 seconds during active playback
-        if self.snap.is_playing && self.last_pos_save.elapsed() >= Duration::from_secs(8) {
-            self.last_pos_save = now;
-            self.persist_settings();
-        }
-
-        // Throttled Windows SMTC timeline (4 s) & Taskbar progress (250 ms) sync
-        self.sync_smtc_timeline(false);
-        self.sync_taskbar_progress(false);
 
         let has_content = self.snap.is_loaded || self.current_seq.is_some();
         if !self.was_hidden {

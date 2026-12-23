@@ -206,6 +206,8 @@ pub struct AudioEngine {
     devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
     fft_active: Arc<AtomicBool>,
     wave_scan_gen: Arc<AtomicU64>,
+    playing_flag: Arc<AtomicBool>,
+    event_gen: Arc<AtomicU64>,
     cmd_gen: AtomicU64,
 }
 
@@ -226,12 +228,16 @@ impl AudioEngine {
         let devices = Arc::new(Mutex::new(Vec::new()));
         let fft_active = Arc::new(AtomicBool::new(true));
         let wave_scan_gen = Arc::new(AtomicU64::new(0));
+        let playing_flag = Arc::new(AtomicBool::new(false));
+        let event_gen = Arc::new(AtomicU64::new(0));
 
         let tx_bg = tx.clone();
         let shared_bg = shared.clone();
         let devices_bg = devices.clone();
         let fft_bg = fft_active.clone();
         let scan_gen_bg = wave_scan_gen.clone();
+        let playing_bg = playing_flag.clone();
+        let event_gen_bg = event_gen.clone();
 
         thread::Builder::new()
             .name("linverno-audio".into())
@@ -243,6 +249,8 @@ impl AudioEngine {
                     devices_bg,
                     fft_bg,
                     scan_gen_bg,
+                    playing_bg,
+                    event_gen_bg,
                     slider_to_linear(initial_volume_pct),
                     initial_exclusive,
                     initial_dsd_mode,
@@ -261,8 +269,18 @@ impl AudioEngine {
             devices,
             fft_active,
             wave_scan_gen,
+            playing_flag,
+            event_gen,
             cmd_gen: AtomicU64::new(0),
         }
+    }
+
+    pub fn playing_flag(&self) -> Arc<AtomicBool> {
+        self.playing_flag.clone()
+    }
+
+    pub fn event_gen(&self) -> Arc<AtomicU64> {
+        self.event_gen.clone()
     }
 
     pub fn pending_gen(&self) -> u64 {

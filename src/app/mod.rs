@@ -8,6 +8,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -207,7 +208,9 @@ pub(crate) struct LinvernoApp {
     last_smtc_timeline: Instant,
     last_taskbar_push: Instant,
     ipc_guard: Option<SingleInstanceGuard>,
-    device_lost_poll: Option<Arc<std::sync::atomic::AtomicBool>>,
+    device_lost_poll: Option<Arc<AtomicBool>>,
+    pub(super) bg_epoch: Instant,
+    pub(super) last_raf_ms: Arc<AtomicU64>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -303,11 +306,16 @@ impl LinvernoApp {
             }
             WindowVisibility::Visible => {
                 this.engine.set_fft_active(true);
-                if this.was_hidden {
+                let was_hidden = this.was_hidden;
+                if was_hidden {
                     this.was_hidden = false;
                     this.schedule_swapchain_resync(40, true, win, cx);
                 }
+                let _ = this.sync_playback_state(win, cx);
                 this.ensure_raf(win, cx);
+                if was_hidden {
+                    cx.notify();
+                }
             }
         });
 
@@ -438,6 +446,8 @@ impl LinvernoApp {
             last_taskbar_push: now,
             ipc_guard,
             device_lost_poll: None,
+            bg_epoch: now,
+            last_raf_ms: Arc::new(AtomicU64::new(0)),
             _subscriptions: vec![
                 sub_vol,
                 sub_search,
@@ -518,9 +528,13 @@ impl LinvernoApp {
     fn start_os_event_pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let smtc_wake = self.smtc.wake_flag.clone();
         let ipc_wake = self.ipc_guard.as_ref().map(|g| g.wake_flag.clone());
-        let device_lost_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let device_lost_flag = Arc::new(AtomicBool::new(false));
         let lost_bg = device_lost_flag.clone();
         self.device_lost_poll = Some(device_lost_flag);
+        let engine_playing = self.engine.playing_flag();
+        let engine_event_gen = self.engine.event_gen();
+        let last_raf_ms_bg = self.last_raf_ms.clone();
+        let epoch = self.bg_epoch;
 
         cx.spawn_in(window, async move |weak, cx| {
             // Brief startup delay so GPUI's native Win32 HWND is visible before SMTC attaches
@@ -532,35 +546,45 @@ impl LinvernoApp {
                 this.sync_smtc();
             });
 
+            let mut seen_ev_gen = engine_event_gen.load(Ordering::Acquire);
+
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(140))
+                    .timer(Duration::from_millis(100))
                     .await;
-                let has_smtc = smtc_wake.swap(false, std::sync::atomic::Ordering::AcqRel);
+                let has_smtc = smtc_wake.swap(false, Ordering::AcqRel);
                 let has_ipc = ipc_wake
                     .as_ref()
-                    .map(|f| f.swap(false, std::sync::atomic::Ordering::AcqRel))
+                    .map(|f| f.swap(false, Ordering::AcqRel))
                     .unwrap_or(false);
-                let watch_lost = lost_bg.load(std::sync::atomic::Ordering::Relaxed);
+                let watch_lost = lost_bg.load(Ordering::Relaxed);
+                let cur_ev = engine_event_gen.load(Ordering::Acquire);
+                let has_engine_ev = cur_ev != seen_ev_gen;
+                if has_engine_ev {
+                    seen_ev_gen = cur_ev;
+                }
+                // When the window is minimized, occluded, or on another virtual desktop, Windows
+                // pauses/throttles GPUI's `on_next_frame` RAF loop. Keep EOF auto-advance, 3.5 s
+                // gapless preloading, SMTC timeline, and Taskbar progress running seamlessly.
+                let is_playing = engine_playing.load(Ordering::Relaxed);
+                let now_ms = epoch.elapsed().as_millis() as u64;
+                let raf_stalled = is_playing
+                    && now_ms.saturating_sub(last_raf_ms_bg.load(Ordering::Relaxed)) >= 220;
+
                 // Strictly ZERO UI-thread wakeups while idle (0.00% CPU!)
-                if !has_smtc && !has_ipc && !watch_lost {
+                if !has_smtc && !has_ipc && !watch_lost && !has_engine_ev && !raf_stalled {
                     continue;
                 }
                 let alive = weak.update_in(cx, |this, win, cx| {
                     this.drain_os_events(win, cx);
-                    if this.snap.device_lost {
-                        let fresh = this.engine.snapshot();
-                        if !fresh.device_lost || fresh.is_playing {
-                            this.snap = fresh;
-                            this.devices = this.engine.devices();
-                            if let Some(ref f) = this.device_lost_poll {
-                                f.store(this.snap.device_lost, std::sync::atomic::Ordering::Relaxed);
-                            }
+                    let outcome = this.sync_playback_state(win, cx);
+                    if outcome.state_changed || outcome.ended_advanced {
+                        if !this.was_hidden {
                             this.ensure_raf(win, cx);
-                            cx.notify();
                         }
-                    } else if let Some(ref f) = this.device_lost_poll {
-                        f.store(false, std::sync::atomic::Ordering::Relaxed);
+                        cx.notify();
+                    } else if !this.was_hidden && (has_smtc || has_ipc) {
+                        this.ensure_raf(win, cx);
                     }
                 });
                 if alive.is_err() {

@@ -41,6 +41,8 @@ struct PlaybackWorker {
     devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
     fft_active: Arc<AtomicBool>,
     scan_gen: Arc<AtomicU64>,
+    playing_flag: Arc<AtomicBool>,
+    event_gen: Arc<AtomicU64>,
     volume: f32,
     volume_cur: f32,
     exclusive: bool,
@@ -92,6 +94,8 @@ impl PlaybackWorker {
         devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
         fft_active: Arc<AtomicBool>,
         scan_gen: Arc<AtomicU64>,
+        playing_flag: Arc<AtomicBool>,
+        event_gen: Arc<AtomicU64>,
         volume: f32,
         exclusive: bool,
         dsd_mode: DsdMode,
@@ -108,6 +112,8 @@ impl PlaybackWorker {
             devices,
             fft_active,
             scan_gen,
+            playing_flag,
+            event_gen,
             volume,
             volume_cur: volume,
             exclusive,
@@ -205,11 +211,16 @@ impl PlaybackWorker {
 
     fn publish(&self, inc_ended: bool, gapless_seq_committed: Option<usize>) {
         let reported_playing = self.playing && self.fade_out.is_none();
+        self.playing_flag.store(reported_playing, Ordering::Relaxed);
         let stopping_now = self
             .fade_out
             .as_ref()
             .is_some_and(|fo| fo.action == FadeOutAction::Stop);
+        let mut bump_ev = inc_ended || gapless_seq_committed.is_some();
         if let Ok(mut g) = self.shared.lock() {
+            if g.is_playing != reported_playing || g.device_lost != self.device_lost {
+                bump_ev = true;
+            }
             g.applied_gen = self.applied_gen;
             g.is_playing = reported_playing;
             g.is_loaded = self.source.is_some();
@@ -274,6 +285,9 @@ impl PlaybackWorker {
                 g.gapless_advanced_gen = g.gapless_advanced_gen.wrapping_add(1);
                 g.gapless_seq = Some(gseq);
             }
+        }
+        if bump_ev {
+            self.event_gen.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -1103,6 +1117,8 @@ pub(super) fn audio_thread_main(
     devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
     fft_active: Arc<AtomicBool>,
     scan_gen: Arc<AtomicU64>,
+    playing_flag: Arc<AtomicBool>,
+    event_gen: Arc<AtomicU64>,
     volume: f32,
     exclusive: bool,
     dsd_mode: DsdMode,
@@ -1119,6 +1135,8 @@ pub(super) fn audio_thread_main(
         devices,
         fft_active,
         scan_gen,
+        playing_flag,
+        event_gen,
         volume,
         exclusive,
         dsd_mode,

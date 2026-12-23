@@ -11,16 +11,7 @@ use crate::waveform::{WAVE_BINS, WaveformData};
 use super::{AudioSnapshot, Cmd};
 
 pub(super) fn loudness_cache_key(path: &Path, start_secs: f64, end_secs: Option<f64>) -> PathBuf {
-    if start_secs > 0.0 || end_secs.is_some() {
-        PathBuf::from(format!(
-            "{}#cue:{:.3}-{:.3}",
-            path.to_string_lossy(),
-            start_secs,
-            end_secs.unwrap_or(-1.0)
-        ))
-    } else {
-        path.to_path_buf()
-    }
+    PathBuf::from(loudness::cache_key_for(path, start_secs, end_secs))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -37,7 +28,6 @@ pub(super) fn spawn_waveform_scan(
     let my_gen = scan_gen.fetch_add(1, Ordering::Relaxed) + 1;
     let cache_key = loudness_cache_key(&path, start_secs, end_secs);
     let cache_key_str = cache_key.to_string_lossy().to_string();
-    let is_cue_slice = start_secs > 0.0 || end_secs.is_some();
 
     // Instant 0 ms hit from persisted `waveforms.bin` cache (saves ~10 s re-decode on DSD256!)
     let cached_wave = if !no_save {
@@ -93,8 +83,8 @@ pub(super) fn spawn_waveform_scan(
                 lufs_meter.finish();
                 let lufs = lufs_meter.integrated_lufs();
                 let peak_db = lufs_meter.peak_db();
-                if !no_save && !is_cue_slice && lufs > -69.5 {
-                    loudness::cache_put(&path, lufs, peak_db);
+                if !no_save && lufs > -69.5 {
+                    loudness::cache_put_key(&path, &cache_key_str, lufs, peak_db);
                 }
                 let _ = tx.send(Cmd::LoudnessReady {
                     cache_key,
@@ -220,8 +210,8 @@ pub(super) fn spawn_waveform_scan(
             lufs_meter.finish();
             let lufs = lufs_meter.integrated_lufs();
             let peak_db = lufs_meter.peak_db();
-            if !no_save && !is_cue_slice && lufs > -69.5 {
-                loudness::cache_put(&path, lufs, peak_db);
+            if !no_save && lufs > -69.5 {
+                loudness::cache_put_key(&path, &cache_key_str, lufs, peak_db);
             }
             let _ = tx.send(Cmd::LoudnessReady {
                 cache_key,

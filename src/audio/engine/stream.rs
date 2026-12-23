@@ -8,7 +8,7 @@ use crate::audio::dsd::{DsdWire, pack_dsd_silence};
 use crate::audio::fft::FftAnalyzer;
 use crate::audio::resampler::SincResampler;
 
-use super::wasapi_io::pack_pcm_samples;
+use super::wasapi_io::{DitherRng, downmix_to_stereo, pack_pcm_samples};
 use super::{LOOKAHEAD_SECS, PendingGapless, PreloadedTrack, SignalPathInfo, VISUAL_LEAD_SECS};
 
 pub(super) struct ActiveStream {
@@ -27,6 +27,7 @@ pub(super) struct ActiveStream {
     pub(super) out_float: bool,
     pub(super) block_align: usize,
     pub(super) chain_label: String,
+    pub(super) device_id_actual: String,
     pub(super) device_name: String,
     pub(super) wasapi_mode: &'static str,
     // Bit-perfect DSD passthrough state (`None` for PCM output)
@@ -40,7 +41,9 @@ pub(super) struct ActiveStream {
     // Polyphase Kaiser-windowed Sinc resampler + reusable zero-alloc scratch buffers
     pub(super) resampler: Option<SincResampler>,
     pub(super) raw_scratch: Vec<f32>,
+    pub(super) downmix_scratch: Vec<f32>,
     pub(super) tmp_wire: Vec<u8>,
+    pub(super) dither_rng: DitherRng,
 }
 
 impl ActiveStream {
@@ -58,6 +61,7 @@ impl ActiveStream {
         out_float: bool,
         block_align: usize,
         chain_label: String,
+        device_id_actual: String,
         device_name: String,
         wasapi_mode: &'static str,
         dsd_wire: Option<DsdWire>,
@@ -81,6 +85,7 @@ impl ActiveStream {
             out_float,
             block_align,
             chain_label,
+            device_id_actual,
             device_name,
             wasapi_mode,
             dsd_wire,
@@ -99,11 +104,13 @@ impl ActiveStream {
             source_eof: false,
             resampler: None,
             raw_scratch: Vec::with_capacity(8192 * out_channels.max(2)),
+            downmix_scratch: Vec::with_capacity(2048),
             tmp_wire: Vec::with_capacity(if dsd_wire.is_some() {
                 4096 * block_align
             } else {
                 0
             }),
+            dither_rng: DitherRng::new(),
         }
     }
 
@@ -304,6 +311,17 @@ impl ActiveStream {
                 Self::read_source_clamped(&mut self.raw_scratch, source, req_frames, end_secs);
             if src_ch == out_ch {
                 dst[..got * out_ch].copy_from_slice(&self.raw_scratch[..got * out_ch]);
+            } else if out_ch == 2 {
+                downmix_to_stereo(&self.raw_scratch, src_ch, dst, got);
+            } else if out_ch == 1 {
+                let inv = 1.0 / src_ch as f32;
+                for f in 0..got {
+                    let mut sum = 0.0_f32;
+                    for c in 0..src_ch {
+                        sum += self.raw_scratch[f * src_ch + c];
+                    }
+                    dst[f] = sum * inv;
+                }
             } else {
                 for f in 0..got {
                     for c in 0..out_ch {
@@ -314,13 +332,15 @@ impl ActiveStream {
             }
             (got, hit_eof)
         } else {
+            let fold_before_rs = src_ch > 2 && out_ch == 2;
+            let rs_ch = if fold_before_rs { 2 } else { src_ch };
             let need_new = self
                 .resampler
                 .as_ref()
-                .map(|r| !r.matches(src_rate, self.out_rate, src_ch))
+                .map(|r| !r.matches(src_rate, self.out_rate, rs_ch))
                 .unwrap_or(true);
             if need_new {
-                self.resampler = Some(SincResampler::new(src_rate, self.out_rate, src_ch));
+                self.resampler = Some(SincResampler::new(src_rate, self.out_rate, rs_ch));
             }
             let rs = self.resampler.as_mut().unwrap();
 
@@ -340,7 +360,16 @@ impl ActiveStream {
                 let (got_in, src_eof) =
                     Self::read_source_clamped(&mut self.raw_scratch, source, 1024, end_secs);
                 if got_in > 0 {
-                    rs.push_input(&self.raw_scratch, got_in);
+                    if fold_before_rs {
+                        let need_dm = got_in * 2;
+                        if self.downmix_scratch.len() < need_dm {
+                            self.downmix_scratch.resize(need_dm, 0.0);
+                        }
+                        downmix_to_stereo(&self.raw_scratch, src_ch, &mut self.downmix_scratch, got_in);
+                        rs.push_input(&self.downmix_scratch, got_in);
+                    } else {
+                        rs.push_input(&self.raw_scratch, got_in);
+                    }
                 }
                 if src_eof {
                     rs.mark_eof();
@@ -478,10 +507,13 @@ impl ActiveStream {
         preloaded: &mut Option<PreloadedTrack>,
         pending_gapless: &mut Option<PendingGapless>,
         n_out_frames: usize,
-        volume: f32,
+        volume_cur: &mut f32,
+        volume_target: f32,
         norm_gain_cur: &mut f32,
         norm_gain_target: f32,
         fade_in_rem: &mut usize,
+        fade_out_rem: &mut usize,
+        fade_out_total: usize,
         out_f32: &mut Vec<f32>,
         out_bytes: &mut Vec<u8>,
         fft: &mut FftAnalyzer,
@@ -549,19 +581,44 @@ impl ActiveStream {
 
         // ── PCM Path (Shared & Exclusive, native & Sinc-resampled, gapless-capable) ──
         let out_ch = self.out_channels;
+        let fading_out = fade_out_total > 0;
+
+        // Once click-free pause/stop fade-out reached zero, flush pure digital silence without
+        // consuming any more frames from the lookahead buffer or advancing gapless state.
+        if fading_out && *fade_out_rem == 0 {
+            out_bytes.resize(n_out_frames * self.block_align, 0);
+            out_bytes.fill(0);
+            self.render_client
+                .write_to_device(out_bytes, None)
+                .map_err(|e| format!("WASAPI write failed: {e}"))?;
+            return Ok((false, 0, false));
+        }
+
+        let mut no_preload = None;
+        let preload_slot = if fading_out {
+            &mut no_preload
+        } else {
+            preloaded
+        };
+        let need_pull = if fading_out {
+            (*fade_out_rem).min(n_out_frames)
+        } else {
+            n_out_frames
+        };
+
         self.top_up_pcm(
             source,
             cur_end_secs,
             cur_dur_secs,
             exclusive,
-            preloaded,
+            preload_slot,
             pending_gapless,
-            n_out_frames + lookahead_target,
+            need_pull + lookahead_target,
             out_f32,
             fft,
         );
 
-        let pop_frames = n_out_frames.min(self.pcm_lookahead_frames());
+        let pop_frames = need_pull.min(self.pcm_lookahead_frames());
         out_f32.resize(n_out_frames * out_ch, 0.0);
         for s in &mut out_f32[..pop_frames * out_ch] {
             *s = self.pcm_lookahead.pop_front().unwrap_or(0.0);
@@ -571,39 +628,70 @@ impl ActiveStream {
         }
 
         let mut gapless_crossed = false;
-        if let Some(pg) = pending_gapless.as_mut() {
-            if pop_frames >= pg.boundary_frames {
-                pg.boundary_frames = 0;
-                gapless_crossed = true;
-            } else {
-                pg.boundary_frames -= pop_frames;
+        if !fading_out {
+            if let Some(pg) = pending_gapless.as_mut() {
+                if pop_frames >= pg.boundary_frames {
+                    pg.boundary_frames = 0;
+                    gapless_crossed = true;
+                } else {
+                    pg.boundary_frames -= pop_frames;
+                }
             }
         }
 
-        let eof = self.source_eof && self.pcm_lookahead.is_empty();
+        let eof = !fading_out && self.source_eof && self.pcm_lookahead.is_empty();
         let written_frames = pop_frames;
 
-        // Apply volume + smooth 5 ms slewed loudness normalization + anti-click short fade-in
-        let slew_step = 1.0 / ((self.out_rate as f32 * 0.005).max(1.0));
+        // Check whether integer TPDF dithering is needed BEFORE the gain loop:
+        // bypassed cleanly when output is IEEE float OR 1:1 native-rate unity-gain bit-exact!
+        let dither_needed = !self.out_float
+            && (self.resampler.is_some()
+                || (*volume_cur - 1.0).abs() > 1e-6
+                || (volume_target - 1.0).abs() > 1e-6
+                || (*norm_gain_cur - 1.0).abs() > 1e-6
+                || (norm_gain_target - 1.0).abs() > 1e-6
+                || *fade_in_rem > 0
+                || fading_out);
+
+        // Apply smooth 6 ms slewed volume + 5 ms slewed loudness norm + anti-click fade-in/out
+        let vol_slew_step = 1.0 / ((self.out_rate as f32 * 0.006).max(1.0));
+        let norm_slew_step = 1.0 / ((self.out_rate as f32 * 0.005).max(1.0));
         let mut out_clipped = false;
         for f in 0..n_out_frames {
-            let diff = norm_gain_target - *norm_gain_cur;
-            if diff.abs() <= slew_step {
+            let vdiff = volume_target - *volume_cur;
+            if vdiff.abs() <= vol_slew_step {
+                *volume_cur = volume_target;
+            } else {
+                *volume_cur += vdiff.signum() * vol_slew_step;
+            }
+            let ndiff = norm_gain_target - *norm_gain_cur;
+            if ndiff.abs() <= norm_slew_step {
                 *norm_gain_cur = norm_gain_target;
             } else {
-                *norm_gain_cur += diff.signum() * slew_step;
+                *norm_gain_cur += ndiff.signum() * norm_slew_step;
             }
-            let fade = if *fade_in_rem > 0 {
+            let fade_in = if *fade_in_rem > 0 {
                 let g = 1.0 - (*fade_in_rem as f32 / 512.0);
                 *fade_in_rem -= 1;
                 g.clamp(0.0, 1.0)
             } else {
                 1.0
             };
-            let g = volume * *norm_gain_cur * fade;
+            let fade_out = if fading_out {
+                if *fade_out_rem > 0 {
+                    let g = (*fade_out_rem as f32 / fade_out_total as f32).clamp(0.0, 1.0);
+                    *fade_out_rem -= 1;
+                    g
+                } else {
+                    0.0
+                }
+            } else {
+                1.0
+            };
+            let g = *volume_cur * *norm_gain_cur * fade_in * fade_out;
             for c in 0..out_ch {
                 let scaled = out_f32[f * out_ch + c] * g;
-                if scaled.abs() > 1.0001 {
+                if !fading_out && scaled.abs() > 1.0001 {
                     out_clipped = true;
                 }
                 out_f32[f * out_ch + c] = scaled.clamp(-1.0, 1.0);
@@ -613,14 +701,20 @@ impl ActiveStream {
             fft.mark_output_clip();
         }
 
-        // Pack into target WASAPI byte format (zero-padded LSB for 24-in-32, clamped integer ranges)
+        // Pack into target WASAPI byte format (smart TPDF dither when DSP is active, bit-exact otherwise)
         out_bytes.resize(n_out_frames * self.block_align, 0);
+        let dither = if dither_needed {
+            Some(&mut self.dither_rng)
+        } else {
+            None
+        };
         pack_pcm_samples(
             out_f32,
             out_bytes,
             self.out_bits,
             self.out_valid_bits,
             self.out_float,
+            dither,
         );
 
         self.render_client
@@ -641,7 +735,8 @@ impl ActiveStream {
         exclusive: bool,
         preloaded: &mut Option<PreloadedTrack>,
         pending_gapless: &mut Option<PendingGapless>,
-        volume: f32,
+        volume_cur: &mut f32,
+        volume_target: f32,
         norm_gain_cur: &mut f32,
         norm_gain_target: f32,
         fade_in_rem: &mut usize,
@@ -659,6 +754,7 @@ impl ActiveStream {
                 .map_err(|e| format!("WASAPI get_available_space: {e}"))?
                 as usize;
             if avail > 0 {
+                let mut zero_fade_out = 0_usize;
                 self.fill_and_write(
                     source,
                     cur_end_secs,
@@ -667,10 +763,13 @@ impl ActiveStream {
                     preloaded,
                     pending_gapless,
                     avail,
-                    volume,
+                    volume_cur,
+                    volume_target,
                     norm_gain_cur,
                     norm_gain_target,
                     fade_in_rem,
+                    &mut zero_fade_out,
+                    0,
                     out_f32,
                     out_bytes,
                     fft,

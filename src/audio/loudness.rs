@@ -325,10 +325,6 @@ fn cache_file_path() -> PathBuf {
     data_dir().join("loudness.json")
 }
 
-fn norm_key(path: &Path) -> String {
-    path.to_string_lossy().to_ascii_lowercase()
-}
-
 fn prune_loudness_cache(map: &mut HashMap<String, CacheEntry>, max_entries: usize) {
     if map.len() <= max_entries {
         return;
@@ -357,9 +353,22 @@ fn ensure_loaded(state: &mut CacheState) {
     }
 }
 
-pub fn cache_get(path: &Path) -> Option<(f64, f64)> {
-    let (mtime, size) = file_sig(path)?;
-    let key = norm_key(path);
+pub fn cache_key_for(path: &Path, start_secs: f64, end_secs: Option<f64>) -> String {
+    if start_secs > 0.0 || end_secs.is_some() {
+        format!(
+            "{}#cue:{:.3}-{:.3}",
+            path.to_string_lossy(),
+            start_secs,
+            end_secs.unwrap_or(-1.0)
+        )
+    } else {
+        path.to_string_lossy().to_string()
+    }
+}
+
+pub fn cache_get_key(backing_path: &Path, cache_key: &str) -> Option<(f64, f64)> {
+    let (mtime, size) = file_sig(backing_path)?;
+    let key = cache_key.to_ascii_lowercase();
     let mut g = cache_lock().lock().ok()?;
     ensure_loaded(&mut g);
     let e = g.map.get(&key)?;
@@ -370,14 +379,14 @@ pub fn cache_get(path: &Path) -> Option<(f64, f64)> {
     }
 }
 
-pub fn cache_put(path: &Path, lufs: f64, peak_db: f64) {
+pub fn cache_put_key(backing_path: &Path, cache_key: &str, lufs: f64, peak_db: f64) {
     if !lufs.is_finite() || !peak_db.is_finite() {
         return;
     }
-    let Some((mtime_secs, size)) = file_sig(path) else {
+    let Some((mtime_secs, size)) = file_sig(backing_path) else {
         return;
     };
-    let key = norm_key(path);
+    let key = cache_key.to_ascii_lowercase();
     if let Ok(mut g) = cache_lock().lock() {
         ensure_loaded(&mut g);
         g.map.insert(
@@ -441,5 +450,13 @@ mod tests {
         // Quiet dynamic track (-24 LUFS, -1.0 dBFS peak) -> clamped to +0.9 dB to prevent clipping
         let clamped = normalize_gain_db(-24.0, Some(-1.0), DEFAULT_TARGET_LUFS);
         assert!((clamped - 0.9).abs() < 0.01);
+
+        // CUE virtual slice cache keys are distinct from whole-file keys and from each other
+        let p = Path::new(r"E:\Music\Album.flac");
+        let k_full = cache_key_for(p, 0.0, None);
+        let k_t1 = cache_key_for(p, 0.0, Some(185.25));
+        let k_t2 = cache_key_for(p, 185.25, Some(412.0));
+        assert_ne!(k_full, k_t1);
+        assert_ne!(k_t1, k_t2);
     }
 }

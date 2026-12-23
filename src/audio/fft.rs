@@ -218,13 +218,20 @@ pub struct FftAnalyzer {
     tier_16384: FftTier,
 
     ring: Vec<f32>,
-    /// Per-frame flag (`1` = some channel sustained `>= SOURCE_CLIP_CONSEC` consecutive samples
-    /// `>= SOURCE_CLIP_THRESH` ending on this frame). Prevents stereo L/R cancellation from hiding
-    /// single-channel flat-top clipping while filtering out `-0.1 dBFS` non-clipped masters.
+    /// Zero-phase stereo L/R ring aligned 1:1 with `ring` so the L/R level meter stays locked
+    /// to the exact audio frame emerging from the DAC.
+    lr_ring: Vec<[f32; 2]>,
+    /// Per-frame clip state:
+    /// - `0`: clean
+    /// - `1`: sustained flat-top continuation
+    /// - `2`: rising edge of a new flat-top run (`>= SOURCE_CLIP_CONSEC` consecutive samples
+    ///        `>= SOURCE_CLIP_THRESH` on the same channel)
     clip_ring: Vec<u8>,
     ch_consec_over: [u8; 16],
+    in_source_clip_run: bool,
     total_written: u64,
     last_scan_center: i64,
+    last_event_scan_end: i64,
     last_clip_pos: Option<i64>,
     pending_output_clip: bool,
 
@@ -240,7 +247,11 @@ pub struct FftAnalyzer {
     mid_hz: [f32; BAND_N],
     pub bands_db: [f32; BAND_N],
     pub rms: f32,
+    pub rms_l: f32,
+    pub rms_r: f32,
     pub clipped: bool,
+    pub source_clip_events: u64,
+    pub output_clip_events: u64,
 }
 
 impl FftAnalyzer {
@@ -280,10 +291,13 @@ impl FftAnalyzer {
             tier_8192,
             tier_16384,
             ring: vec![0.0; RING_SIZE],
+            lr_ring: vec![[0.0; 2]; RING_SIZE],
             clip_ring: vec![0; RING_SIZE],
             ch_consec_over: [0; 16],
+            in_source_clip_run: false,
             total_written: 0,
             last_scan_center: 0,
+            last_event_scan_end: 0,
             last_clip_pos: None,
             pending_output_clip: false,
             buf: vec![Complex::new(0.0, 0.0); 32768],
@@ -296,27 +310,42 @@ impl FftAnalyzer {
             mid_hz,
             bands_db: [-120.0; BAND_N],
             rms: 0.0,
+            rms_l: 0.0,
+            rms_r: 0.0,
             clipped: false,
+            source_clip_events: 0,
+            output_clip_events: 0,
         }
     }
 
     pub fn clear(&mut self) {
         self.ring.fill(0.0);
+        self.lr_ring.fill([0.0; 2]);
         self.clip_ring.fill(0);
         self.ch_consec_over.fill(0);
+        self.in_source_clip_run = false;
         self.total_written = 0;
         self.last_scan_center = 0;
+        self.last_event_scan_end = 0;
         self.last_clip_pos = None;
         self.pending_output_clip = false;
         self.bands_db.fill(-120.0);
         self.rms = 0.0;
+        self.rms_l = 0.0;
+        self.rms_r = 0.0;
         self.clipped = false;
+    }
+
+    pub fn reset_clip_counts(&mut self) {
+        self.source_clip_events = 0;
+        self.output_clip_events = 0;
     }
 
     /// Latches the clip flag when post-gain output genuinely overflows digital full scale (`> 1.0`).
     pub fn mark_output_clip(&mut self) {
         self.pending_output_clip = true;
         self.clipped = true;
+        self.output_clip_events = self.output_clip_events.saturating_add(1);
     }
 
     pub fn push_interleaved(&mut self, samples: &[f32], channels: usize) {
@@ -328,7 +357,7 @@ impl FftAnalyzer {
         for f in 0..n_frames {
             let base = f * ch;
             let mut sum = 0.0_f32;
-            let mut frame_clipped = 0u8;
+            let mut frame_clipped = false;
             for c in 0..ch {
                 let s = samples[base + c];
                 sum += s;
@@ -337,26 +366,42 @@ impl FftAnalyzer {
                         let cnt = self.ch_consec_over[c].saturating_add(1);
                         self.ch_consec_over[c] = cnt;
                         if cnt >= SOURCE_CLIP_CONSEC {
-                            frame_clipped = 1;
+                            frame_clipped = true;
                         }
                     } else {
                         self.ch_consec_over[c] = 0;
                     }
                 }
             }
+            let clip_code = if frame_clipped {
+                if !self.in_source_clip_run {
+                    self.in_source_clip_run = true;
+                    2u8
+                } else {
+                    1u8
+                }
+            } else {
+                self.in_source_clip_run = false;
+                0u8
+            };
             let pos = (self.total_written as usize) & mask;
             self.ring[pos] = sum * inv_ch;
-            self.clip_ring[pos] = frame_clipped;
+            let l = samples[base];
+            let r = if ch >= 2 { samples[base + 1] } else { l };
+            self.lr_ring[pos] = [l, r];
+            self.clip_ring[pos] = clip_code;
             self.total_written += 1;
         }
     }
 
-    /// Computes zero-phase multi-resolution spectrum & tight-window RMS centered at
+    /// Computes zero-phase multi-resolution spectrum & tight-window stereo/mono RMS centered at
     /// `center = total_written - lag_from_newest` (the exact sample currently hitting the DAC,
     /// optionally led by a few ms to cancel display pipeline latency).
     pub fn compute(&mut self, sample_rate: u32, lag_from_newest: isize, full_fft: bool) {
         if sample_rate == 0 || self.total_written == 0 {
             self.rms = 0.0;
+            self.rms_l = 0.0;
+            self.rms_r = 0.0;
             self.clipped = false;
             if full_fft {
                 self.bands_db.fill(-120.0);
@@ -375,28 +420,35 @@ impl FftAnalyzer {
         let rms_start = center - rms_half;
         let step = if rms_len > 1536 { 2 } else { 1 };
         let mut sq = 0.0_f64;
+        let mut sq_l = 0.0_f64;
+        let mut sq_r = 0.0_f64;
         let mut count = 0_usize;
         let mut i = 0_usize;
         while i < rms_len {
             let idx = rms_start + i as i64;
-            let v = if idx >= oldest && idx < newest_excl {
-                self.ring[(idx as usize) & mask]
-            } else {
-                0.0
-            };
-            sq += (v as f64) * (v as f64);
+            if idx >= oldest && idx < newest_excl {
+                let p = (idx as usize) & mask;
+                let v = self.ring[p] as f64;
+                let [vl, vr] = self.lr_ring[p];
+                sq += v * v;
+                sq_l += (vl as f64) * (vl as f64);
+                sq_r += (vr as f64) * (vr as f64);
+            }
             count += 1;
             i += step;
         }
-        self.rms = (sq / count.max(1) as f64).sqrt() as f32;
+        let inv_cnt = 1.0 / count.max(1) as f64;
+        self.rms = (sq * inv_cnt).sqrt() as f32;
+        self.rms_l = (sq_l * inv_cnt).sqrt() as f32;
+        self.rms_r = (sq_r * inv_cnt).sqrt() as f32;
 
         // Zero-skip per-channel true flat-top clip detection across every sample played since last
         // compute hop (>= 3 consecutive samples >= 0.999 on the same channel, plus instant latch
         // for any post-gain > 1.0 output overload).
         let max_scan_back = (RING_SIZE as i64 / 4).min((sample_rate as i64).max(8192));
-        let clip_start = if center >= self.last_scan_center
-            && (center - self.last_scan_center) <= max_scan_back
-        {
+        let continuous =
+            center >= self.last_scan_center && (center - self.last_scan_center) <= max_scan_back;
+        let clip_start = if continuous {
             self.last_scan_center.min(center - rms_half).max(oldest)
         } else {
             // Playback jumped/seeked backwards or reset
@@ -404,6 +456,20 @@ impl FftAnalyzer {
             (center - rms_half).max(oldest)
         };
         let clip_end = (center + rms_half).min(newest_excl);
+
+        // Non-overlapping forward event count so each flat-top run increments `source_clip_events` once
+        let ev_start = if continuous && self.last_event_scan_end >= oldest {
+            self.last_event_scan_end.max(clip_start)
+        } else {
+            clip_start
+        };
+        for idx in ev_start..clip_end {
+            if self.clip_ring[(idx as usize) & mask] == 2 {
+                self.source_clip_events = self.source_clip_events.saturating_add(1);
+            }
+        }
+        self.last_event_scan_end = clip_end;
+
         if self.pending_output_clip {
             self.pending_output_clip = false;
             self.last_clip_pos = Some(center);
@@ -712,10 +778,26 @@ mod tests {
         assert!(!fft.clipped, "clip latch must clear crisply after clean audio");
 
         // 3. Post-gain > 1.0 output overload latches immediately on next compute & clears cleanly
+        assert_eq!(fft.source_clip_events, 1, "single flat-top run should count exactly once");
+        assert_eq!(fft.output_clip_events, 0);
         fft.mark_output_clip();
+        assert_eq!(fft.output_clip_events, 1);
         fft.compute(sr, (total - (clip_idx + 14_000)) as isize, false);
         assert!(fft.clipped, "post-gain output overload must latch immediately");
         fft.compute(sr, (total - (clip_idx + 24_000)) as isize, false);
         assert!(!fft.clipped, "output overload latch must expire cleanly");
+        assert_eq!(fft.source_clip_events, 1, "subsequent clean hops must not recount source clip");
+
+        // 4. Stereo L/R RMS tracks left and right channels independently
+        fft.clear();
+        let mut lr = vec![0.0_f32; 8192 * 2];
+        for n in 0..8192 {
+            lr[n * 2] = 0.8; // Left loud
+            lr[n * 2 + 1] = 0.1; // Right quiet
+        }
+        fft.push_interleaved(&lr, 2);
+        fft.compute(48_000, 4096, false);
+        assert!((fft.rms_l - 0.8).abs() < 0.02, "rms_l={}", fft.rms_l);
+        assert!((fft.rms_r - 0.1).abs() < 0.02, "rms_r={}", fft.rms_r);
     }
 }

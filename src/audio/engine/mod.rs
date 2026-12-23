@@ -55,7 +55,11 @@ pub struct AudioSnapshot {
     pub duration_secs: f32,
     pub sample_rate: u32,
     pub rms: f32,
+    pub rms_l: f32,
+    pub rms_r: f32,
     pub clipped: bool,
+    pub source_clip_events: u64,
+    pub output_clip_events: u64,
     pub bands_db: [f32; BAND_N],
     pub chain_label: String,
     pub signal_path: Option<SignalPathInfo>,
@@ -82,7 +86,11 @@ impl Default for AudioSnapshot {
             duration_secs: 0.0,
             sample_rate: 48_000,
             rms: 0.0,
+            rms_l: 0.0,
+            rms_r: 0.0,
             clipped: false,
+            source_clip_events: 0,
+            output_clip_events: 0,
             bands_db: [-120.0; BAND_N],
             chain_label: "SHARED · DEFAULT".to_string(),
             signal_path: None,
@@ -145,6 +153,7 @@ pub(super) enum Cmd {
     SetDsdMode(u64, DsdMode),
     SelectDevice(u64, Option<String>),
     RefreshDevices,
+    DefaultDeviceChanged(Option<String>),
     Shutdown,
 }
 
@@ -404,8 +413,8 @@ mod tests {
 
     use super::stream::ActiveStream;
     use super::wasapi_io::{
-        GUID_DSD_U16_LE, GUID_DSD_U32_LE, build_native_dsd_waveformat, exclusive_rate_candidates,
-        pack_pcm_samples, should_write_after_wait,
+        DitherRng, GUID_DSD_U16_LE, GUID_DSD_U32_LE, build_native_dsd_waveformat,
+        downmix_to_stereo, exclusive_rate_candidates, pack_pcm_samples, should_write_after_wait,
     };
     use super::*;
 
@@ -439,7 +448,7 @@ mod tests {
     fn pack_pcm_24_in_32_zeroes_lsb_and_preserves_msb() {
         let samples = [0.0_f32, 1.0_f32, -1.0_f32, 0.5_f32];
         let mut out = [0xAA_u8; 16];
-        pack_pcm_samples(&samples, &mut out, 32, 24, false);
+        pack_pcm_samples(&samples, &mut out, 32, 24, false, None);
         for i in 0..4 {
             // Least-significant padding byte MUST be strictly 0x00 per WAVEFORMATEXTENSIBLE 24/32
             assert_eq!(out[i * 4], 0x00, "LSB padding byte non-zero at sample {i}");
@@ -458,19 +467,64 @@ mod tests {
     #[test]
     fn pack_pcm_32_int_and_24_packed_and_16_int_are_clamped() {
         let mut out32 = [0u8; 8];
-        pack_pcm_samples(&[1.5_f32, -1.5_f32], &mut out32, 32, 32, false);
+        pack_pcm_samples(&[1.5_f32, -1.5_f32], &mut out32, 32, 32, false, None);
         assert_eq!(i32::from_le_bytes(out32[0..4].try_into().unwrap()), i32::MAX);
         assert_eq!(i32::from_le_bytes(out32[4..8].try_into().unwrap()), i32::MIN);
 
         let mut out24 = [0u8; 6];
-        pack_pcm_samples(&[1.0_f32, -1.0_f32], &mut out24, 24, 24, false);
+        pack_pcm_samples(&[1.0_f32, -1.0_f32], &mut out24, 24, 24, false, None);
         assert_eq!(&out24[0..3], &[0xFF, 0xFF, 0x7F]);
         assert_eq!(&out24[3..6], &[0x01, 0x00, 0x80]);
 
         let mut out16 = [0u8; 4];
-        pack_pcm_samples(&[1.0_f32, -1.0_f32], &mut out16, 16, 16, false);
+        pack_pcm_samples(&[1.0_f32, -1.0_f32], &mut out16, 16, 16, false, None);
         assert_eq!(i16::from_le_bytes(out16[0..2].try_into().unwrap()), 32_767);
         assert_eq!(i16::from_le_bytes(out16[2..4].try_into().unwrap()), -32_767);
+    }
+
+    #[test]
+    fn tpdf_dither_is_zero_mean_bounded_and_never_overflows_rails() {
+        let mut rng = DitherRng::new();
+        let n = 4096_usize;
+        let zeros = vec![0.0_f32; n];
+        let mut out16 = vec![0u8; n * 2];
+        pack_pcm_samples(&zeros, &mut out16, 16, 16, false, Some(&mut rng));
+        let mut sum = 0_i64;
+        let mut max_abs = 0_i16;
+        for i in 0..n {
+            let v = i16::from_le_bytes([out16[i * 2], out16[i * 2 + 1]]);
+            sum += v as i64;
+            max_abs = max_abs.max(v.abs());
+        }
+        let mean = sum as f64 / n as f64;
+        assert!(max_abs <= 1, "TPDF on 0.0 must stay within ±1 LSB, got {max_abs}");
+        assert!(mean.abs() < 0.05, "TPDF mean should be ~0, got {mean:.4}");
+
+        // Full-scale rails with dither must clamp cleanly without wraparound
+        let mut rails = [0u8; 4];
+        pack_pcm_samples(&[1.0_f32, -1.0_f32], &mut rails, 16, 16, false, Some(&mut rng));
+        let hi = i16::from_le_bytes([rails[0], rails[1]]);
+        let lo = i16::from_le_bytes([rails[2], rails[3]]);
+        assert!(hi >= 32_766 && lo <= -32_766, "dithered rails unexpected: {hi}, {lo}");
+    }
+
+    #[test]
+    fn itu_bs775_downmix_preserves_center_vocals_and_never_clips() {
+        // 5.1 center-only signal (FC = 1.0): must fold equally into L and R (not silently dropped!)
+        let src_51_center = [0.0_f32, 0.0, 1.0, 0.5, 0.0, 0.0];
+        let mut dst = [0.0_f32; 2];
+        downmix_to_stereo(&src_51_center, 6, &mut dst, 1);
+        assert!(dst[0] > 0.25 && (dst[0] - dst[1]).abs() < 1e-6);
+
+        // Full-scale correlated 5.1 (all channels 1.0): normalized so output stays <= 1.0
+        let src_51_full = [1.0_f32; 6];
+        downmix_to_stereo(&src_51_full, 6, &mut dst, 1);
+        assert!(dst[0] <= 1.0001 && dst[1] <= 1.0001 && dst[0] > 0.99);
+
+        // Full-scale 7.1 (all channels 1.0): normalized so output stays <= 1.0
+        let src_71_full = [1.0_f32; 8];
+        downmix_to_stereo(&src_71_full, 8, &mut dst, 1);
+        assert!(dst[0] <= 1.0001 && dst[1] <= 1.0001 && dst[0] > 0.99);
     }
 
     #[test]
@@ -556,7 +610,7 @@ mod tests {
                             .map(|m| m.to_string())
                             .unwrap_or_else(|| "none".into());
                         let excl_probe =
-                            ActiveStream::try_open_exclusive(&dev, &name, 48_000, 2, false);
+                            ActiveStream::try_open_exclusive(&dev, &id, &name, 48_000, 2, false);
                         match excl_probe {
                             Ok(s) => {
                                 eprintln!(

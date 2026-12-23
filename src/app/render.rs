@@ -157,6 +157,10 @@ impl LinvernoApp {
             self.persist_settings();
         }
 
+        // Throttled Windows SMTC timeline (4 s) & Taskbar progress (250 ms) sync
+        self.sync_smtc_timeline(false);
+        self.sync_taskbar_progress(false);
+
         let has_content = self.snap.is_loaded || self.current_seq.is_some();
         if !self.was_hidden {
             self.spectrum.step(
@@ -165,6 +169,8 @@ impl LinvernoApp {
                 has_content,
                 &self.snap.bands_db,
                 self.snap.rms,
+                self.snap.rms_l,
+                self.snap.rms_r,
                 self.snap.clipped,
             );
         }
@@ -307,6 +313,23 @@ impl Render for LinvernoApp {
                     .track_focus(&self.focus_handle)
                     .capture_key_down(cx.listener(Self::on_capture_key_down))
                     .on_key_down(cx.listener(Self::on_key_down))
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        if this.wave_scrubbing {
+                            if !ev.dragging() {
+                                this.commit_waveform_scrub(ev.position.x, cx);
+                            } else {
+                                this.update_waveform_scrub_hover(ev.position.x, cx);
+                            }
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                            if this.wave_scrubbing {
+                                this.commit_waveform_scrub(ev.position.x, cx);
+                            }
+                        }),
+                    )
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, win, cx| {
                         let list = paths.paths().to_vec();
                         this.import_paths_async(list, true, false, win, cx);
@@ -437,6 +460,8 @@ impl Render for LinvernoApp {
                                                     .child(row("M", "Mute / Unmute"))
                                                     .child(row("1 / 2", "Analyzer / Library"))
                                                     .child(row("CTRL + F", "Search Library"))
+                                                    .child(row("CTRL + L", "Locate Playing Track"))
+                                                    .child(row("I", "Track Information"))
                                                     .child(row("T", "Toggle Dark / Light"))
                                                     .child(row("R", "Cycle Spectrum Range"))
                                                     .child(row("N", "Toggle Loudness Norm"))

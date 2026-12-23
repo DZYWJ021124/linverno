@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -221,6 +222,8 @@ impl LinvernoApp {
         } else {
             format!("{} ({:.0}%)", self.volume_db_text(), self.volume_pct)
         };
+        let sp_src_clips = self.snap.source_clip_events;
+        let sp_out_clips = self.snap.output_clip_events;
         let sp_err_fallback = self.snap.error.clone();
         let chain_has_warn = self.snap.error.is_some();
 
@@ -380,6 +383,19 @@ impl LinvernoApp {
                     } else {
                         "Bypass (1:1 Native Rate)".to_string()
                     };
+                    let (clip_txt, clip_col) = if sp_out_clips > 0 {
+                        (
+                            format!("Output: {sp_out_clips} over · Src: {sp_src_clips}"),
+                            pal.danger,
+                        )
+                    } else if sp_src_clips > 0 {
+                        (
+                            format!("Source: {sp_src_clips} flat-top · Out: 0"),
+                            pal.amber,
+                        )
+                    } else {
+                        ("Clean (0 events)".to_string(), pal.text)
+                    };
                     body = body
                         .child(row_line("Driver", info.wasapi_mode.clone(), true))
                         .child(row_line(
@@ -391,6 +407,33 @@ impl LinvernoApp {
                         .child(row_line("Resampler", rs_s, !info.resampler_active))
                         .child(row_line("Loudness Norm", sp_norm_text.clone(), false))
                         .child(row_line("Software Vol", sp_vol_text.clone(), false))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_start()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(pal.muted)
+                                        .child("Clipping"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_xs()
+                                        .font_weight(if sp_out_clips > 0 || sp_src_clips > 0 {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(clip_col)
+                                        .text_right()
+                                        .child(clip_txt),
+                                ),
+                        )
                         .child(row_line("Endpoint", info.device_name.clone(), false));
                     if let Some(ref note) = info.fallback_note {
                         body = body.child(
@@ -435,7 +478,6 @@ impl LinvernoApp {
         let up_next_titles: Vec<(usize, String)> = self
             .up_next
             .iter()
-            .take(8)
             .filter_map(|&seq| {
                 self.tracks
                     .iter()
@@ -444,6 +486,8 @@ impl LinvernoApp {
             })
             .collect();
         let e_q = cx.entity().clone();
+        let cur_ctx = cur.map(|t| (t.seq, t.meta.path.clone()));
+        let e_hdr_ctx = cx.entity().clone();
 
         let d = pal_darkness(pal);
         let play_fg = if self.snap.is_playing {
@@ -524,6 +568,445 @@ impl LinvernoApp {
                     .into_any_element()
             });
 
+        let now_playing_row = h_flex()
+            .id("analyzer-now-playing-row")
+            .w_full()
+            .gap(px(16.0))
+            .items_center()
+            .child(cover_box)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .gap(px(4.0))
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .id("track-title-marquee")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .on_hover(cx.listener(|this, hovered: &bool, win, cx| {
+                                        this.title_hovered = *hovered;
+                                        if *hovered && this.title_overflow.get() {
+                                            this.ensure_raf(win, cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(render_title_marquee(
+                                        title,
+                                        pal,
+                                        self.title_marquee_secs,
+                                        self.title_overflow.clone(),
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap(px(4.0))
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(13.0))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if self.wave_scrubbing {
+                                                pal.amber
+                                            } else {
+                                                pal.accent
+                                            })
+                                            .child(fmt_time(pos)),
+                                    )
+                                    .child(div().text_color(pal.muted).child("/"))
+                                    .child(
+                                        div()
+                                            .text_color(pal.muted)
+                                            .child(fmt_time(dur)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .line_height(px(19.0))
+                                    .text_color(pal.accent_dim)
+                                    .truncate()
+                                    .child(subtitle),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when(self.norm_on && has_track, |row| {
+                                        let (badge_txt, fg, bg, bdr) = match self.snap.norm_source {
+                                            NormSource::Tag | NormSource::Cache | NormSource::Scan => {
+                                                let db = self.snap.norm_gain_db;
+                                                let is_boost = db > 0.05;
+                                                let c = if is_boost { pal.amber } else { pal.accent };
+                                                let s = if is_boost { pal.amber_soft } else { pal.accent_soft };
+                                                (
+                                                    format!(
+                                                        "NORM {} · {}",
+                                                        format_gain_db(db),
+                                                        self.snap.norm_source.short_label()
+                                                    ),
+                                                    c,
+                                                    s,
+                                                    c.alpha(0.45),
+                                                )
+                                            }
+                                            NormSource::Scanning => (
+                                                "NORM SCAN…".to_string(),
+                                                pal.muted,
+                                                pal.panel_alt,
+                                                pal.line,
+                                            ),
+                                            NormSource::BitstreamNa => (
+                                                "NORM N/A".to_string(),
+                                                pal.amber,
+                                                pal.amber_soft,
+                                                pal.amber.alpha(0.45),
+                                            ),
+                                            NormSource::Off => (
+                                                "NORM ON".to_string(),
+                                                pal.accent,
+                                                pal.accent_soft,
+                                                pal.accent.alpha(0.45),
+                                            ),
+                                        };
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(3.0))
+                                                .bg(bg)
+                                                .border_1()
+                                                .border_color(bdr)
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(fg)
+                                                .child(badge_txt),
+                                        )
+                                    })
+                                    .when(up_next_count > 0, |row| {
+                                        let q_list = up_next_titles.clone();
+                                        let e_q_clr = e_q.clone();
+                                        row.child(
+                                            Popover::new("up-next-pop")
+                                                .anchor(Anchor::BottomRight)
+                                                .appearance(false)
+                                                .trigger(
+                                                    Button::new("up-next-badge")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .h(px(20.0))
+                                                        .px(px(6.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(pal.accent_soft)
+                                                        .border_1()
+                                                        .border_color(pal.accent.alpha(0.45))
+                                                        .child(
+                                                            div()
+                                                                .font_family(FONT_MONO)
+                                                                .text_size(px(10.5))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(pal.accent)
+                                                                .child(format!("NEXT {up_next_count}")),
+                                                        ),
+                                                )
+                                                .content(move |_, _, pop_cx| {
+                                                    let e_clr = e_q_clr.clone();
+                                                    let hover_q = mix_col(
+                                                        pal.panel,
+                                                        pal.accent,
+                                                        lerp_f32(0.08, 0.14, d),
+                                                    );
+                                                    let mut box_v = v_flex()
+                                                        .w(px(292.0))
+                                                        .p(px(10.0))
+                                                        .gap(px(4.0))
+                                                        .bg(pal.panel)
+                                                        .rounded(px(9.0))
+                                                        .shadow(glacial_popover_shadows(pal))
+                                                        .child(
+                                                            h_flex()
+                                                                .w_full()
+                                                                .justify_between()
+                                                                .items_center()
+                                                                .px(px(4.0))
+                                                                .pb(px(5.0))
+                                                                .border_b_1()
+                                                                .border_color(pal.line.alpha(0.6))
+                                                                .child(
+                                                                    div()
+                                                                        .font_family(FONT_MONO)
+                                                                        .text_xs()
+                                                                        .font_weight(FontWeight::BOLD)
+                                                                        .text_color(pal.accent)
+                                                                        .child(format!("UP NEXT ({up_next_count})")),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("up-next-clear")
+                                                                        .cursor_pointer()
+                                                                        .text_xs()
+                                                                        .text_color(pal.amber)
+                                                                        .on_click(pop_cx.listener(move |state, _, win, app| {
+                                                                            e_clr.update(app, |t, cx| t.clear_up_next(cx));
+                                                                            state.dismiss(win, app);
+                                                                        }))
+                                                                        .child("Clear"),
+                                                                ),
+                                                        );
+                                                    let mut list_v = v_flex()
+                                                        .id("up-next-scroll")
+                                                        .w_full()
+                                                        .max_h(px(260.0))
+                                                        .overflow_y_scroll()
+                                                        .gap(px(2.0));
+                                                    let q_len = q_list.len();
+                                                    for (idx, (_, title_q)) in q_list.iter().enumerate() {
+                                                        let e_play = e_q_clr.clone();
+                                                        let e_up = e_q_clr.clone();
+                                                        let e_dn = e_q_clr.clone();
+                                                        let e_rm = e_q_clr.clone();
+                                                        list_v = list_v.child(
+                                                            h_flex()
+                                                                .id(("up-next-row", idx))
+                                                                .w_full()
+                                                                .px(px(5.0))
+                                                                .py(px(4.0))
+                                                                .rounded(px(5.0))
+                                                                .gap(px(4.0))
+                                                                .items_center()
+                                                                .cursor_pointer()
+                                                                .hover(move |s| s.bg(hover_q))
+                                                                .on_click(pop_cx.listener(move |state, _, win, app| {
+                                                                    e_play.update(app, |t, cx| {
+                                                                        t.play_from_up_next(idx, win, cx);
+                                                                    });
+                                                                    state.dismiss(win, app);
+                                                                }))
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(20.0))
+                                                                        .flex_shrink_0()
+                                                                        .font_family(FONT_MONO)
+                                                                        .text_xs()
+                                                                        .text_color(pal.muted)
+                                                                        .child(format!("{}.", idx + 1)),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w(px(0.0))
+                                                                        .truncate()
+                                                                        .text_xs()
+                                                                        .text_color(pal.text)
+                                                                        .child(title_q.clone()),
+                                                                )
+                                                                .when(idx > 0, |row| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .id(("up-next-up", idx))
+                                                                            .flex_shrink_0()
+                                                                            .px(px(3.5))
+                                                                            .py(px(1.0))
+                                                                            .rounded(px(4.0))
+                                                                            .text_color(pal.muted)
+                                                                            .hover(move |s| {
+                                                                                s.bg(pal.accent_soft)
+                                                                                    .text_color(pal.accent)
+                                                                            })
+                                                                            .on_click(move |_, _, app| {
+                                                                                app.stop_propagation();
+                                                                                e_up.update(app, |t, cx| {
+                                                                                    t.move_up_next(idx, idx - 1, cx);
+                                                                                });
+                                                                            })
+                                                                            .child(Icon::new(IconName::ArrowUp).size(px(11.0))),
+                                                                    )
+                                                                })
+                                                                .when(idx + 1 < q_len, |row| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .id(("up-next-dn", idx))
+                                                                            .flex_shrink_0()
+                                                                            .px(px(3.5))
+                                                                            .py(px(1.0))
+                                                                            .rounded(px(4.0))
+                                                                            .text_color(pal.muted)
+                                                                            .hover(move |s| {
+                                                                                s.bg(pal.accent_soft)
+                                                                                    .text_color(pal.accent)
+                                                                            })
+                                                                            .on_click(move |_, _, app| {
+                                                                                app.stop_propagation();
+                                                                                e_dn.update(app, |t, cx| {
+                                                                                    t.move_up_next(idx, idx + 1, cx);
+                                                                                });
+                                                                            })
+                                                                            .child(Icon::new(IconName::ArrowDown).size(px(11.0))),
+                                                                    )
+                                                                })
+                                                                .child(
+                                                                    div()
+                                                                        .id(("up-next-rm", idx))
+                                                                        .flex_shrink_0()
+                                                                        .px(px(4.5))
+                                                                        .py(px(1.0))
+                                                                        .rounded(px(4.0))
+                                                                        .font_family(FONT_MONO)
+                                                                        .text_xs()
+                                                                        .text_color(pal.muted)
+                                                                        .hover(move |s| {
+                                                                            s.bg(pal.amber_soft)
+                                                                                .text_color(pal.amber)
+                                                                        })
+                                                                        .on_click(move |_, _, app| {
+                                                                            app.stop_propagation();
+                                                                            e_rm.update(app, |t, cx| {
+                                                                                t.remove_up_next_at(idx, cx);
+                                                                            });
+                                                                        })
+                                                                        .child("×"),
+                                                                ),
+                                                        );
+                                                    }
+                                                    box_v = box_v.child(list_v);
+                                                    box_v
+                                                }),
+                                        )
+                                    })
+                                    .child(signal_path_popover),
+                            ),
+                    )
+                    // Borderless recessed precision waveform scrub bay
+                    .child(
+                        div()
+                            .id("waveform-scrub")
+                            .h(px(44.0))
+                            .w_full()
+                            .cursor_pointer()
+                            .bg(recessed_bay_bg(pal))
+                            .rounded(px(6.5))
+                            .shadow(recessed_bay_shadows(pal))
+                            .px(px(6.0))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if !*hovered && !this.wave_scrubbing {
+                                    this.wave_hover_ratio = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                if !this.snap.is_loaded {
+                                    return;
+                                }
+                                if let Some(b) = this.wave_bounds.get() {
+                                    let w: f32 = b.size.width.into();
+                                    if w > 4.0 {
+                                        let ox: f32 = b.origin.x.into();
+                                        let mx: f32 = ev.position.x.into();
+                                        let r = ((mx - ox) / w).clamp(0.0, 1.0);
+                                        if this.wave_scrubbing && !ev.dragging() {
+                                            this.wave_scrubbing = false;
+                                        }
+                                        this.wave_hover_ratio = Some(r);
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                    if !this.snap.is_loaded {
+                                        return;
+                                    }
+                                    if let Some(b) = this.wave_bounds.get() {
+                                        let w: f32 = b.size.width.into();
+                                        if w > 4.0 {
+                                            let ox: f32 = b.origin.x.into();
+                                            let mx: f32 = ev.position.x.into();
+                                            let r = ((mx - ox) / w).clamp(0.0, 1.0);
+                                            this.wave_scrubbing = true;
+                                            this.wave_hover_ratio = Some(r);
+                                            cx.notify();
+                                        }
+                                    }
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                                    this.commit_waveform_scrub(ev.position.x, cx);
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                                    this.commit_waveform_scrub(ev.position.x, cx);
+                                }),
+                            )
+                            .child(render_waveform_canvas(
+                                self.snap.waveform.clone(),
+                                progress,
+                                dur,
+                                self.wave_hover_ratio,
+                                has_track,
+                                pal,
+                                self.wave_bounds.clone(),
+                            )),
+                    ),
+            );
+
+        let now_playing_elem: AnyElement = if let Some((c_seq, c_path)) = cur_ctx {
+            now_playing_row
+                .context_menu(move |menu, _, _| {
+                    let e_info = e_hdr_ctx.clone();
+                    let e_loc = e_hdr_ctx.clone();
+                    let e_rev = e_hdr_ctx.clone();
+                    let p_rev = c_path.clone();
+                    menu.min_w(px(196.0))
+                        .item(PopupMenuItem::new("Track Info… (I)").on_click(
+                            move |_, _, app| {
+                                e_info.update(app, |t, cx| {
+                                    t.track_info_seq = Some(c_seq);
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .item(
+                            PopupMenuItem::new("Locate in Library (Ctrl+L)").on_click(
+                                move |_, win, app| {
+                                    e_loc.update(app, |t, cx| {
+                                        t.locate_current_track(win, cx);
+                                    });
+                                },
+                            ),
+                        )
+                        .separator()
+                        .item(PopupMenuItem::new("Reveal in Explorer").on_click(
+                            move |_, _, app| {
+                                let p = p_rev.clone();
+                                e_rev.update(app, |t, _| t.reveal_in_explorer(&p));
+                            },
+                        ))
+                })
+                .into_any_element()
+        } else {
+            now_playing_row.into_any_element()
+        };
+
         v_flex()
             .flex_1()
             .w_full()
@@ -532,6 +1015,7 @@ impl LinvernoApp {
             // Glacial frosted-glass spectrum display card
             .child(
                 div()
+                    .id("spectrum-card")
                     .relative()
                     .flex_1()
                     .min_h(px(230.0))
@@ -542,7 +1026,17 @@ impl LinvernoApp {
                     .rounded(px(8.0))
                     .shadow(glacial_card_shadows(pal))
                     .p(px(8.0))
-                    .child(render_spectrum_canvas(spec_snapshot, pal))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered && this.spec_hover_pos.is_some() {
+                            this.spec_hover_pos = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        this.spec_hover_pos = Some(ev.position);
+                        cx.notify();
+                    }))
+                    .child(render_spectrum_canvas(spec_snapshot, self.spec_hover_pos, pal))
                     .when(self.snap.device_lost, |card| {
                         card.child(
                             div()
@@ -591,377 +1085,7 @@ impl LinvernoApp {
                     .px(px(20.0))
                     .py(px(15.0))
                     .gap(px(13.0))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap(px(16.0))
-                            .items_center()
-                            .child(cover_box)
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .gap(px(4.0))
-                                    .overflow_hidden()
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .gap(px(12.0))
-                                            .child(
-                                                div()
-                                                    .id("track-title-marquee")
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .on_hover(cx.listener(|this, hovered: &bool, win, cx| {
-                                                        this.title_hovered = *hovered;
-                                                        if *hovered && this.title_overflow.get() {
-                                                            this.ensure_raf(win, cx);
-                                                        }
-                                                        cx.notify();
-                                                    }))
-                                                    .child(render_title_marquee(
-                                                        title,
-                                                        pal,
-                                                        self.title_marquee_secs,
-                                                        self.title_overflow.clone(),
-                                                    )),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .flex_shrink_0()
-                                                    .gap(px(4.0))
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(13.0))
-                                                    .child(
-                                                        div()
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(if self.wave_scrubbing {
-                                                                pal.amber
-                                                            } else {
-                                                                pal.accent
-                                                            })
-                                                            .child(fmt_time(pos)),
-                                                    )
-                                                    .child(div().text_color(pal.muted).child("/"))
-                                                    .child(
-                                                        div()
-                                                            .text_color(pal.muted)
-                                                            .child(fmt_time(dur)),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .gap(px(12.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .line_height(px(19.0))
-                                                    .text_color(pal.accent_dim)
-                                                    .truncate()
-                                                    .child(subtitle),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .flex_shrink_0()
-                                                    .items_center()
-                                                    .gap(px(8.0))
-                                                    .when(self.norm_on && has_track, |row| {
-                                                        let (badge_txt, fg, bg, bdr) = match self.snap.norm_source {
-                                                            NormSource::Tag | NormSource::Cache | NormSource::Scan => {
-                                                                let db = self.snap.norm_gain_db;
-                                                                let is_boost = db > 0.05;
-                                                                let c = if is_boost { pal.amber } else { pal.accent };
-                                                                let s = if is_boost { pal.amber_soft } else { pal.accent_soft };
-                                                                (
-                                                                    format!(
-                                                                        "NORM {} · {}",
-                                                                        format_gain_db(db),
-                                                                        self.snap.norm_source.short_label()
-                                                                    ),
-                                                                    c,
-                                                                    s,
-                                                                    c.alpha(0.45),
-                                                                )
-                                                            }
-                                                            NormSource::Scanning => (
-                                                                "NORM SCAN…".to_string(),
-                                                                pal.muted,
-                                                                pal.panel_alt,
-                                                                pal.line,
-                                                            ),
-                                                            NormSource::BitstreamNa => (
-                                                                "NORM N/A".to_string(),
-                                                                pal.amber,
-                                                                pal.amber_soft,
-                                                                pal.amber.alpha(0.45),
-                                                            ),
-                                                            NormSource::Off => (
-                                                                "NORM ON".to_string(),
-                                                                pal.accent,
-                                                                pal.accent_soft,
-                                                                pal.accent.alpha(0.45),
-                                                            ),
-                                                        };
-                                                        row.child(
-                                                            div()
-                                                                .flex_shrink_0()
-                                                                .px(px(6.0))
-                                                                .py(px(1.5))
-                                                                .rounded(px(3.0))
-                                                                .bg(bg)
-                                                                .border_1()
-                                                                .border_color(bdr)
-                                                                .font_family(FONT_MONO)
-                                                                .text_size(px(10.5))
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(fg)
-                                                                .child(badge_txt),
-                                                        )
-                                                    })
-                                                    .when(up_next_count > 0, |row| {
-                                                        let q_list = up_next_titles.clone();
-                                                        let e_q_clr = e_q.clone();
-                                                        row.child(
-                                                            Popover::new("up-next-pop")
-                                                                .anchor(Anchor::BottomRight)
-                                                                .appearance(false)
-                                                                .trigger(
-                                                                    Button::new("up-next-badge")
-                                                                        .ghost()
-                                                                        .xsmall()
-                                                                        .h(px(20.0))
-                                                                        .px(px(6.0))
-                                                                        .rounded(px(3.0))
-                                                                        .bg(pal.accent_soft)
-                                                                        .border_1()
-                                                                        .border_color(pal.accent.alpha(0.45))
-                                                                        .child(
-                                                                            div()
-                                                                                .font_family(FONT_MONO)
-                                                                                .text_size(px(10.5))
-                                                                                .font_weight(FontWeight::BOLD)
-                                                                                .text_color(pal.accent)
-                                                                                .child(format!("NEXT {up_next_count}")),
-                                                                        ),
-                                                                )
-                                                                .content(move |_, _, pop_cx| {
-                                                                    let e_clr = e_q_clr.clone();
-                                                                    let hover_q = mix_col(
-                                                                        pal.panel,
-                                                                        pal.accent,
-                                                                        lerp_f32(0.08, 0.14, d),
-                                                                    );
-                                                                    let mut box_v = v_flex()
-                                                                        .w(px(292.0))
-                                                                        .p(px(10.0))
-                                                                        .gap(px(4.0))
-                                                                        .bg(pal.panel)
-                                                                        .rounded(px(9.0))
-                                                                        .shadow(glacial_popover_shadows(pal))
-                                                                        .child(
-                                                                            h_flex()
-                                                                                .w_full()
-                                                                                .justify_between()
-                                                                                .items_center()
-                                                                                .px(px(4.0))
-                                                                                .pb(px(5.0))
-                                                                                .border_b_1()
-                                                                                .border_color(pal.line.alpha(0.6))
-                                                                                .child(
-                                                                                    div()
-                                                                                        .font_family(FONT_MONO)
-                                                                                        .text_xs()
-                                                                                        .font_weight(FontWeight::BOLD)
-                                                                                        .text_color(pal.accent)
-                                                                                        .child(format!("UP NEXT ({up_next_count})")),
-                                                                                )
-                                                                                .child(
-                                                                                    div()
-                                                                                        .id("up-next-clear")
-                                                                                        .cursor_pointer()
-                                                                                        .text_xs()
-                                                                                        .text_color(pal.amber)
-                                                                                        .on_click(pop_cx.listener(move |state, _, win, app| {
-                                                                                            e_clr.update(app, |t, cx| t.clear_up_next(cx));
-                                                                                            state.dismiss(win, app);
-                                                                                        }))
-                                                                                        .child("Clear"),
-                                                                                ),
-                                                                        );
-                                                                    for (idx, (_, title_q)) in q_list.iter().enumerate() {
-                                                                        let e_play = e_q_clr.clone();
-                                                                        let e_rm = e_q_clr.clone();
-                                                                        box_v = box_v.child(
-                                                                            h_flex()
-                                                                                .id(("up-next-row", idx))
-                                                                                .w_full()
-                                                                                .px(px(5.0))
-                                                                                .py(px(4.0))
-                                                                                .rounded(px(5.0))
-                                                                                .gap(px(6.0))
-                                                                                .items_center()
-                                                                                .cursor_pointer()
-                                                                                .hover(move |s| s.bg(hover_q))
-                                                                                .on_click(pop_cx.listener(move |state, _, win, app| {
-                                                                                    e_play.update(app, |t, cx| {
-                                                                                        t.play_from_up_next(idx, win, cx);
-                                                                                    });
-                                                                                    state.dismiss(win, app);
-                                                                                }))
-                                                                                .child(
-                                                                                    div()
-                                                                                        .font_family(FONT_MONO)
-                                                                                        .text_xs()
-                                                                                        .text_color(pal.muted)
-                                                                                        .child(format!("{}.", idx + 1)),
-                                                                                )
-                                                                                .child(
-                                                                                    div()
-                                                                                        .flex_1()
-                                                                                        .min_w(px(0.0))
-                                                                                        .truncate()
-                                                                                        .text_xs()
-                                                                                        .text_color(pal.text)
-                                                                                        .child(title_q.clone()),
-                                                                                )
-                                                                                .child(
-                                                                                    div()
-                                                                                        .id(("up-next-rm", idx))
-                                                                                        .flex_shrink_0()
-                                                                                        .px(px(5.0))
-                                                                                        .py(px(1.0))
-                                                                                        .rounded(px(4.0))
-                                                                                        .font_family(FONT_MONO)
-                                                                                        .text_xs()
-                                                                                        .text_color(pal.muted)
-                                                                                        .hover(move |s| {
-                                                                                            s.bg(pal.amber_soft)
-                                                                                                .text_color(pal.amber)
-                                                                                        })
-                                                                                        .on_click(move |_, _, app| {
-                                                                                            app.stop_propagation();
-                                                                                            e_rm.update(app, |t, cx| {
-                                                                                                t.remove_up_next_at(idx, cx);
-                                                                                            });
-                                                                                        })
-                                                                                        .child("×"),
-                                                                                ),
-                                                                        );
-                                                                    }
-                                                                    if up_next_count > q_list.len() {
-                                                                        box_v = box_v.child(
-                                                                            div()
-                                                                                .px(px(5.0))
-                                                                                .text_xs()
-                                                                                .text_color(pal.muted)
-                                                                                .child(format!("+{} more queued…", up_next_count - q_list.len())),
-                                                                        );
-                                                                    }
-                                                                    box_v
-                                                                }),
-                                                        )
-                                                    })
-                                                    .child(signal_path_popover),
-                                            ),
-                                    )
-                                    // Borderless recessed precision waveform scrub bay
-                                    .child(
-                                        div()
-                                            .id("waveform-scrub")
-                                            .h(px(44.0))
-                                            .w_full()
-                                            .cursor_pointer()
-                                            .bg(recessed_bay_bg(pal))
-                                            .rounded(px(6.5))
-                                            .shadow(recessed_bay_shadows(pal))
-                                            .px(px(6.0))
-                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                                if !*hovered && !this.wave_scrubbing {
-                                                    this.wave_hover_ratio = None;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                                                if !this.snap.is_loaded {
-                                                    return;
-                                                }
-                                                if let Some(b) = this.wave_bounds.get() {
-                                                    let w: f32 = b.size.width.into();
-                                                    if w > 4.0 {
-                                                        let ox: f32 = b.origin.x.into();
-                                                        let mx: f32 = ev.position.x.into();
-                                                        let r = ((mx - ox) / w).clamp(0.0, 1.0);
-                                                        if this.wave_scrubbing && !ev.dragging() {
-                                                            this.wave_scrubbing = false;
-                                                        }
-                                                        this.wave_hover_ratio = Some(r);
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                                    if !this.snap.is_loaded {
-                                                        return;
-                                                    }
-                                                    if let Some(b) = this.wave_bounds.get() {
-                                                        let w: f32 = b.size.width.into();
-                                                        if w > 4.0 {
-                                                            let ox: f32 = b.origin.x.into();
-                                                            let mx: f32 = ev.position.x.into();
-                                                            let r = ((mx - ox) / w).clamp(0.0, 1.0);
-                                                            this.wave_scrubbing = true;
-                                                            this.wave_hover_ratio = Some(r);
-                                                            cx.notify();
-                                                        }
-                                                    }
-                                                }),
-                                            )
-                                            .on_mouse_up(
-                                                MouseButton::Left,
-                                                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
-                                                    if !this.wave_scrubbing {
-                                                        return;
-                                                    }
-                                                    this.wave_scrubbing = false;
-                                                    let ratio = this
-                                                        .wave_bounds
-                                                        .get()
-                                                        .and_then(|b| {
-                                                            let w: f32 = b.size.width.into();
-                                                            if w > 4.0 {
-                                                                let ox: f32 = b.origin.x.into();
-                                                                let mx: f32 = ev.position.x.into();
-                                                                Some(((mx - ox) / w).clamp(0.0, 1.0))
-                                                            } else {
-                                                                None
-                                                            }
-                                                        })
-                                                        .or(this.wave_hover_ratio)
-                                                        .unwrap_or(0.0);
-                                                    let target = this.snap.duration_secs.max(0.0) * ratio;
-                                                    this.engine.seek(target as f64);
-                                                    this.snap.position_secs = target;
-                                                    this.preloaded_for_seq = None;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(render_waveform_canvas(
-                                                self.snap.waveform.clone(),
-                                                progress,
-                                                dur,
-                                                self.wave_hover_ratio,
-                                                has_track,
-                                                pal,
-                                                self.wave_bounds.clone(),
-                                            )),
-                                    ),
-                            ),
-                    )
+                    .child(now_playing_elem)
                     // Bottom row: Borderless shadow-sculpted 3D transport bays + Recessed studio LEVEL meter
                     .child({
                         let cur_order = self.order;
@@ -1295,7 +1419,13 @@ impl LinvernoApp {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .child(render_level_meter(self.spectrum.level, pal)),
+                                            .child(render_level_meter(
+                                                self.spectrum.level_l,
+                                                self.spectrum.level_r,
+                                                self.spectrum.meter_peak_l,
+                                                self.spectrum.meter_peak_r,
+                                                pal,
+                                            )),
                                     ),
                             )
                     }),

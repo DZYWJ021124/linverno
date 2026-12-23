@@ -70,6 +70,14 @@ pub struct SpectrumState {
     pub db_floor: f32,
     pub level: f32,
     pub meter_db: f32,
+    pub level_l: f32,
+    pub level_r: f32,
+    pub meter_db_l: f32,
+    pub meter_db_r: f32,
+    pub meter_peak_l: f32,
+    pub meter_peak_r: f32,
+    pub meter_peak_hold_l: f32,
+    pub meter_peak_hold_r: f32,
     pub rms: f32,
     pub clipped: bool,
     pub clip_level: ClipLevel,
@@ -95,6 +103,14 @@ impl SpectrumState {
             db_floor: floor,
             level: 0.0,
             meter_db: floor,
+            level_l: 0.0,
+            level_r: 0.0,
+            meter_db_l: floor,
+            meter_db_r: floor,
+            meter_peak_l: 0.0,
+            meter_peak_r: 0.0,
+            meter_peak_hold_l: 0.0,
+            meter_peak_hold_r: 0.0,
             rms: 0.0,
             clipped: false,
             clip_level: ClipLevel::Off,
@@ -120,6 +136,7 @@ impl SpectrumState {
 
     /// Advances punchy display ballistics & gravity-accelerated peak-hold nodes from zero-phase
     /// multi-resolution FFT band dB values. Sets `settled = true` once fully decayed (0% CPU/GPU idle).
+    #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
         dt: f32,
@@ -127,13 +144,19 @@ impl SpectrumState {
         has_content: bool,
         target_bands: &[f32; BAND_N],
         rms: f32,
+        rms_l: f32,
+        rms_r: f32,
         clipped: bool,
     ) {
         let dt = dt.clamp(0.001, 0.1);
         let floor = self.db_floor;
         self.has_content = has_content;
         self.rms = if playing { rms } else { 0.0 };
+        let eff_l = if playing { rms_l } else { 0.0 };
+        let eff_r = if playing { rms_r } else { 0.0 };
         let rms_db = 20.0 * (self.rms + 1e-9).log10();
+        let rms_db_l = 20.0 * (eff_l + 1e-9).log10();
+        let rms_db_r = 20.0 * (eff_r + 1e-9).log10();
 
         if playing && clipped {
             // Crisp 120 ms pulse so single-sample 0 dBFS overs register clearly without lingering
@@ -152,12 +175,33 @@ impl SpectrumState {
         let k_ma = 1.0 - (1.0 - 0.90_f32).powf(dt * 60.0);
         let k_mr = 1.0 - (1.0 - 0.16_f32).powf(dt * 60.0);
 
-        let has_signal = playing || rms > 1e-6;
+        let has_signal = playing || rms > 1e-6 || rms_l > 1e-6 || rms_r > 1e-6;
         if has_signal {
             self.settled = false;
         }
 
-        // Real-time RMS level meter smoothing
+        // Real-time mono + stereo L/R RMS level meter smoothing with peak-hold ticks
+        let step_meter = |cur_db: &mut f32,
+                          cur_lvl: &mut f32,
+                          cur_pk: &mut f32,
+                          cur_hold: &mut f32,
+                          target_db: f32| {
+            let km = if target_db > *cur_db { k_ma } else { k_mr };
+            *cur_db += (target_db - *cur_db) * km;
+            if !has_signal && *cur_db < -60.0 {
+                *cur_db = floor;
+            }
+            *cur_lvl = ((*cur_db + 54.0) / 54.0).clamp(0.0, 1.0);
+            if *cur_lvl >= *cur_pk {
+                *cur_pk = *cur_lvl;
+                *cur_hold = 0.65;
+            } else if *cur_hold > 0.0 {
+                *cur_hold = (*cur_hold - dt).max(0.0);
+            } else {
+                *cur_pk = (*cur_pk - 0.55 * dt).max(*cur_lvl);
+            }
+        };
+
         let km = if rms_db > self.meter_db { k_ma } else { k_mr };
         self.meter_db += (rms_db - self.meter_db) * km;
         if !has_signal && self.meter_db < -60.0 {
@@ -165,7 +209,27 @@ impl SpectrumState {
         }
         self.level = ((self.meter_db + 54.0) / 54.0).clamp(0.0, 1.0);
 
-        let mut all_at_floor = !has_signal && self.level <= 0.001;
+        step_meter(
+            &mut self.meter_db_l,
+            &mut self.level_l,
+            &mut self.meter_peak_l,
+            &mut self.meter_peak_hold_l,
+            rms_db_l,
+        );
+        step_meter(
+            &mut self.meter_db_r,
+            &mut self.level_r,
+            &mut self.meter_peak_r,
+            &mut self.meter_peak_hold_r,
+            rms_db_r,
+        );
+
+        let mut all_at_floor = !has_signal
+            && self.level <= 0.001
+            && self.level_l <= 0.001
+            && self.level_r <= 0.001
+            && self.meter_peak_l <= 0.001
+            && self.meter_peak_r <= 0.001;
         let mut any_disp_above_warn = false;
 
         for i in 0..BAND_N {
@@ -218,6 +282,10 @@ impl SpectrumState {
 
         if all_at_floor {
             self.level = 0.0;
+            self.level_l = 0.0;
+            self.level_r = 0.0;
+            self.meter_peak_l = 0.0;
+            self.meter_peak_r = 0.0;
             self.settled = true;
         }
     }
@@ -321,11 +389,41 @@ fn push_rect(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32) {
     pb.close();
 }
 
+fn format_probe_freq(band_idx: usize) -> String {
+    if let Some(mark) = freq_grid()
+        .iter()
+        .find(|m| m.band_idx == band_idx && m.label.is_some())
+    {
+        return if mark.freq_hz >= 1000.0 {
+            let khz = mark.freq_hz / 1000.0;
+            if khz >= 10.0 {
+                format!("{khz:.1} kHz")
+            } else {
+                format!("{khz:.2} kHz")
+            }
+        } else {
+            format!("{} Hz", mark.freq_hz.round() as u32)
+        };
+    }
+    let (_, mid_hz, _) = band_freq_bounds(band_idx);
+    if mid_hz >= 10_000.0 {
+        format!("{:.1} kHz", mid_hz / 1000.0)
+    } else if mid_hz >= 1000.0 {
+        format!("{:.2} kHz", mid_hz / 1000.0)
+    } else {
+        format!("{} Hz", mid_hz.round() as u32)
+    }
+}
+
 /// Renders the Analyzer card with 155 ISO 1/15-octave GPU subpixel-anti-aliased spectrum bars
 /// (`paint_path` Slug analytical coverage — smooth continuous resize + uniform spacing with zero
-/// Moiré gaps) paired with 155 matching discrete peak-hold caps and bar-center-aligned frequency
-/// reference lines.
-pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl IntoElement {
+/// Moiré gaps) paired with 155 matching discrete peak-hold caps, bar-center-aligned frequency
+/// reference lines, and an unobtrusive hover precision readout probe.
+pub fn render_spectrum_canvas(
+    state: Arc<SpectrumState>,
+    hover_pos: Option<Point<Pixels>>,
+    pal: Palette,
+) -> impl IntoElement {
     let db_floor = state.db_floor;
 
     canvas(
@@ -626,6 +724,101 @@ pub fn render_spectrum_canvas(state: Arc<SpectrumState>, pal: Palette) -> impl I
                     cx,
                 );
             }
+
+            // 7. Non-intrusive studio hover crosshair + live frequency/dB/peak probe
+            if let Some(hp) = hover_pos {
+                let mx: f32 = hp.x.into();
+                let my: f32 = hp.y.into();
+                if mx >= x0 - 4.0
+                    && mx <= x0 + area_w + 4.0
+                    && my >= y0 - 4.0
+                    && my <= base_y + 4.0
+                {
+                    let band_idx = (((mx - x0) / grid.step).floor() as isize)
+                        .clamp(0, (BAND_N - 1) as isize) as usize;
+                    let cx_bar = grid.bar_center_x(band_idx);
+                    let bx = grid.x0 + band_idx as f32 * grid.step;
+                    let gx = (cx_bar * scale - line_w_phys * 0.5).round() / scale;
+
+                    // Subtle frost highlight wash behind inspected bar + centered vertical hairline
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(bx), px(y0)), size(px(grid.bw), px(area_h))),
+                        pal.accent.alpha(lerp_f32(0.11, 0.14, d)),
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(gx), px(y0)), size(px(line_w), px(area_h))),
+                        pal.accent.alpha(lerp_f32(0.50, 0.62, d)),
+                    ));
+
+                    let disp_db = state.disp[band_idx];
+                    let pk_db = state.peak[band_idx];
+                    let bar_top_y = db_to_y(disp_db).clamp(y0, base_y);
+                    // Crisp marker dot on the inspected bar crest
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds::new(
+                            point(px(cx_bar - 2.5), px(bar_top_y - 2.5)),
+                            size(px(5.0), px(5.0)),
+                        ),
+                        corner_radii: Corners::all(px(2.5)),
+                        background: lerp_color(pal.accent, Hsla::white(), lerp_f32(0.20, 0.55, d))
+                            .into(),
+                        border_widths: Edges::default(),
+                        border_color: transparent_black(),
+                        border_style: BorderStyle::Solid,
+                    });
+
+                    let freq_str = format_probe_freq(band_idx);
+                    let readout = if pk_db > disp_db + 0.45 && pk_db > db_floor + 0.25 {
+                        format!("{freq_str}  ·  {disp_db:.1} dB  ·  PK {pk_db:.1} dB")
+                    } else {
+                        format!("{freq_str}  ·  {disp_db:.1} dB")
+                    };
+                    let mut pfont = font.clone();
+                    pfont.weight = FontWeight::BOLD;
+                    let run = TextRun {
+                        len: readout.len(),
+                        font: pfont,
+                        color: pal.text,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped =
+                        window
+                            .text_system()
+                            .shape_line(readout.into(), px(10.5), &[run], None);
+                    let tw: f32 = shaped.width.into();
+                    let pill_w = tw + 14.0;
+                    let pill_h = 20.0_f32;
+                    let prefer_right = cx_bar + 10.0;
+                    let pill_x = if prefer_right + pill_w <= x0 + area_w - 2.0 {
+                        prefer_right
+                    } else {
+                        (cx_bar - pill_w - 10.0).max(x0 + 2.0)
+                    };
+                    let pill_y = y0 + 4.0;
+
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds::new(
+                            point(px(pill_x), px(pill_y)),
+                            size(px(pill_w), px(pill_h)),
+                        ),
+                        corner_radii: Corners::all(px(4.5)),
+                        background: pal.panel.alpha(lerp_f32(0.95, 0.93, d)).into(),
+                        border_widths: Edges::all(px(1.0)),
+                        border_color: pal.accent.alpha(lerp_f32(0.42, 0.52, d)),
+                        border_style: BorderStyle::Solid,
+                    });
+                    let _ = shaped.paint(
+                        point(px(pill_x + 7.0), px(pill_y + 3.5)),
+                        px(13.0),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            }
         },
     )
     .size_full()
@@ -861,14 +1054,14 @@ mod tests {
         let mut st = SpectrumState::new(-72.0);
         let mut hit = [-72.0_f32; BAND_N];
         hit[40] = -6.0;
-        st.step(1.0 / 60.0, true, true, &hit, 0.5, false);
+        st.step(1.0 / 60.0, true, true, &hit, 0.5, 0.5, 0.5, false);
         let locked_peak = st.peak[40];
         assert!(locked_peak > -9.0, "instant attack should snap peak high");
 
         let silence = [-72.0_f32; BAND_N];
         let hold_frames = ((PEAK_HOLD_SECS * 60.0) as usize).saturating_sub(2);
         for _ in 0..hold_frames {
-            st.step(1.0 / 60.0, false, true, &silence, 0.0, false);
+            st.step(1.0 / 60.0, false, true, &silence, 0.0, 0.0, 0.0, false);
         }
         assert!(
             (st.peak[40] - locked_peak).abs() < 1e-4,
@@ -880,15 +1073,15 @@ mod tests {
         );
 
         for _ in 0..5 {
-            st.step(1.0 / 60.0, false, true, &silence, 0.0, false);
+            st.step(1.0 / 60.0, false, true, &silence, 0.0, 0.0, 0.0, false);
         }
         let p0 = st.peak[40];
         for _ in 0..4 {
-            st.step(1.0 / 60.0, false, true, &silence, 0.0, false);
+            st.step(1.0 / 60.0, false, true, &silence, 0.0, 0.0, 0.0, false);
         }
         let p1 = st.peak[40];
         for _ in 0..4 {
-            st.step(1.0 / 60.0, false, true, &silence, 0.0, false);
+            st.step(1.0 / 60.0, false, true, &silence, 0.0, 0.0, 0.0, false);
         }
         let p2 = st.peak[40];
         let drop1 = p0 - p1;
@@ -899,7 +1092,7 @@ mod tests {
         );
 
         for _ in 0..180 {
-            st.step(1.0 / 60.0, false, true, &silence, 0.0, false);
+            st.step(1.0 / 60.0, false, true, &silence, 0.0, 0.0, 0.0, false);
         }
         assert!(st.settled, "spectrum must settle cleanly to 0 FPS idle");
     }
@@ -908,36 +1101,36 @@ mod tests {
     fn clip_indicator_tiers_off_amber_and_red_priority() {
         let mut st = SpectrumState::new(-72.0);
         let quiet = [-24.0_f32; BAND_N];
-        st.step(1.0 / 60.0, true, true, &quiet, 0.06, false);
+        st.step(1.0 / 60.0, true, true, &quiet, 0.06, 0.06, 0.06, false);
         assert_eq!(st.clip_level, ClipLevel::Off);
 
         // Single spectrum band >= -10 dB triggers Amber Warn immediately
         let mut hot_band = [-30.0_f32; BAND_N];
         hot_band[25] = -8.5;
-        st.step(1.0 / 60.0, true, true, &hot_band, 0.08, false);
+        st.step(1.0 / 60.0, true, true, &hot_band, 0.08, 0.08, 0.08, false);
         assert_eq!(st.clip_level, ClipLevel::Warn);
 
         // Drops below -10 dB -> Amber turns OFF immediately (zero sluggish tail)
-        st.step(1.0 / 60.0, true, true, &quiet, 0.06, false);
+        st.step(1.0 / 60.0, true, true, &quiet, 0.06, 0.06, 0.06, false);
         assert_eq!(st.clip_level, ClipLevel::Off);
 
         // 0 dBFS clip triggers Red Clip and overrides Amber Warn
-        st.step(1.0 / 60.0, true, true, &hot_band, 0.08, true);
+        st.step(1.0 / 60.0, true, true, &hot_band, 0.08, 0.08, 0.08, true);
         assert_eq!(st.clip_level, ClipLevel::Clip);
 
         // High RMS >= -10 dB (rms = 0.35 => -9.1 dB) shows Amber once brief red pulse expires
         for _ in 0..10 {
-            st.step(1.0 / 60.0, true, true, &quiet, 0.35, false);
+            st.step(1.0 / 60.0, true, true, &quiet, 0.35, 0.35, 0.35, false);
         }
         assert_eq!(st.clip_level, ClipLevel::Warn);
 
         // Dropping RMS below -10 dB immediately extinguishes Amber
-        st.step(1.0 / 60.0, true, true, &quiet, 0.06, false);
+        st.step(1.0 / 60.0, true, true, &quiet, 0.06, 0.06, 0.06, false);
         assert_eq!(st.clip_level, ClipLevel::Off);
 
         // Pausing immediately clears warning/clip LEDs
-        st.step(1.0 / 60.0, true, true, &hot_band, 0.35, true);
-        st.step(1.0 / 60.0, false, true, &quiet, 0.0, false);
+        st.step(1.0 / 60.0, true, true, &hot_band, 0.35, 0.35, 0.35, true);
+        st.step(1.0 / 60.0, false, true, &quiet, 0.0, 0.0, 0.0, false);
         assert_eq!(st.clip_level, ClipLevel::Off);
     }
 }

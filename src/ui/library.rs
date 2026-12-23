@@ -9,14 +9,28 @@ use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::{LinvernoApp, Page};
+use crate::audio::loudness;
 use crate::fonts::FONT_MONO;
 use crate::library::{SortMode, TrackEntry, fmt_time};
 use crate::theme::Palette;
 use crate::ui::{
     StudioKeyTone, glacial_card_bg, glacial_card_border, glacial_card_shadows,
-    glacial_popover_shadows, recessed_bay_bg, recessed_input_shadows, studio_key,
+    glacial_popover_shadows, lerp_f32, pal_darkness, recessed_bay_bg, recessed_input_shadows,
+    studio_key,
 };
+use crate::{LinvernoApp, Page};
+
+fn fmt_total_duration(total_secs: f64) -> String {
+    let secs = total_secs.round().max(0.0) as u64;
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
 
 impl LinvernoApp {
     pub(crate) fn render_library_page(
@@ -150,6 +164,11 @@ impl LinvernoApp {
 
                     let e_click = entity.clone();
                     let e_ctx = entity.clone();
+                    let batch_n = if is_sel && selected_seqs.len() > 1 {
+                        selected_seqs.len()
+                    } else {
+                        1
+                    };
                     out.push(
                         h_flex()
                             .id(("track-row", seq))
@@ -220,20 +239,62 @@ impl LinvernoApp {
                                 let e_rem = e_ctx.clone();
                                 let e_off = e_ctx.clone();
                                 let p_rev = path_for_menu.clone();
-                                let mut m = menu.min_w(px(198.0))
+                                let next_lbl = if batch_n > 1 {
+                                    format!("Play Next ({batch_n})")
+                                } else {
+                                    "Play Next".to_string()
+                                };
+                                let add_lbl = if batch_n > 1 {
+                                    format!("Add {batch_n} Tracks to Up Next")
+                                } else {
+                                    "Add to Up Next Queue".to_string()
+                                };
+                                let mut m = menu.min_w(px(210.0))
                                     .item(PopupMenuItem::new("Play Now").on_click(
                                         move |_, win, app| {
                                             e_play.update(app, |t, cx| t.play_seq(seq, true, win, cx));
                                         },
                                     ))
-                                    .item(PopupMenuItem::new("Play Next").on_click(
+                                    .item(PopupMenuItem::new(next_lbl).on_click(
                                         move |_, _, app| {
-                                            e_next.update(app, |t, cx| t.queue_play_next(seq, cx));
+                                            e_next.update(app, |t, cx| {
+                                                let targets: Vec<usize> = if t
+                                                    .selected_seqs
+                                                    .contains(&seq)
+                                                    && t.selected_seqs.len() > 1
+                                                {
+                                                    t.ensure_visible_cache();
+                                                    t.visible_entries_cache
+                                                        .iter()
+                                                        .filter(|e| t.selected_seqs.contains(&e.seq))
+                                                        .map(|e| e.seq)
+                                                        .collect()
+                                                } else {
+                                                    vec![seq]
+                                                };
+                                                t.queue_play_next_many(&targets, cx);
+                                            });
                                         },
                                     ))
-                                    .item(PopupMenuItem::new("Add to Up Next Queue").on_click(
+                                    .item(PopupMenuItem::new(add_lbl).on_click(
                                         move |_, _, app| {
-                                            e_add.update(app, |t, cx| t.queue_add_back(seq, cx));
+                                            e_add.update(app, |t, cx| {
+                                                let targets: Vec<usize> = if t
+                                                    .selected_seqs
+                                                    .contains(&seq)
+                                                    && t.selected_seqs.len() > 1
+                                                {
+                                                    t.ensure_visible_cache();
+                                                    t.visible_entries_cache
+                                                        .iter()
+                                                        .filter(|e| t.selected_seqs.contains(&e.seq))
+                                                        .map(|e| e.seq)
+                                                        .collect()
+                                                } else {
+                                                    vec![seq]
+                                                };
+                                                t.queue_add_back_many(&targets, cx);
+                                            });
                                         },
                                     ))
                                     .separator()
@@ -443,12 +504,21 @@ impl LinvernoApp {
         } else {
             "TRACKS"
         };
-        let stats = if sel_count > 1 {
-            format!("{} {}  ·  {} SELECTED", self.tracks.len(), track_noun, sel_count)
-        } else if let Some(ref hint) = self.status_hint {
-            format!("{} {}  ·  {}", self.tracks.len(), track_noun, hint)
+        let is_filtered = !self.search_query.trim().is_empty();
+        let vis_dur_secs: f64 = sorted.iter().map(|t| t.meta.duration_secs.max(0.0) as f64).sum();
+        let base_count = if is_filtered {
+            format!("{} / {} {}", sorted.len(), self.tracks.len(), track_noun)
         } else {
             format!("{} {}", self.tracks.len(), track_noun)
+        };
+        let stats = if sel_count > 1 {
+            format!("{base_count}  ·  {sel_count} SELECTED")
+        } else if let Some(ref hint) = self.status_hint {
+            format!("{base_count}  ·  {hint}")
+        } else if vis_dur_secs >= 1.0 {
+            format!("{base_count}  ·  {}", fmt_total_duration(vis_dur_secs))
+        } else {
+            base_count
         };
         let search_focused = self.search_input.focus_handle(cx).is_focused(window);
 
@@ -869,6 +939,22 @@ impl LinvernoApp {
                                                 .gap(px(6.0))
                                                 .child(
                                                     studio_key(
+                                                        "mini-locate",
+                                                        StudioKeyTone::Neutral,
+                                                        pal,
+                                                    )
+                                                    .size(px(28.0))
+                                                    .on_click(cx.listener(|this, _, win, cx| {
+                                                        this.locate_current_track(win, cx);
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::LocateFixed)
+                                                            .size(px(12.5))
+                                                            .text_color(pal.accent),
+                                                    ),
+                                                )
+                                                .child(
+                                                    studio_key(
                                                         "mini-prev",
                                                         StudioKeyTone::Neutral,
                                                         pal,
@@ -956,6 +1042,15 @@ impl LinvernoApp {
             (Some(g), None) => format!("{g:+.2} dB"),
             _ => "None".to_string(),
         };
+        let lufs_key = loudness::cache_key_for(
+            &m.path,
+            m.cue_start_secs.unwrap_or(0.0),
+            m.cue_end_secs,
+        );
+        let r128_str = match loudness::cache_get_key(&m.path, &lufs_key) {
+            Some((lufs, pk_db)) => format!("{lufs:.2} LUFS  ·  Peak {pk_db:+.2} dBFS"),
+            None => "Not scanned".to_string(),
+        };
 
         let info_row = |label: &'static str, val: String, mono: bool| {
             h_flex()
@@ -985,7 +1080,7 @@ impl LinvernoApp {
             .id("track-info-backdrop")
             .absolute()
             .inset_0()
-            .bg(Hsla::black().alpha(if pal.dark { 0.58 } else { 0.35 }))
+            .bg(Hsla::black().alpha(lerp_f32(0.35, 0.58, pal_darkness(pal))))
             .flex()
             .items_center()
             .justify_center()
@@ -1052,6 +1147,7 @@ impl LinvernoApp {
                     ))
                     .child(info_row("RG Track", rg_track, true))
                     .child(info_row("RG Album", rg_album, true))
+                    .child(info_row("EBU R128", r128_str, true))
                     .child(info_row("File Path", path_str, true))
                     .child(
                         h_flex()

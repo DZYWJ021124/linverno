@@ -7,7 +7,7 @@ use crate::audio::engine::slider_to_db;
 use crate::library::TrackEntry;
 use crate::tags::{TrackMeta, read_cover_art, read_cover_art_hires};
 
-use super::{CoverLightbox, LinvernoApp, PlayOrder};
+use super::{CoverLightbox, LinvernoApp, Page, PlayOrder};
 
 impl LinvernoApp {
     pub(crate) fn effective_rg_for(&self, meta: &TrackMeta) -> (Option<f32>, Option<f32>) {
@@ -72,30 +72,160 @@ impl LinvernoApp {
         }
     }
 
-    pub(crate) fn queue_play_next(&mut self, seq: usize, cx: &mut Context<Self>) {
-        if !self.tracks.iter().any(|t| t.seq == seq) {
+    pub(crate) fn commit_waveform_scrub(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        if !self.wave_scrubbing {
             return;
         }
-        self.up_next.retain(|&s| s != seq);
-        self.up_next.push_front(seq);
+        self.wave_scrubbing = false;
+        let ratio = self
+            .wave_bounds
+            .get()
+            .and_then(|b| {
+                let w: f32 = b.size.width.into();
+                if w > 4.0 {
+                    let ox: f32 = b.origin.x.into();
+                    let mx: f32 = mouse_x.into();
+                    Some(((mx - ox) / w).clamp(0.0, 1.0))
+                } else {
+                    None
+                }
+            })
+            .or(self.wave_hover_ratio)
+            .unwrap_or(0.0);
+        let target = self.snap.duration_secs.max(0.0) * ratio;
+        self.engine.seek(target as f64);
+        self.snap.position_secs = target;
+        self.preloaded_for_seq = None;
+        self.sync_smtc_timeline(true);
+        self.sync_taskbar_progress(true);
+        cx.notify();
+    }
+
+    pub(crate) fn update_waveform_scrub_hover(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        if !self.wave_scrubbing {
+            return;
+        }
+        if let Some(b) = self.wave_bounds.get() {
+            let w: f32 = b.size.width.into();
+            if w > 4.0 {
+                let ox: f32 = b.origin.x.into();
+                let mx: f32 = mouse_x.into();
+                self.wave_hover_ratio = Some(((mx - ox) / w).clamp(0.0, 1.0));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn queue_play_next_many(&mut self, seqs: &[usize], cx: &mut Context<Self>) {
+        let valid: Vec<usize> = seqs
+            .iter()
+            .copied()
+            .filter(|&seq| self.tracks.iter().any(|t| t.seq == seq))
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        let valid_set: HashSet<usize> = valid.iter().copied().collect();
+        self.up_next.retain(|s| !valid_set.contains(s));
+        for &seq in valid.iter().rev() {
+            self.up_next.push_front(seq);
+        }
         self.preloaded_for_seq = None;
         self.engine.clear_preload();
-        if let Some(t) = self.tracks.iter().find(|t| t.seq == seq) {
-            self.status_hint = Some(format!("Play next: {}", t.meta.title));
+        if valid.len() == 1 {
+            if let Some(t) = self.tracks.iter().find(|t| t.seq == valid[0]) {
+                self.status_hint = Some(format!("Play next: {}", t.meta.title));
+            }
+        } else {
+            self.status_hint = Some(format!("Play next: {} tracks", valid.len()));
         }
         cx.notify();
     }
 
-    pub(crate) fn queue_add_back(&mut self, seq: usize, cx: &mut Context<Self>) {
-        if !self.tracks.iter().any(|t| t.seq == seq) {
+    pub(crate) fn queue_add_back_many(&mut self, seqs: &[usize], cx: &mut Context<Self>) {
+        let valid: Vec<usize> = seqs
+            .iter()
+            .copied()
+            .filter(|&seq| self.tracks.iter().any(|t| t.seq == seq))
+            .collect();
+        if valid.is_empty() {
             return;
         }
-        self.up_next.push_back(seq);
-        if self.up_next.len() == 1 {
+        let was_empty = self.up_next.is_empty();
+        for seq in valid {
+            self.up_next.push_back(seq);
+        }
+        if was_empty {
             self.preloaded_for_seq = None;
             self.engine.clear_preload();
         }
         self.status_hint = Some(format!("Up Next: {} queued", self.up_next.len()));
+        cx.notify();
+    }
+
+    pub(crate) fn move_up_next(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let len = self.up_next.len();
+        if from >= len || to >= len || from == to {
+            return;
+        }
+        if let Some(item) = self.up_next.remove(from) {
+            self.up_next.insert(to, item);
+            if from == 0 || to == 0 {
+                self.preloaded_for_seq = None;
+                self.engine.clear_preload();
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn locate_current_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cur_seq) = self.current_seq else {
+            return;
+        };
+        if self.page != Page::Library {
+            self.switch_page(Page::Library, window, cx);
+        }
+        let mut visible: Vec<usize> = self
+            .filtered_sorted_tracks()
+            .into_iter()
+            .map(|t| t.seq)
+            .collect();
+        let mut pos = visible.iter().position(|&s| s == cur_seq);
+        if pos.is_none() && !self.search_query.is_empty() {
+            // Current track is hidden by active search query: clear search to reveal it cleanly
+            self.search_query.clear();
+            self.search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.mark_library_dirty();
+            visible = self
+                .filtered_sorted_tracks()
+                .into_iter()
+                .map(|t| t.seq)
+                .collect();
+            pos = visible.iter().position(|&s| s == cur_seq);
+        }
+        self.ensure_visible_cache();
+        self.select_single(cur_seq);
+        if let Some(idx) = pos {
+            self.lib_scroll.scroll_to_item(idx, ScrollStrategy::Center);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_track_info_for_active(&mut self, cx: &mut Context<Self>) {
+        let target = match self.page {
+            Page::Analyzer => self.current_seq.or(self.selected_seq),
+            Page::Library => self.selected_seq.or(self.current_seq),
+        };
+        let Some(seq) = target else {
+            return;
+        };
+        if self.track_info_seq == Some(seq) {
+            self.track_info_seq = None;
+        } else {
+            self.track_info_seq = Some(seq);
+        }
         cx.notify();
     }
 

@@ -20,13 +20,15 @@ use crate::library::{SortMode, TrackEntry, collect_track_metas, track_key};
 use crate::shuffle::ShuffleRng;
 use crate::spectrum::SpectrumState;
 use crate::storage::{
-    AppSettings, load_library, load_settings, save_library, save_settings, save_settings_async,
+    AppSettings, flush_library_saves, load_library, load_settings, save_library_async,
+    save_settings, save_settings_async,
 };
 use crate::tags::TrackMeta;
 use crate::theme::apply_gpui_theme;
 use crate::transition::ThemeTransition;
 use crate::win_integration::{
-    IpcEvent, MediaKeyCommand, SingleInstanceGuard, SmtcBridge, restore_and_focus_window,
+    IpcEvent, MediaKeyCommand, SingleInstanceGuard, SmtcBridge, TaskbarProgress,
+    restore_and_focus_window,
 };
 
 #[derive(Clone)]
@@ -171,9 +173,10 @@ pub(crate) struct LinvernoApp {
     pub(crate) clear_confirm_until: Option<Instant>,
     pub(crate) track_info_seq: Option<usize>,
 
-    // Interactive waveform hover/scrub + overflowing long-title marquee
+    // Interactive waveform hover/scrub + spectrum hover probe + overflowing long-title marquee
     pub(crate) wave_hover_ratio: Option<f32>,
     pub(crate) wave_scrubbing: bool,
+    pub(crate) spec_hover_pos: Option<Point<Pixels>>,
     pub(crate) title_marquee_secs: f32,
     pub(crate) title_hovered: bool,
     pub(crate) title_overflow: Rc<Cell<bool>>,
@@ -198,8 +201,11 @@ pub(crate) struct LinvernoApp {
     synthetic_size_pending: u8,
     was_hidden: bool,
 
-    // Windows OS integration (SMTC media keys + Single-Instance Named Pipe IPC)
+    // Windows OS integration (SMTC media keys/timeline + Taskbar progress + Single-Instance IPC)
     smtc: SmtcBridge,
+    taskbar: TaskbarProgress,
+    last_smtc_timeline: Instant,
+    last_taskbar_push: Instant,
     ipc_guard: Option<SingleInstanceGuard>,
     device_lost_poll: Option<Arc<std::sync::atomic::AtomicBool>>,
     _subscriptions: Vec<Subscription>,
@@ -404,6 +410,7 @@ impl LinvernoApp {
             track_info_seq: None,
             wave_hover_ratio: None,
             wave_scrubbing: false,
+            spec_hover_pos: None,
             title_marquee_secs: 0.0,
             title_hovered: false,
             title_overflow: Rc::new(Cell::new(false)),
@@ -426,6 +433,9 @@ impl LinvernoApp {
             synthetic_size_pending: 0,
             was_hidden: false,
             smtc: SmtcBridge::new(),
+            taskbar: TaskbarProgress::new(),
+            last_smtc_timeline: now,
+            last_taskbar_push: now,
             ipc_guard,
             device_lost_poll: None,
             _subscriptions: vec![
@@ -448,6 +458,7 @@ impl LinvernoApp {
                 this.record_window_bounds(win);
                 this.snap = this.engine.snapshot();
                 this.persist_settings_sync();
+                flush_library_saves();
             });
             true
         });
@@ -580,6 +591,18 @@ impl LinvernoApp {
                 MediaKeyCommand::Stop => self.stop(window, cx),
                 MediaKeyCommand::Next => self.step_track(1, window, cx),
                 MediaKeyCommand::Previous => self.step_track(-1, window, cx),
+                MediaKeyCommand::Seek(secs) => {
+                    if self.snap.is_loaded {
+                        let dur = self.snap.duration_secs.max(0.0) as f64;
+                        let target = secs.clamp(0.0, dur);
+                        self.engine.seek(target);
+                        self.snap.position_secs = target as f32;
+                        self.preloaded_for_seq = None;
+                        self.sync_smtc_timeline(true);
+                        self.sync_taskbar_progress(true);
+                        cx.notify();
+                    }
+                }
             }
         }
 
@@ -615,6 +638,43 @@ impl LinvernoApp {
         } else {
             self.smtc.update_metadata("", "", "", None);
         }
+        self.sync_smtc_timeline(true);
+        self.sync_taskbar_progress(true);
+    }
+
+    pub(super) fn sync_smtc_timeline(&mut self, force: bool) {
+        if !force && (!self.snap.is_playing || self.last_smtc_timeline.elapsed() < Duration::from_secs(4)) {
+            return;
+        }
+        self.last_smtc_timeline = Instant::now();
+        let dur = if self.snap.duration_secs > 0.0 {
+            self.snap.duration_secs
+        } else {
+            self.current_track()
+                .map(|t| t.meta.duration_secs)
+                .unwrap_or(0.0)
+        };
+        if self.snap.is_loaded && dur > 0.1 {
+            self.smtc.update_timeline(self.snap.position_secs, dur);
+        } else {
+            self.smtc.update_timeline(0.0, 0.0);
+        }
+    }
+
+    pub(super) fn sync_taskbar_progress(&mut self, force: bool) {
+        if !force && (!self.snap.is_playing || self.last_taskbar_push.elapsed() < Duration::from_millis(250)) {
+            return;
+        }
+        self.last_taskbar_push = Instant::now();
+        let dur = if self.snap.duration_secs > 0.0 {
+            self.snap.duration_secs
+        } else {
+            self.current_track()
+                .map(|t| t.meta.duration_secs)
+                .unwrap_or(0.0)
+        };
+        self.taskbar
+            .update(self.snap.is_loaded, self.snap.is_playing, self.snap.position_secs, dur);
     }
 
     fn schedule_swapchain_resync(
@@ -685,7 +745,7 @@ impl LinvernoApp {
             return;
         }
         let metas: Vec<TrackMeta> = self.tracks.iter().map(|t| t.meta.clone()).collect();
-        save_library(&metas);
+        save_library_async(metas);
     }
 }
 

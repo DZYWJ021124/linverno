@@ -22,6 +22,7 @@ impl ActiveStream {
     ) -> Result<(Self, Option<String>), String> {
         let enumerator = DeviceEnumerator::new().map_err(|e| format!("WASAPI enumerator: {e}"))?;
         let device = pick_device(&enumerator, device_id)?;
+        let dev_id = device.get_id().unwrap_or_default();
         let dev_name = device
             .get_friendlyname()
             .unwrap_or_else(|_| "Default Device".to_string());
@@ -37,6 +38,7 @@ impl ActiveStream {
                     } else {
                         match Self::try_open_dsd_native(
                             &device,
+                            &dev_id,
                             &dev_name,
                             dsd_rate,
                             tier,
@@ -47,6 +49,7 @@ impl ActiveStream {
                             Err(native_err) => {
                                 match Self::try_open_dsd_dop(
                                     &device,
+                                    &dev_id,
                                     &dev_name,
                                     dsd_rate,
                                     tier,
@@ -75,6 +78,7 @@ impl ActiveStream {
                     } else {
                         match Self::try_open_dsd_dop(
                             &device,
+                            &dev_id,
                             &dev_name,
                             dsd_rate,
                             tier,
@@ -95,7 +99,14 @@ impl ActiveStream {
         // ── PCM Path (native PCM tracks OR DSD→PCM software decode / fallback) ──
         let is_dsd_pcm = dsd_info.is_some();
         if exclusive {
-            match Self::try_open_exclusive(&device, &dev_name, src_rate, src_channels, is_dsd_pcm) {
+            match Self::try_open_exclusive(
+                &device,
+                &dev_id,
+                &dev_name,
+                src_rate,
+                src_channels,
+                is_dsd_pcm,
+            ) {
                 Ok(s) => return Ok((s, fallback_err)),
                 Err(e) => {
                     if fallback_err.is_none() {
@@ -105,7 +116,7 @@ impl ActiveStream {
             }
         }
 
-        let s = Self::try_open_shared(&device, &dev_name, src_rate, src_channels, is_dsd_pcm)?;
+        let s = Self::try_open_shared(&device, &dev_id, &dev_name, src_rate, src_channels, is_dsd_pcm)?;
         Ok((s, fallback_err))
     }
 
@@ -272,6 +283,7 @@ impl ActiveStream {
 
     fn try_open_dsd_native(
         device: &Device,
+        dev_id: &str,
         dev_name: &str,
         dsd_rate: u32,
         tier: &'static str,
@@ -328,6 +340,7 @@ impl ActiveStream {
             false,
             block_align,
             format!("EXCL · NATIVE {tier} ({u_tag}) · BIT-PERFECT · {dev_name}"),
+            dev_id.to_string(),
             dev_name.to_string(),
             wasapi_mode,
             Some(wire),
@@ -337,6 +350,7 @@ impl ActiveStream {
 
     fn try_open_dsd_dop(
         device: &Device,
+        dev_id: &str,
         dev_name: &str,
         dsd_rate: u32,
         tier: &'static str,
@@ -396,6 +410,7 @@ impl ActiveStream {
                 "EXCL · DoP {tier} · {:.1} kHz · BIT-PERFECT · {dev_name}",
                 out_rate as f64 / 1000.0
             ),
+            dev_id.to_string(),
             dev_name.to_string(),
             wasapi_mode,
             Some(wire),
@@ -405,6 +420,7 @@ impl ActiveStream {
 
     pub(super) fn try_open_exclusive(
         device: &Device,
+        dev_id: &str,
         dev_name: &str,
         src_rate: u32,
         src_channels: usize,
@@ -476,6 +492,7 @@ impl ActiveStream {
             out_float,
             block_align,
             tag,
+            dev_id.to_string(),
             dev_name.to_string(),
             wasapi_mode,
             None,
@@ -485,6 +502,7 @@ impl ActiveStream {
 
     fn try_open_shared(
         device: &Device,
+        dev_id: &str,
         dev_name: &str,
         src_rate: u32,
         src_channels: usize,
@@ -570,6 +588,7 @@ impl ActiveStream {
                 true,
                 block_align,
                 label,
+                dev_id.to_string(),
                 dev_name.to_string(),
                 "WASAPI Shared (Event)",
                 None,
@@ -611,6 +630,7 @@ impl ActiveStream {
             true,
             block_align,
             chain_label,
+            dev_id.to_string(),
             dev_name.to_string(),
             "WASAPI Shared (Event)",
             None,

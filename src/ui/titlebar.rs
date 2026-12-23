@@ -836,6 +836,7 @@ impl LinvernoApp {
             self.volume_db_text()
         };
         let vol_slider = self.vol_slider.clone();
+        let e_vol_pop = cx.entity().clone();
         let sig_on = self.spectrum.rms > 0.012;
         let clip_lvl = self.spectrum.clip_level;
 
@@ -887,13 +888,31 @@ impl LinvernoApp {
                                 format!("{db:.1} dB")
                             }
                         };
+                        let e_wheel = e_vol_pop.clone();
                         v_flex()
+                            .id("vol-pop-card")
                             .w(px(210.0))
                             .p(px(12.0))
                             .gap(px(8.0))
                             .bg(pal.panel)
                             .rounded(px(9.0))
                             .shadow(glacial_popover_shadows(pal))
+                            .on_scroll(move |ev: &ScrollEvent, win, app| {
+                                let dy: f32 = ev.delta.pixel_delta(px(20.0)).y.into();
+                                if dy.abs() < 0.1 {
+                                    return;
+                                }
+                                let step = if dy > 0.0 { 2.0_f32 } else { -2.0_f32 };
+                                e_wheel.update(app, |this, cx| {
+                                    if this.snap.is_bit_perfect {
+                                        return;
+                                    }
+                                    let next = (this.volume_pct + step).clamp(0.0, 100.0);
+                                    if (next - this.volume_pct).abs() > 0.01 {
+                                        this.set_volume_with_slider(next, win, cx);
+                                    }
+                                });
+                            })
                             .child(
                                 h_flex()
                                     .justify_between()

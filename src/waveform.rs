@@ -499,20 +499,37 @@ pub fn render_waveform_canvas(
     .size_full()
 }
 
-pub fn render_level_meter(level: f32, pal: Palette) -> impl IntoElement {
-    let level = level.clamp(0.0, 1.0);
+/// Compact dual-rail stereo L / R studio metering bar with recessed glass troughs,
+/// segmented LED graduation notches, and crisp floating peak-hold needles.
+pub fn render_level_meter(
+    level_l: f32,
+    level_r: f32,
+    peak_l: f32,
+    peak_r: f32,
+    pal: Palette,
+) -> impl IntoElement {
+    let level_l = level_l.clamp(0.0, 1.0);
+    let level_r = level_r.clamp(0.0, 1.0);
+    let peak_l = peak_l.clamp(0.0, 1.0);
+    let peak_r = peak_r.clamp(0.0, 1.0);
     canvas(
         move |bounds, _window, _cx| bounds,
-        move |bounds, _, window, _cx| {
+        move |bounds, _, window, cx| {
             let w: f32 = bounds.size.width.into();
             let h: f32 = bounds.size.height.into();
-            if w <= 4.0 || h <= 4.0 {
+            if w <= 18.0 || h <= 8.0 {
                 return;
             }
             let d = pal_darkness(pal);
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
-            let r = px(h * 0.45);
+
+            let label_w = 12.0_f32;
+            let bar_x = ox + label_w;
+            let bar_w = (w - label_w).max(6.0);
+            let gap = 3.0_f32;
+            let rail_h = ((h - gap) * 0.5).max(4.0);
+
             let trough_top = lerp_color(
                 lerp_color(pal.line, pal.track_bg, 0.25),
                 lerp_color(pal.bg, pal.track_bg, 0.20),
@@ -523,90 +540,151 @@ pub fn render_level_meter(level: f32, pal: Palette) -> impl IntoElement {
                 lerp_color(pal.track_bg, pal.panel, 0.20),
                 d,
             );
-            // Borderless recessed studio metering trough (with crisp upper cavity shadow for Light mode depth)
-            window.paint_quad(PaintQuad {
-                bounds,
-                corner_radii: Corners::all(r),
-                background: linear_gradient(
-                    180.0,
-                    linear_color_stop(trough_top, 0.0),
-                    linear_color_stop(trough_bot, 1.0),
-                ),
-                border_widths: Edges::default(),
-                border_color: transparent_black(),
-                border_style: BorderStyle::Solid,
-            });
+            let notch_col = lerp_color(pal.panel, pal.bg, d).alpha(lerp_f32(0.62, 0.55, d));
+            let inner_lip_col =
+                lerp_color(rgb(0x0d253f).into(), Hsla::black(), d).alpha(lerp_f32(0.14, 0.34, d));
 
-            let inner_x = ox + 1.5;
-            let inner_y = oy + 1.5;
-            let inner_w = (w - 3.0).max(0.0);
-            let inner_h = (h - 3.0).max(1.0);
-            let ir = px(inner_h * 0.45);
+            let mut font = window.text_style().font();
+            font.family = FONT_MONO.into();
+            font.weight = FontWeight::BOLD;
 
-            // Subtle upper recessed inner-lip shadow so the trough visibly sinks into the glass card
-            window.paint_quad(PaintQuad {
-                bounds: Bounds::new(
-                    point(px(ox + 1.0), px(oy + 0.5)),
-                    size(px((w - 2.0).max(1.0)), px(2.5)),
-                ),
-                corner_radii: Corners::all(px(1.5)),
-                background: lerp_color(rgb(0x0d253f).into(), Hsla::black(), d)
-                    .alpha(lerp_f32(0.14, 0.34, d))
-                    .into(),
-                border_widths: Edges::default(),
-                border_color: transparent_black(),
-                border_style: BorderStyle::Solid,
-            });
+            for (idx, (ch_lbl, lvl, pk)) in [
+                ("L", level_l, peak_l),
+                ("R", level_r, peak_r),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ry = oy + idx as f32 * (rail_h + gap);
+                let r = px(rail_h * 0.45);
 
-            if level > 0.002 && inner_w > 2.0 {
-                let fw = (inner_w * level).max(inner_h * 0.6).min(inner_w);
-                let end_col = if level > 0.78 {
-                    let t = ((level - 0.78) / 0.22).clamp(0.0, 1.0);
-                    lerp_color(pal.accent, pal.amber, t * 0.90)
-                } else {
-                    pal.accent
+                // Micro channel label aligned cleanly to rail centerline
+                let run = TextRun {
+                    len: ch_lbl.len(),
+                    font: font.clone(),
+                    color: pal.muted.alpha(0.85),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
                 };
-                let grad = linear_gradient(
-                    90.0,
-                    linear_color_stop(pal.accent_dim, 0.0),
-                    linear_color_stop(end_col, 1.0),
+                let shaped = window
+                    .text_system()
+                    .shape_line(ch_lbl.into(), px(8.5), &[run], None);
+                let _ = shaped.paint(
+                    point(px(ox), px(ry + (rail_h - 10.0) * 0.5)),
+                    px(10.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
                 );
+
+                // Recessed trough
                 window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(point(px(inner_x), px(inner_y)), size(px(fw), px(inner_h))),
-                    corner_radii: Corners::all(ir),
-                    background: grad,
+                    bounds: Bounds::new(point(px(bar_x), px(ry)), size(px(bar_w), px(rail_h))),
+                    corner_radii: Corners::all(r),
+                    background: linear_gradient(
+                        180.0,
+                        linear_color_stop(trough_top, 0.0),
+                        linear_color_stop(trough_bot, 1.0),
+                    ),
                     border_widths: Edges::default(),
                     border_color: transparent_black(),
                     border_style: BorderStyle::Solid,
                 });
-                // Subtle glass specular glaze along top half of lit bar
-                let shine_h = (inner_h * 0.44).max(1.5);
+
+                let inner_x = bar_x + 1.0;
+                let inner_y = ry + 1.0;
+                let inner_w = (bar_w - 2.0).max(0.0);
+                let inner_h = (rail_h - 2.0).max(1.5);
+                let ir = px(inner_h * 0.45);
+
+                // Subtle upper cavity shadow
                 window.paint_quad(PaintQuad {
                     bounds: Bounds::new(
-                        point(px(inner_x + 0.5), px(inner_y)),
-                        size(px((fw - 1.0).max(1.0)), px(shine_h)),
+                        point(px(bar_x + 1.0), px(ry + 0.5)),
+                        size(px((bar_w - 2.0).max(1.0)), px(1.5)),
                     ),
-                    corner_radii: Corners::all(px(shine_h * 0.5)),
-                    background: Hsla::white().alpha(lerp_f32(0.42, 0.28, d)).into(),
+                    corner_radii: Corners::all(px(1.0)),
+                    background: inner_lip_col.into(),
                     border_widths: Edges::default(),
                     border_color: transparent_black(),
                     border_style: BorderStyle::Solid,
                 });
-            }
 
-            // Precision recessed segment graduation notches (subtle LED bar-graph feel)
-            let notch_col = lerp_color(pal.panel, pal.bg, d).alpha(lerp_f32(0.62, 0.55, d));
-            let segments = ((inner_w / 10.0).round() as usize).clamp(8, 24);
-            for s in 1..segments {
-                let nx = (inner_x + (inner_w * s as f32 / segments as f32)).round();
-                window.paint_quad(fill(
-                    Bounds::new(point(px(nx), px(inner_y)), size(px(1.0), px(inner_h))),
-                    notch_col,
-                ));
+                if lvl > 0.002 && inner_w > 2.0 {
+                    let fw = (inner_w * lvl).max(inner_h * 0.6).min(inner_w);
+                    let end_col = if lvl > 0.78 {
+                        let t = ((lvl - 0.78) / 0.22).clamp(0.0, 1.0);
+                        lerp_color(pal.accent, pal.amber, t * 0.90)
+                    } else {
+                        pal.accent
+                    };
+                    let grad = linear_gradient(
+                        90.0,
+                        linear_color_stop(pal.accent_dim, 0.0),
+                        linear_color_stop(end_col, 1.0),
+                    );
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds::new(
+                            point(px(inner_x), px(inner_y)),
+                            size(px(fw), px(inner_h)),
+                        ),
+                        corner_radii: Corners::all(ir),
+                        background: grad,
+                        border_widths: Edges::default(),
+                        border_color: transparent_black(),
+                        border_style: BorderStyle::Solid,
+                    });
+                    // Subtle glass specular glaze along top half
+                    let shine_h = (inner_h * 0.42).max(1.0);
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds::new(
+                            point(px(inner_x + 0.5), px(inner_y)),
+                            size(px((fw - 1.0).max(1.0)), px(shine_h)),
+                        ),
+                        corner_radii: Corners::all(px(shine_h * 0.5)),
+                        background: Hsla::white().alpha(lerp_f32(0.38, 0.25, d)).into(),
+                        border_widths: Edges::default(),
+                        border_color: transparent_black(),
+                        border_style: BorderStyle::Solid,
+                    });
+                }
+
+                // Segmented LED graduation notches
+                let segments = ((inner_w / 10.0).round() as usize).clamp(8, 24);
+                for s in 1..segments {
+                    let nx = (inner_x + (inner_w * s as f32 / segments as f32)).round();
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(nx), px(inner_y)), size(px(1.0), px(inner_h))),
+                        notch_col,
+                    ));
+                }
+
+                // Floating peak-hold needle (only when peak clearly sits ahead of live level or active)
+                if pk > 0.015 && inner_w > 4.0 {
+                    let px_x = (inner_x + (inner_w * pk).min(inner_w - 2.0)).round();
+                    let pk_col = if pk > 0.78 {
+                        pal.amber
+                    } else {
+                        lerp_color(pal.accent, Hsla::white(), lerp_f32(0.15, 0.55, d))
+                    };
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds::new(
+                            point(px(px_x), px(inner_y)),
+                            size(px(2.0), px(inner_h)),
+                        ),
+                        corner_radii: Corners::all(px(0.8)),
+                        background: pk_col.into(),
+                        border_widths: Edges::default(),
+                        border_color: transparent_black(),
+                        border_style: BorderStyle::Solid,
+                    });
+                }
             }
         },
     )
-    .h(px(10.0))
+    .h(px(17.0))
     .w_full()
 }
 

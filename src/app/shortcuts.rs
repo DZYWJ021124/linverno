@@ -71,6 +71,10 @@ impl LinvernoApp {
                     cx.notify();
                     return;
                 }
+                "l" => {
+                    self.locate_current_track(window, cx);
+                    return;
+                }
                 "left" => {
                     self.step_track(-1, window, cx);
                     return;
@@ -196,6 +200,8 @@ impl LinvernoApp {
                     self.engine.seek(target);
                     self.snap.position_secs = target as f32;
                     self.preloaded_for_seq = None;
+                    self.sync_smtc_timeline(true);
+                    self.sync_taskbar_progress(true);
                     cx.notify();
                 }
             }
@@ -206,6 +212,8 @@ impl LinvernoApp {
                     self.engine.seek(target);
                     self.snap.position_secs = target as f32;
                     self.preloaded_for_seq = None;
+                    self.sync_smtc_timeline(true);
+                    self.sync_taskbar_progress(true);
                     cx.notify();
                 }
             }
@@ -238,6 +246,9 @@ impl LinvernoApp {
                 self.persist_settings();
                 self.ensure_raf(window, cx);
                 cx.notify();
+            }
+            "i" => {
+                self.open_track_info_for_active(cx);
             }
             _ => {}
         }

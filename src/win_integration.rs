@@ -7,13 +7,14 @@
 
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MediaKeyCommand {
     Play,
     Pause,
     Stop,
     Next,
     Previous,
+    Seek(f64),
 }
 
 #[derive(Clone, Debug)]
@@ -33,10 +34,12 @@ mod win {
     use std::sync::{Arc, mpsc};
     use std::thread;
 
-    use windows::Foundation::TypedEventHandler;
+    use windows::Foundation::{TimeSpan, TypedEventHandler};
     use windows::Media::{
-        MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
-        SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
+        MediaPlaybackStatus, MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs,
+        SystemMediaTransportControls, SystemMediaTransportControlsButton,
+        SystemMediaTransportControlsButtonPressedEventArgs,
+        SystemMediaTransportControlsTimelineProperties,
     };
     use windows::Storage::Streams::{
         DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
@@ -46,12 +49,16 @@ mod win {
     };
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
     use windows::Win32::Storage::FileSystem::{PIPE_ACCESS_INBOUND, ReadFile};
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
+    use windows::Win32::UI::Shell::{
+        ITaskbarList3, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
     };
@@ -258,6 +265,7 @@ mod win {
     pub struct SmtcBridge {
         smtc: Option<SystemMediaTransportControls>,
         token: Option<i64>,
+        seek_token: Option<i64>,
         pub rx: mpsc::Receiver<MediaKeyCommand>,
         tx: mpsc::Sender<MediaKeyCommand>,
         pub wake_flag: Arc<AtomicBool>,
@@ -271,6 +279,7 @@ mod win {
             Self {
                 smtc: None,
                 token: None,
+                seek_token: None,
                 rx,
                 tx,
                 wake_flag: Arc::new(AtomicBool::new(false)),
@@ -348,7 +357,47 @@ mod win {
             if let Ok(tok) = smtc.ButtonPressed(&handler) {
                 self.token = Some(tok);
             }
+
+            let tx_seek = self.tx.clone();
+            let wake_seek = self.wake_flag.clone();
+            let seek_handler = TypedEventHandler::new(
+                move |_sender: windows::core::Ref<SystemMediaTransportControls>,
+                      args: windows::core::Ref<PlaybackPositionChangeRequestedEventArgs>| {
+                    if let Some(ev) = args.as_ref() {
+                        if let Ok(ts) = ev.RequestedPlaybackPosition() {
+                            let secs = (ts.Duration.max(0) as f64) / 10_000_000.0;
+                            if tx_seek.send(MediaKeyCommand::Seek(secs)).is_ok() {
+                                wake_seek.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            if let Ok(stok) = smtc.PlaybackPositionChangeRequested(&seek_handler) {
+                self.seek_token = Some(stok);
+            }
+
             self.smtc = Some(smtc);
+        }
+
+        pub fn update_timeline(&mut self, pos_secs: f32, dur_secs: f32) {
+            if self.smtc.is_none() {
+                self.try_attach();
+            }
+            let Some(ref smtc) = self.smtc else { return };
+            let dur = dur_secs.max(0.0) as f64;
+            let pos = (pos_secs.max(0.0) as f64).min(dur);
+            let dur_ticks = (dur * 10_000_000.0).round() as i64;
+            let pos_ticks = (pos * 10_000_000.0).round() as i64;
+            if let Ok(props) = SystemMediaTransportControlsTimelineProperties::new() {
+                let _ = props.SetStartTime(TimeSpan { Duration: 0 });
+                let _ = props.SetMinSeekTime(TimeSpan { Duration: 0 });
+                let _ = props.SetEndTime(TimeSpan { Duration: dur_ticks });
+                let _ = props.SetMaxSeekTime(TimeSpan { Duration: dur_ticks });
+                let _ = props.SetPosition(TimeSpan { Duration: pos_ticks });
+                let _ = smtc.UpdateTimelineProperties(&props);
+            }
         }
 
         pub fn update_status(&mut self, is_loaded: bool, is_playing: bool) {
@@ -431,8 +480,89 @@ mod win {
                 if let Some(tok) = self.token.take() {
                     let _ = smtc.RemoveButtonPressed(tok);
                 }
+                if let Some(stok) = self.seek_token.take() {
+                    let _ = smtc.RemovePlaybackPositionChangeRequested(stok);
+                }
                 let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed);
                 let _ = smtc.SetIsEnabled(false);
+            }
+        }
+    }
+
+    /// Native Windows Taskbar playback progress indicator (`ITaskbarList3`).
+    pub struct TaskbarProgress {
+        taskbar: Option<ITaskbarList3>,
+        hwnd_raw: Option<isize>,
+        last_state: i32,
+        last_permille: u64,
+    }
+
+    impl TaskbarProgress {
+        pub fn new() -> Self {
+            Self {
+                taskbar: None,
+                hwnd_raw: None,
+                last_state: -1,
+                last_permille: u64::MAX,
+            }
+        }
+
+        fn ensure_init(&mut self) -> Option<(ITaskbarList3, HWND)> {
+            if self.hwnd_raw.is_none() {
+                self.hwnd_raw = crate::capture::find_app_hwnd_raw();
+            }
+            let raw = self.hwnd_raw?;
+            if self.taskbar.is_none() {
+                let tb: ITaskbarList3 =
+                    unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()? };
+                unsafe {
+                    let _ = tb.HrInit();
+                }
+                self.taskbar = Some(tb);
+            }
+            Some((self.taskbar.as_ref()?.clone(), HWND(raw as *mut c_void)))
+        }
+
+        pub fn update(&mut self, is_loaded: bool, is_playing: bool, pos_secs: f32, dur_secs: f32) {
+            let Some((tb, hwnd)) = self.ensure_init() else {
+                return;
+            };
+            let (flag, permille) = if !is_loaded || dur_secs <= 0.1 {
+                (TBPF_NOPROGRESS, 0_u64)
+            } else {
+                let ratio = (pos_secs / dur_secs).clamp(0.0, 1.0);
+                let p = (ratio * 1000.0).round() as u64;
+                if is_playing {
+                    (TBPF_NORMAL, p)
+                } else {
+                    (TBPF_PAUSED, p)
+                }
+            };
+            if self.last_state != flag.0 {
+                unsafe {
+                    let _ = tb.SetProgressState(hwnd, flag);
+                }
+                self.last_state = flag.0;
+                if flag == TBPF_NOPROGRESS {
+                    self.last_permille = u64::MAX;
+                    return;
+                }
+            }
+            if flag != TBPF_NOPROGRESS && self.last_permille != permille {
+                unsafe {
+                    let _ = tb.SetProgressValue(hwnd, permille, 1000);
+                }
+                self.last_permille = permille;
+            }
+        }
+    }
+
+    impl Drop for TaskbarProgress {
+        fn drop(&mut self) {
+            if let (Some(tb), Some(raw)) = (&self.taskbar, self.hwnd_raw) {
+                unsafe {
+                    let _ = tb.SetProgressState(HWND(raw as *mut c_void), TBPF_NOPROGRESS);
+                }
             }
         }
     }
@@ -440,8 +570,8 @@ mod win {
 
 #[cfg(target_os = "windows")]
 pub use win::{
-    SingleInstanceGuard, SmtcBridge, is_window_rect_visible, restore_and_focus_window,
-    try_acquire_single_instance,
+    SingleInstanceGuard, SmtcBridge, TaskbarProgress, is_window_rect_visible,
+    restore_and_focus_window, try_acquire_single_instance,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -487,6 +617,7 @@ mod fallback {
         }
         pub fn try_attach(&mut self) {}
         pub fn update_status(&mut self, _is_loaded: bool, _is_playing: bool) {}
+        pub fn update_timeline(&mut self, _pos_secs: f32, _dur_secs: f32) {}
         pub fn update_metadata(
             &mut self,
             _title: &str,
@@ -496,10 +627,19 @@ mod fallback {
         ) {
         }
     }
+
+    pub struct TaskbarProgress;
+
+    impl TaskbarProgress {
+        pub fn new() -> Self {
+            Self
+        }
+        pub fn update(&mut self, _is_loaded: bool, _is_playing: bool, _pos_secs: f32, _dur_secs: f32) {}
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 pub use fallback::{
-    SingleInstanceGuard, SmtcBridge, is_window_rect_visible, restore_and_focus_window,
-    try_acquire_single_instance,
+    SingleInstanceGuard, SmtcBridge, TaskbarProgress, is_window_rect_visible,
+    restore_and_focus_window, try_acquire_single_instance,
 };

@@ -14,11 +14,133 @@ use crate::fonts::FONT_MONO;
 use crate::library::{SortMode, TrackEntry, fmt_time};
 use crate::theme::Palette;
 use crate::ui::{
-    StudioKeyTone, glacial_card_bg, glacial_card_border, glacial_card_shadows,
+    StudioKeyTone, cool_shadow_base, glacial_card_bg, glacial_card_border, glacial_card_shadows,
     glacial_popover_shadows, lerp_f32, pal_darkness, recessed_bay_bg, recessed_input_shadows,
     studio_key,
 };
 use crate::{LinvernoApp, Page};
+
+/// Exact vertical inset required at horizontal offset `dx` inside a rounded rectangle of width `w`
+/// and corner radius `r` so a vertical line stays strictly inside all 4 circular corner arcs.
+#[inline]
+fn rounded_rect_corner_inset_y(dx: f32, w: f32, r: f32) -> f32 {
+    if r <= 0.0 || w <= 0.0 {
+        return 0.0;
+    }
+    let dx = dx.clamp(0.0, w);
+    if dx < r {
+        let u = r - dx;
+        r - (r * r - u * u).max(0.0).sqrt()
+    } else if dx > w - r {
+        let u = dx - (w - r);
+        r - (r * r - u * u).max(0.0).sqrt()
+    } else {
+        0.0
+    }
+}
+
+/// Renders the Library mini-transport card's full-height left-to-right glacial progress fill,
+/// strictly clipped to the card's exact inner rounded corners (`r = 7px`, matching outer
+/// `rounded(8px)` minus `1px` border) so neither the fill nor its delicate leading-edge playhead
+/// hairline ever protrudes past the rounded corners at any progress ratio from `0%` to `100%`.
+fn render_mini_transport_fill(ratio: f32, playing: bool, pal: Palette) -> impl IntoElement {
+    let ratio = ratio.clamp(0.0, 1.0);
+    canvas(
+        move |bounds, _window, _cx| bounds,
+        move |bounds, _, window, _cx| {
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if w <= 2.0 || h <= 2.0 || ratio <= 0.0005 {
+                return;
+            }
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let fill_w = (w * ratio).clamp(0.0, w);
+            if fill_w < 0.5 {
+                return;
+            }
+            let r = 7.0_f32.min(h * 0.5).min(w * 0.5);
+            let d = pal_darkness(pal);
+            let tint = if playing { pal.accent } else { pal.accent_dim };
+
+            let (top_a, bot_a) = if playing {
+                (lerp_f32(0.165, 0.225, d), lerp_f32(0.095, 0.125, d))
+            } else {
+                (lerp_f32(0.105, 0.145, d), lerp_f32(0.06, 0.075, d))
+            };
+            let fill_bg = linear_gradient(
+                180.0,
+                linear_color_stop(tint.alpha(top_a), 0.0),
+                linear_color_stop(tint.alpha(bot_a), 1.0),
+            );
+
+            // Clip a full-width rounded quad to `[ox, ox + fill_w]`: yields exact circular-arc
+            // corner clipping at BOTH left (`0..r`) and right (`w-r..w`) corners!
+            let clip_bounds = Bounds::new(point(px(ox), px(oy)), size(px(fill_w), px(h)));
+            window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
+                window.paint_quad(PaintQuad {
+                    bounds: Bounds::new(point(px(ox), px(oy)), size(px(w), px(h))),
+                    corner_radii: Corners::all(px(r)),
+                    background: fill_bg,
+                    border_widths: Edges::default(),
+                    border_color: transparent_black(),
+                    border_style: BorderStyle::Solid,
+                });
+
+                // Subtle trailing frost sheen approaching the playhead edge (strictly inside the
+                // flat `[ox + r, ox + w - r]` zone so it never intersects the rounded corners).
+                let sheen_x0 = (ox + fill_w - 38.0).max(ox + r);
+                let sheen_x1 = (ox + fill_w).min(ox + w - r);
+                if sheen_x1 > sheen_x0 + 1.0 {
+                    let sheen_a = if playing {
+                        lerp_f32(0.08, 0.115, d)
+                    } else {
+                        lerp_f32(0.045, 0.065, d)
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(sheen_x0), px(oy)),
+                            size(px(sheen_x1 - sheen_x0), px(h)),
+                        ),
+                        linear_gradient(
+                            90.0,
+                            linear_color_stop(tint.alpha(0.0), 0.0),
+                            linear_color_stop(tint.alpha(sheen_a), 1.0),
+                        ),
+                    ));
+                }
+            });
+
+            // Crisp 1.5px leading-edge playhead hairline, chord-clipped to exact circular arcs.
+            let edge_w = 1.5_f32;
+            if fill_w >= edge_w + 0.5 && fill_w <= w - 1.0 {
+                let iy = rounded_rect_corner_inset_y(fill_w - edge_w, w, r)
+                    .max(rounded_rect_corner_inset_y(fill_w, w, r))
+                    .max(0.5);
+                let line_h = h - 2.0 * iy;
+                if line_h > 2.0 {
+                    let (e_top, e_bot) = if playing {
+                        (lerp_f32(0.58, 0.72, d), lerp_f32(0.32, 0.42, d))
+                    } else {
+                        (lerp_f32(0.36, 0.46, d), lerp_f32(0.20, 0.26, d))
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(ox + fill_w - edge_w), px(oy + iy)),
+                            size(px(edge_w), px(line_h)),
+                        ),
+                        linear_gradient(
+                            180.0,
+                            linear_color_stop(tint.alpha(e_top), 0.0),
+                            linear_color_stop(tint.alpha(e_bot), 1.0),
+                        ),
+                    ));
+                }
+            }
+        },
+    )
+    .size_full()
+}
 
 fn fmt_total_duration(total_secs: f64) -> String {
     let secs = total_secs.round().max(0.0) as u64;
@@ -735,6 +857,7 @@ impl LinvernoApp {
                         h_flex()
                             .flex_shrink_0()
                             .w_full()
+                            .rounded_t(px(7.0))
                             .bg(pal.panel_alt.alpha(0.82))
                             .border_b_1()
                             .border_color(pal.line)
@@ -820,9 +943,12 @@ impl LinvernoApp {
                     StudioKeyTone::Accent
                 };
                 let play_fg = if playing { pal.amber } else { pal.accent };
+                let d = pal_darkness(pal);
+                let sh = cool_shadow_base(d);
 
                 page_v.child(
-                    v_flex()
+                    div()
+                        .relative()
                         .flex_shrink_0()
                         .w_full()
                         .bg(glacial_card_bg(pal, 0.86))
@@ -830,24 +956,20 @@ impl LinvernoApp {
                         .border_color(glacial_card_border(pal))
                         .rounded(px(8.0))
                         .shadow(glacial_card_shadows(pal))
-                        .overflow_hidden()
-                        // Subtle 2px top progress hairline
+                        // Background full-card left-to-right glacial progress fill (strictly clipped
+                        // to inner 7px rounded corners, painted beneath cover/text/controls)
                         .child(
                             div()
-                                .w_full()
-                                .h(px(2.0))
-                                .bg(pal.track_bg.alpha(0.65))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(ratio))
-                                        .bg(if playing { pal.accent } else { pal.accent_dim }),
-                                ),
+                                .absolute()
+                                .inset_0()
+                                .child(render_mini_transport_fill(ratio, playing, pal)),
                         )
+                        // Foreground layer: cover art, metadata, timecode & 3D transport keys on top
                         .child(
                             h_flex()
+                                .relative()
                                 .w_full()
-                                .h(px(46.0))
+                                .h(px(48.0))
                                 .px(px(14.0))
                                 .justify_between()
                                 .items_center()
@@ -870,14 +992,29 @@ impl LinvernoApp {
                                                 .size(px(32.0))
                                                 .flex_shrink_0()
                                                 .rounded(px(5.0))
-                                                .overflow_hidden()
                                                 .bg(pal.panel_alt)
+                                                .shadow(vec![
+                                                    BoxShadow::new(
+                                                        px(0.0),
+                                                        px(2.0),
+                                                        sh.alpha(lerp_f32(0.16, 0.48, d)),
+                                                    )
+                                                    .blur_radius(px(5.0))
+                                                    .spread_radius(px(-1.0)),
+                                                    BoxShadow::new(
+                                                        px(0.0),
+                                                        px(1.0),
+                                                        sh.alpha(lerp_f32(0.12, 0.36, d)),
+                                                    )
+                                                    .blur_radius(px(2.0)),
+                                                ])
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .child(if let Some(ref cover) = self.cover_image {
                                                     img(ImageSource::Render(cover.clone()))
                                                         .size_full()
+                                                        .rounded(px(5.0))
                                                         .object_fit(ObjectFit::Cover)
                                                         .into_any_element()
                                                 } else {
@@ -1188,5 +1325,25 @@ impl LinvernoApp {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rounded_rect_corner_inset_y;
+
+    #[test]
+    fn corner_inset_tracks_circular_arcs_symmetrically() {
+        let w = 800.0_f32;
+        let r = 7.0_f32;
+        assert!((rounded_rect_corner_inset_y(0.0, w, r) - r).abs() < 1e-4);
+        assert!((rounded_rect_corner_inset_y(w, w, r) - r).abs() < 1e-4);
+        assert_eq!(rounded_rect_corner_inset_y(r, w, r), 0.0);
+        assert_eq!(rounded_rect_corner_inset_y(w * 0.5, w, r), 0.0);
+        assert_eq!(rounded_rect_corner_inset_y(w - r, w, r), 0.0);
+        let left_mid = rounded_rect_corner_inset_y(2.0, w, r);
+        let right_mid = rounded_rect_corner_inset_y(w - 2.0, w, r);
+        assert!((left_mid - right_mid).abs() < 1e-4);
+        assert!(left_mid > 0.0 && left_mid < r);
     }
 }

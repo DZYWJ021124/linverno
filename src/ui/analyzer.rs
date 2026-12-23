@@ -23,6 +23,39 @@ use crate::ui::{
 use crate::waveform::{render_level_meter, render_waveform_canvas};
 use crate::{CoverLightbox, LinvernoApp, PlayOrder};
 
+/// Formats the `Source` line in `SIGNAL PATH DIAGNOSTICS` without duplicating sample rate
+/// when the track's `spec` label already includes it (e.g. `FLAC · 176.4 kHz · 24-bit · 2 ch`).
+fn format_signal_path_source(sp_src_codec: &str, info: Option<&SignalPathInfo>) -> String {
+    let Some(info) = info else {
+        return sp_src_codec.to_string();
+    };
+    let ch_lbl = match info.source_channels {
+        1 => "Mono".to_string(),
+        2 => "2 ch".to_string(),
+        n => format!("{n} ch"),
+    };
+    if info.source_is_dsd {
+        let tier = info.source_dsd_tier.as_deref().unwrap_or("DSD");
+        return format!(
+            "{tier} · {:.2} MHz · 1-bit · {ch_lbl}",
+            info.source_rate as f64 / 1_000_000.0
+        );
+    }
+    let sr_s = if info.source_rate % 1000 == 0 {
+        format!("{} kHz", info.source_rate / 1000)
+    } else {
+        format!("{:.1} kHz", info.source_rate as f64 / 1000.0)
+    };
+    let spec = sp_src_codec.trim();
+    if spec.is_empty() {
+        format!("{sr_s} · {ch_lbl}")
+    } else if spec.contains("kHz") || spec.contains("MHz") {
+        format!("{spec} · {ch_lbl}")
+    } else {
+        format!("{spec} · {sr_s} · {ch_lbl}")
+    }
+}
+
 /// Renders the track title with full `Pa1 Serif SC` 21px ExtraBold clarity and automatic
 /// smooth marquee scrolling ONLY when the title overflows its container width.
 fn render_title_marquee(
@@ -269,12 +302,12 @@ impl LinvernoApp {
             .appearance(false)
             .trigger(signal_path_trigger)
             .content(move |_, _, _| {
-                let row_line = |k: &'static str, v: String, accent: bool| {
+                let row_line_col = |k: &'static str, v: String, col: Hsla, bold: bool| {
                     h_flex()
                         .w_full()
                         .justify_between()
                         .items_start()
-                        .gap(px(12.0))
+                        .gap(px(14.0))
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -284,45 +317,29 @@ impl LinvernoApp {
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
                                 .font_family(FONT_MONO)
                                 .text_xs()
-                                .font_weight(if accent {
+                                .font_weight(if bold {
                                     FontWeight::BOLD
                                 } else {
                                     FontWeight::MEDIUM
                                 })
-                                .text_color(if accent { pal.accent } else { pal.text })
+                                .text_color(col)
                                 .text_right()
                                 .child(v),
                         )
                 };
-
-                let src_line = if let Some(ref info) = sp_info {
-                    let ch_lbl = match info.source_channels {
-                        1 => "Mono".to_string(),
-                        2 => "2 ch".to_string(),
-                        n => format!("{n} ch"),
-                    };
-                    if info.source_is_dsd {
-                        let tier = info.source_dsd_tier.as_deref().unwrap_or("DSD");
-                        format!(
-                            "{tier} · {:.2} MHz · 1-bit ({ch_lbl})",
-                            info.source_rate as f64 / 1_000_000.0
-                        )
-                    } else {
-                        let sr_s = if info.source_rate % 1000 == 0 {
-                            format!("{} kHz", info.source_rate / 1000)
-                        } else {
-                            format!("{:.1} kHz", info.source_rate as f64 / 1000.0)
-                        };
-                        format!("{} ({sr_s} · {ch_lbl})", sp_src_codec)
-                    }
-                } else {
-                    sp_src_codec.clone()
+                let row_line = |k: &'static str, v: String, accent: bool| {
+                    row_line_col(k, v, if accent { pal.accent } else { pal.text }, accent)
                 };
 
+                let src_line = format_signal_path_source(&sp_src_codec, sp_info.as_ref());
+
                 let mut body = v_flex()
-                    .w(px(360.0))
+                    .w(px(412.0))
                     .p(px(14.0))
                     .gap(px(7.0))
                     .bg(pal.panel)
@@ -333,6 +350,7 @@ impl LinvernoApp {
                             .w_full()
                             .justify_between()
                             .items_center()
+                            .gap(px(12.0))
                             .pb(px(5.0))
                             .border_b_1()
                             .border_color(pal.line.alpha(0.6))
@@ -346,6 +364,7 @@ impl LinvernoApp {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .font_family(FONT_MONO)
                                     .text_size(px(10.0))
                                     .text_color(pal.muted)
@@ -407,37 +426,18 @@ impl LinvernoApp {
                         .child(row_line("Resampler", rs_s, !info.resampler_active))
                         .child(row_line("Loudness Norm", sp_norm_text.clone(), false))
                         .child(row_line("Software Vol", sp_vol_text.clone(), false))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .justify_between()
-                                .items_start()
-                                .gap(px(12.0))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(pal.muted)
-                                        .child("Clipping"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_xs()
-                                        .font_weight(if sp_out_clips > 0 || sp_src_clips > 0 {
-                                            FontWeight::BOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(clip_col)
-                                        .text_right()
-                                        .child(clip_txt),
-                                ),
-                        )
+                        .child(row_line_col(
+                            "Clipping",
+                            clip_txt,
+                            clip_col,
+                            sp_out_clips > 0 || sp_src_clips > 0,
+                        ))
                         .child(row_line("Endpoint", info.device_name.clone(), false));
                     if let Some(ref note) = info.fallback_note {
                         body = body.child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .mt(px(3.0))
                                 .px(px(8.0))
                                 .py(px(5.0))
@@ -453,6 +453,8 @@ impl LinvernoApp {
                 } else {
                     body = body.child(
                         div()
+                            .w_full()
+                            .min_w(px(0.0))
                             .text_xs()
                             .text_color(pal.muted)
                             .child("Start playback to inspect the active WASAPI output stream."),
@@ -460,6 +462,8 @@ impl LinvernoApp {
                     if let Some(ref err) = sp_err_fallback {
                         body = body.child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .mt(px(3.0))
                                 .px(px(8.0))
                                 .py(px(5.0))
@@ -1542,5 +1546,47 @@ impl LinvernoApp {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SignalPathInfo, format_signal_path_source};
+
+    fn sample_info(rate: u32, ch: usize, is_dsd: bool, tier: Option<&str>) -> SignalPathInfo {
+        SignalPathInfo {
+            source_rate: rate,
+            source_channels: ch,
+            source_is_dsd: is_dsd,
+            source_dsd_tier: tier.map(str::to_string),
+            wasapi_mode: "WASAPI Exclusive (Event)".into(),
+            output_rate: rate,
+            output_format: "32-bit Int PCM".into(),
+            buffer_frames: 1764,
+            period_ms: 10.0,
+            device_name: "MOONRIVER 3".into(),
+            resampler_active: false,
+            bit_perfect_dsd: is_dsd,
+            fallback_note: None,
+        }
+    }
+
+    #[test]
+    fn signal_path_source_never_duplicates_sample_rate() {
+        let hi_res = sample_info(176_400, 2, false, None);
+        assert_eq!(
+            format_signal_path_source("FLAC · 176.4 kHz · 24-bit", Some(&hi_res)),
+            "FLAC · 176.4 kHz · 24-bit · 2 ch"
+        );
+        let no_rate = sample_info(44_100, 2, false, None);
+        assert_eq!(
+            format_signal_path_source("MP3 · 320 kbps", Some(&no_rate)),
+            "MP3 · 320 kbps · 44.1 kHz · 2 ch"
+        );
+        let dsd = sample_info(2_822_400, 2, true, Some("DSD64"));
+        assert_eq!(
+            format_signal_path_source("DSD64", Some(&dsd)),
+            "DSD64 · 2.82 MHz · 1-bit · 2 ch"
+        );
     }
 }

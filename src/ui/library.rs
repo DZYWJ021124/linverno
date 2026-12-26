@@ -1224,223 +1224,293 @@ impl LinvernoApp {
                             .child(Scrollbar::vertical(&self.lib_scroll)),
                     ),
             )
-            // Compact frosted-glass Mini Transport Strip while browsing Library
-            .when_some(self.current_track(), |page_v, cur| {
-                let dur = self.effective_duration_secs();
-                let pos = self.snap.position_secs.clamp(0.0, dur.max(0.0));
-                let ratio = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
-                let playing = self.snap.is_playing;
-                let mini_sub = if !cur.meta.artist.is_empty() {
-                    format!("{}  ·  {}", cur.meta.artist, cur.spec)
+            // Compact frosted-glass Mini Transport Strip always reserved at bottom of Library
+            // (renders a calm `— NO DISC —` standby deck when idle so the track list never jumps).
+            .child({
+                let cur = self.current_track();
+                let has_track = cur.is_some();
+                let has_library = !self.tracks.is_empty();
+                let dur = if has_track {
+                    self.effective_duration_secs()
                 } else {
-                    cur.spec.clone()
+                    0.0
+                };
+                let pos = if has_track {
+                    self.snap.position_secs.clamp(0.0, dur.max(0.0))
+                } else {
+                    0.0
+                };
+                let ratio = if has_track && dur > 0.0 {
+                    (pos / dur).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let playing = has_track && self.snap.is_playing;
+                let mini_title = cur
+                    .map(|t| t.meta.title.clone())
+                    .unwrap_or_else(|| "— NO DISC —".to_string());
+                let mini_sub = match cur {
+                    Some(t) if !t.meta.artist.is_empty() => {
+                        format!("{}  ·  {}", t.meta.artist, t.spec)
+                    }
+                    Some(t) => t.spec.clone(),
+                    None if has_library => "Select a track or press Play".to_string(),
+                    None => "Add files or open a playlist to begin".to_string(),
                 };
                 let play_tone = if playing {
                     StudioKeyTone::Amber
-                } else {
+                } else if has_track || has_library {
                     StudioKeyTone::Accent
+                } else {
+                    StudioKeyTone::Neutral
                 };
-                let play_fg = if playing { pal.amber } else { pal.accent };
+                let play_fg = if playing {
+                    pal.amber
+                } else if has_track || has_library {
+                    pal.accent
+                } else {
+                    pal.muted
+                };
                 let d = pal_darkness(pal);
                 let sh = cool_shadow_base(d);
 
-                page_v.child(
-                    div()
-                        .relative()
-                        .flex_shrink_0()
-                        .w_full()
-                        .bg(glacial_card_bg(pal, 0.86))
-                        .border_1()
-                        .border_color(glacial_card_border(pal))
-                        .rounded(px(8.0))
-                        .shadow(glacial_card_shadows(pal))
-                        // Background full-card left-to-right glacial progress fill (strictly clipped
-                        // to inner 7px rounded corners, painted beneath cover/text/controls)
-                        .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .w_full()
+                    .bg(glacial_card_bg(pal, 0.86))
+                    .border_1()
+                    .border_color(glacial_card_border(pal))
+                    .rounded(px(8.0))
+                    .shadow(glacial_card_shadows(pal))
+                    // Background full-card left-to-right glacial progress fill (strictly clipped
+                    // to inner 7px rounded corners, painted beneath cover/text/controls)
+                    .when(has_track, |card| {
+                        card.child(
                             div()
                                 .absolute()
                                 .inset_0()
                                 .child(render_mini_transport_fill(ratio, playing, pal)),
                         )
-                        // Foreground layer: cover art, metadata, timecode & 3D transport keys on top
-                        .child(
-                            h_flex()
-                                .relative()
-                                .w_full()
-                                .h(px(48.0))
-                                .px(px(14.0))
-                                .justify_between()
-                                .items_center()
-                                .gap(px(14.0))
-                                // Clickable track preview -> jumps back to Analyzer smoothly
-                                .child(
-                                    h_flex()
-                                        .id("lib-mini-now-playing")
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            win.focus(&this.focus_handle, cx);
-                                            this.switch_page(Page::Analyzer, win, cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .size(px(32.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(5.0))
-                                                .bg(pal.panel_alt)
-                                                .shadow(vec![
-                                                    BoxShadow::new(
-                                                        px(0.0),
-                                                        px(2.0),
-                                                        sh.alpha(lerp_f32(0.16, 0.48, d)),
-                                                    )
-                                                    .blur_radius(px(5.0))
-                                                    .spread_radius(px(-1.0)),
-                                                    BoxShadow::new(
-                                                        px(0.0),
-                                                        px(1.0),
-                                                        sh.alpha(lerp_f32(0.12, 0.36, d)),
-                                                    )
-                                                    .blur_radius(px(2.0)),
-                                                ])
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(if let Some(ref cover) = self.cover_image {
-                                                    img(ImageSource::Render(cover.clone()))
-                                                        .size_full()
-                                                        .rounded(px(5.0))
-                                                        .object_fit(ObjectFit::Cover)
-                                                        .into_any_element()
-                                                } else {
-                                                    Icon::new(IconName::Disc3)
-                                                        .size(px(15.0))
-                                                        .text_color(pal.accent_dim)
-                                                        .into_any_element()
-                                                }),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .gap(px(1.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.5))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(pal.text)
-                                                        .truncate()
-                                                        .child(cur.meta.title.clone()),
+                    })
+                    // Foreground layer: cover art, metadata, timecode & 3D transport keys on top
+                    .child(
+                        h_flex()
+                            .relative()
+                            .w_full()
+                            .h(px(48.0))
+                            .px(px(14.0))
+                            .justify_between()
+                            .items_center()
+                            .gap(px(14.0))
+                            // Clickable track preview -> jumps back to Analyzer smoothly
+                            .child(
+                                h_flex()
+                                    .id("lib-mini-now-playing")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        win.focus(&this.focus_handle, cx);
+                                        this.switch_page(Page::Analyzer, win, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(32.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(5.0))
+                                            .bg(pal.panel_alt)
+                                            .shadow(vec![
+                                                BoxShadow::new(
+                                                    px(0.0),
+                                                    px(2.0),
+                                                    sh.alpha(lerp_f32(0.16, 0.48, d)),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(10.5))
-                                                        .text_color(pal.muted)
-                                                        .truncate()
-                                                        .child(mini_sub),
-                                                ),
-                                        ),
-                                )
-                                // Compact transport keys + timecode
-                                .child(
-                                    h_flex()
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(
-                                            h_flex()
-                                                .gap(px(3.0))
-                                                .font_family(FONT_MONO)
-                                                .text_xs()
-                                                .child(
-                                                    div()
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(pal.accent)
-                                                        .child(fmt_time(pos)),
+                                                .blur_radius(px(5.0))
+                                                .spread_radius(px(-1.0)),
+                                                BoxShadow::new(
+                                                    px(0.0),
+                                                    px(1.0),
+                                                    sh.alpha(lerp_f32(0.12, 0.36, d)),
                                                 )
-                                                .child(div().text_color(pal.muted).child("/"))
-                                                .child(
-                                                    div()
-                                                        .text_color(pal.muted)
-                                                        .child(fmt_time(dur)),
-                                                ),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    studio_key(
-                                                        "mini-locate",
-                                                        StudioKeyTone::Neutral,
-                                                        pal,
-                                                    )
-                                                    .size(px(28.0))
-                                                    .on_click(cx.listener(|this, _, win, cx| {
+                                                .blur_radius(px(2.0)),
+                                            ])
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(if let Some(ref cover) = self.cover_image {
+                                                img(ImageSource::Render(cover.clone()))
+                                                    .size_full()
+                                                    .rounded(px(5.0))
+                                                    .object_fit(ObjectFit::Cover)
+                                                    .into_any_element()
+                                            } else {
+                                                Icon::new(IconName::Disc3)
+                                                    .size(px(15.0))
+                                                    .text_color(if has_track {
+                                                        pal.accent_dim
+                                                    } else {
+                                                        pal.muted.alpha(0.45)
+                                                    })
+                                                    .into_any_element()
+                                            }),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if has_track {
+                                                        pal.text
+                                                    } else {
+                                                        pal.muted
+                                                    })
+                                                    .truncate()
+                                                    .child(mini_title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(pal.muted)
+                                                    .truncate()
+                                                    .child(mini_sub),
+                                            ),
+                                    ),
+                            )
+                            // Compact transport keys + timecode
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        h_flex()
+                                            .gap(px(3.0))
+                                            .font_family(FONT_MONO)
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(if has_track {
+                                                        pal.accent
+                                                    } else {
+                                                        pal.muted.alpha(0.65)
+                                                    })
+                                                    .child(fmt_time(pos)),
+                                            )
+                                            .child(div().text_color(pal.muted).child("/"))
+                                            .child(
+                                                div()
+                                                    .text_color(pal.muted)
+                                                    .child(fmt_time(dur)),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                studio_key(
+                                                    "mini-locate",
+                                                    StudioKeyTone::Neutral,
+                                                    pal,
+                                                )
+                                                .size(px(28.0))
+                                                .when(!has_track, |b| b.opacity(0.45))
+                                                .when(has_track, |b| {
+                                                    b.on_click(cx.listener(|this, _, win, cx| {
                                                         this.locate_current_track(win, cx);
                                                     }))
-                                                    .child(
-                                                        Icon::new(IconName::LocateFixed)
-                                                            .size(px(12.5))
-                                                            .text_color(pal.accent),
-                                                    ),
-                                                )
+                                                })
                                                 .child(
-                                                    studio_key(
-                                                        "mini-prev",
-                                                        StudioKeyTone::Neutral,
-                                                        pal,
-                                                    )
-                                                    .size(px(28.0))
-                                                    .on_click(cx.listener(|this, _, win, cx| {
+                                                    Icon::new(IconName::LocateFixed)
+                                                        .size(px(12.5))
+                                                        .text_color(if has_track {
+                                                            pal.accent
+                                                        } else {
+                                                            pal.muted
+                                                        }),
+                                                ),
+                                            )
+                                            .child(
+                                                studio_key(
+                                                    "mini-prev",
+                                                    StudioKeyTone::Neutral,
+                                                    pal,
+                                                )
+                                                .size(px(28.0))
+                                                .when(!has_library, |b| b.opacity(0.45))
+                                                .when(has_library, |b| {
+                                                    b.on_click(cx.listener(|this, _, win, cx| {
                                                         this.step_track(-1, win, cx);
                                                     }))
+                                                })
+                                                .child(
+                                                    Icon::new(IconName::SkipBack)
+                                                        .size(px(12.0))
+                                                        .text_color(if has_library {
+                                                            pal.text
+                                                        } else {
+                                                            pal.muted
+                                                        }),
+                                                ),
+                                            )
+                                            .child(
+                                                studio_key("mini-play", play_tone, pal)
+                                                    .h(px(28.0))
+                                                    .w(px(36.0))
+                                                    .when(!has_track && !has_library, |b| {
+                                                        b.opacity(0.45)
+                                                    })
+                                                    .when(has_track || has_library, |b| {
+                                                        b.on_click(cx.listener(
+                                                            |this, _, win, cx| {
+                                                                this.toggle_play(win, cx);
+                                                            },
+                                                        ))
+                                                    })
                                                     .child(
-                                                        Icon::new(IconName::SkipBack)
-                                                            .size(px(12.0))
-                                                            .text_color(pal.text),
+                                                        Icon::new(if playing {
+                                                            IconName::Pause
+                                                        } else {
+                                                            IconName::Play
+                                                        })
+                                                        .size(px(12.5))
+                                                        .text_color(play_fg),
                                                     ),
+                                            )
+                                            .child(
+                                                studio_key(
+                                                    "mini-next",
+                                                    StudioKeyTone::Neutral,
+                                                    pal,
                                                 )
-                                                .child(
-                                                    studio_key("mini-play", play_tone, pal)
-                                                        .h(px(28.0))
-                                                        .w(px(36.0))
-                                                        .on_click(cx.listener(|this, _, win, cx| {
-                                                            this.toggle_play(win, cx);
-                                                        }))
-                                                        .child(
-                                                            Icon::new(if playing {
-                                                                IconName::Pause
-                                                            } else {
-                                                                IconName::Play
-                                                            })
-                                                            .size(px(12.5))
-                                                            .text_color(play_fg),
-                                                        ),
-                                                )
-                                                .child(
-                                                    studio_key(
-                                                        "mini-next",
-                                                        StudioKeyTone::Neutral,
-                                                        pal,
-                                                    )
-                                                    .size(px(28.0))
-                                                    .on_click(cx.listener(|this, _, win, cx| {
+                                                .size(px(28.0))
+                                                .when(!has_library, |b| b.opacity(0.45))
+                                                .when(has_library, |b| {
+                                                    b.on_click(cx.listener(|this, _, win, cx| {
                                                         this.step_track(1, win, cx);
                                                     }))
-                                                    .child(
-                                                        Icon::new(IconName::SkipForward)
-                                                            .size(px(12.0))
-                                                            .text_color(pal.text),
-                                                    ),
+                                                })
+                                                .child(
+                                                    Icon::new(IconName::SkipForward)
+                                                        .size(px(12.0))
+                                                        .text_color(if has_library {
+                                                            pal.text
+                                                        } else {
+                                                            pal.muted
+                                                        }),
                                                 ),
-                                        ),
-                                ),
-                        ),
-                )
+                                            ),
+                                    ),
+                            ),
+                    )
             })
     }
 

@@ -246,6 +246,7 @@ pub(crate) struct LinvernoApp {
     pub(crate) up_next: VecDeque<usize>,
     pub(crate) clear_confirm_until: Option<Instant>,
     pub(crate) track_info_seq: Option<usize>,
+    pub(crate) settings_submenu: Option<usize>,
 
     // Interactive waveform hover/scrub + spectrum/stereo hover probe + overflowing long-title marquee
     pub(crate) wave_hover_ratio: Option<f32>,
@@ -491,6 +492,7 @@ impl LinvernoApp {
             up_next: VecDeque::new(),
             clear_confirm_until: None,
             track_info_seq: None,
+            settings_submenu: None,
             wave_hover_ratio: None,
             wave_scrubbing: false,
             spec_hover_pos: None,

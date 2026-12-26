@@ -479,7 +479,7 @@ impl Render for LinvernoApp {
                                                         )
                                                 };
                                                 v_flex()
-                                                    .w(px(270.0))
+                                                    .w(px(306.0))
                                                     .p(px(12.0))
                                                     .gap(px(5.0))
                                                     .bg(pal.panel)
@@ -504,6 +504,8 @@ impl Render for LinvernoApp {
                                                     .child(row("1 / 2", "Analyzer / Library"))
                                                     .child(row("CTRL + F", "Search Library"))
                                                     .child(row("CTRL + L", "Locate Playing Track"))
+                                                    .child(row("CTRL + SHIFT + O", "New Library from Playlist"))
+                                                    .child(row("CTRL + S", "Export Library as Playlist"))
                                                     .child(row("I", "Track Information"))
                                                     .child(row("T", "Toggle Dark / Light"))
                                                     .child(row("R", "Cycle Spectrum Range"))

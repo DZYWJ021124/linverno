@@ -4,7 +4,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::slider::SliderState;
 use gpui_kit::base::{Slider as BaseSlider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -350,6 +349,38 @@ fn render_volume_slider(
         )
 }
 
+const SETTINGS_CHROME_H: f32 = 12.0; // p(5px) top+bottom + border_1() top+bottom
+const SETTINGS_L1_ROW_H: f32 = 30.0;
+const SETTINGS_L2_ROW_H: f32 = 28.0;
+const SETTINGS_SEP_H: f32 = 9.0; // 1px divider + 4px top/bottom margin
+const SETTINGS_L1_H: f32 =
+    SETTINGS_CHROME_H + 9.0 * SETTINGS_L1_ROW_H + 2.0 * SETTINGS_SEP_H; // 300.0 px
+
+const SETTINGS_ROW_Y: [f32; 9] = [
+    0.0,   // 0: Output Device
+    30.0,  // 1: WASAPI Mode
+    60.0,  // 2: DSD Output
+    99.0,  // 3: Analyzer View       (after separator 1)
+    129.0, // 4: Spectrum Range
+    159.0, // 5: Refresh Rate
+    189.0, // 6: Loudness Norm
+    219.0, // 7: A/V Sync Offset
+    258.0, // 8: Library & Playlists (after separator 2)
+];
+
+#[inline]
+fn settings_sub_raw_height(rows: usize, seps: usize) -> f32 {
+    SETTINGS_CHROME_H + rows as f32 * SETTINGS_L2_ROW_H + seps as f32 * SETTINGS_SEP_H
+}
+
+/// Clamps a Level-2 Settings submenu's top offset so its top stays >= 0 and its bottom edge
+/// NEVER extends below the Level-1 Settings menu's bottom edge (`level1_h`).
+#[inline]
+fn clamp_submenu_top(row_y: f32, sub_h: f32, level1_h: f32) -> f32 {
+    let clamped_h = sub_h.min(level1_h);
+    row_y.clamp(0.0, (level1_h - clamped_h).max(0.0))
+}
+
 impl LinvernoApp {
     pub(crate) fn render_title_bar(
         &self,
@@ -358,15 +389,35 @@ impl LinvernoApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let e_menu = cx.entity().clone();
+        let e_menu_close = e_menu.clone();
         let is_max = window.is_maximized();
+        let d_menu = pal_darkness(pal);
 
-        // Read all Settings menu state lazily inside `.dropdown_menu` so every closed frame costs 0 allocations!
-        let settings_menu = Button::new("btn-settings")
-            .ghost()
-            .xsmall()
-            .icon(Icon::new(IconName::SlidersHorizontal))
-            .label("Settings")
-            .dropdown_menu(move |menu, window, cx| {
+        // Clamped two-pane Settings popover: all Level-2 flyouts stay strictly within Level-1's
+        // vertical bounds (bottom-flushed when near the bottom, never overhanging below Level-1),
+        // and all state is read lazily inside `.content(...)` so closed frames cost 0 allocations!
+        let settings_menu = Popover::new("settings-menu-pop")
+            .anchor(Anchor::BottomLeft)
+            .offset(px(4.0))
+            .appearance(false)
+            .on_open_change(move |is_open, _, app| {
+                if !*is_open {
+                    e_menu_close.update(app, |t, cx| {
+                        if t.settings_submenu.is_some() {
+                            t.settings_submenu = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .trigger(
+                Button::new("btn-settings")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::SlidersHorizontal))
+                    .label("Settings"),
+            )
+            .content(move |_, _, pop_cx| {
                 let (
                     live_devices,
                     selected_dev_id,
@@ -380,8 +431,10 @@ impl LinvernoApp {
                     norm_target_lufs,
                     av_sync_offset_ms,
                     norm_menu_val,
+                    has_tracks,
+                    active_sub,
                 ) = {
-                    let s = e_menu.read(cx);
+                    let s = e_menu.read(pop_cx);
                     let norm_val = if !s.norm_on {
                         "OFF".to_string()
                     } else if s.snap.norm_source.has_gain() {
@@ -406,8 +459,11 @@ impl LinvernoApp {
                         s.norm_target_lufs,
                         s.av_sync_offset_ms,
                         norm_val,
+                        !s.tracks.is_empty(),
+                        s.settings_submenu,
                     )
                 };
+
                 let av_sync_summary = if av_sync_offset_ms == 0 {
                     "0 ms".to_string()
                 } else {
@@ -418,327 +474,569 @@ impl LinvernoApp {
                     .and_then(|id| live_devices.iter().find(|d| d.id == id))
                     .map(|d| d.name.as_str())
                     .unwrap_or("Default");
-                let cur_dev_short = if cur_dev_label.chars().count() > 16 {
-                    let s: String = cur_dev_label.chars().take(15).collect();
+                let cur_dev_short = if cur_dev_label.chars().count() > 15 {
+                    let s: String = cur_dev_label.chars().take(14).collect();
                     format!("{s}…")
                 } else {
                     cur_dev_label.to_string()
                 };
-
-                let e_dev = e_menu.clone();
-                let sel_id = selected_dev_id.clone();
-                let e_wasapi = e_menu.clone();
-                let e_dsd = e_menu.clone();
-                let e_view = e_menu.clone();
-                let e_range = e_menu.clone();
-                let e_fps = e_menu.clone();
-                let e_rg = e_menu.clone();
-                let e_sync = e_menu.clone();
-                let e_imp = e_menu.clone();
-
                 let fps_summary = if fps_cap == 0 {
                     "MAX".to_string()
                 } else {
                     format!("{fps_cap} FPS")
                 };
 
-                menu.min_w(px(236.0))
-                    .submenu(
-                        format!("Output Device   ·   {cur_dev_short}"),
-                        window,
-                        cx,
-                        move |mut sub, _, _| {
-                            let e_def = e_dev.clone();
-                            sub = sub.item(
-                                PopupMenuItem::new("System Default")
-                                    .checked(sel_id.is_none())
-                                    .on_click(move |_, _, app| {
-                                        e_def.update(app, |t, cx| {
-                                            t.selected_device_id = None;
-                                            t.engine.select_device(None);
+                let hover_bg = mix_col(pal.panel, pal.accent, lerp_f32(0.08, 0.14, d_menu));
+                let active_bg = mix_col(pal.panel, pal.accent, lerp_f32(0.13, 0.20, d_menu));
+                let card_border = pal.line.alpha(lerp_f32(0.95, 0.85, d_menu));
+                let sep_line = move || {
+                    div()
+                        .w_full()
+                        .my(px(4.0))
+                        .h(px(1.0))
+                        .flex_shrink_0()
+                        .bg(pal.line.alpha(0.65))
+                };
+
+                let categories: [(usize, &'static str, Option<String>); 9] = [
+                    (0, "Output Device", Some(cur_dev_short)),
+                    (
+                        1,
+                        "WASAPI Mode",
+                        Some(if exclusive { "Exclusive" } else { "Shared" }.to_string()),
+                    ),
+                    (2, "DSD Output", Some(dsd_mode.as_str().to_string())),
+                    (
+                        3,
+                        "Analyzer View",
+                        Some(analyzer_view.short_label().to_string()),
+                    ),
+                    (
+                        4,
+                        "Spectrum Range",
+                        Some(format!("{} dB", db_floor as i32)),
+                    ),
+                    (5, "Refresh Rate", Some(fps_summary)),
+                    (6, "Loudness Norm", Some(norm_menu_val)),
+                    (7, "A/V Sync Offset", Some(av_sync_summary)),
+                    (8, "Library & Playlists", None),
+                ];
+
+                let mut l1 = v_flex()
+                    .id("settings-l1-card")
+                    .w(px(252.0))
+                    .h(px(SETTINGS_L1_H))
+                    .flex_shrink_0()
+                    .p(px(5.0))
+                    .bg(pal.panel)
+                    .border_1()
+                    .border_color(card_border)
+                    .rounded(px(8.0))
+                    .shadow(glacial_popover_shadows(pal))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+                for (idx, title, summary) in categories {
+                    if idx == 3 || idx == 8 {
+                        l1 = l1.child(sep_line());
+                    }
+                    let is_active = active_sub == Some(idx);
+                    let e_hov = e_menu.clone();
+                    let e_clk = e_menu.clone();
+                    l1 = l1.child(
+                        h_flex()
+                            .id(("settings-cat", idx))
+                            .w_full()
+                            .h(px(SETTINGS_L1_ROW_H))
+                            .flex_shrink_0()
+                            .px(px(9.0))
+                            .rounded(px(5.0))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .when(is_active, |r| r.bg(active_bg))
+                            .hover(move |s| s.bg(if is_active { active_bg } else { hover_bg }))
+                            .on_hover(pop_cx.listener(move |_, hovered: &bool, _, cx| {
+                                if *hovered && e_hov.read(cx).settings_submenu != Some(idx) {
+                                    e_hov.update(cx, |t, cx| {
+                                        t.settings_submenu = Some(idx);
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(pop_cx.listener(move |_, _, _, cx| {
+                                if e_clk.read(cx).settings_submenu != Some(idx) {
+                                    e_clk.update(cx, |t, cx| {
+                                        t.settings_submenu = Some(idx);
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(if is_active {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_active { pal.accent } else { pal.text })
+                                            .child(title),
+                                    )
+                                    .when_some(summary, |row, val| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(pal.muted.alpha(0.75))
+                                                .child("·"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_size(px(12.0))
+                                                .text_color(if is_active {
+                                                    pal.accent
+                                                } else {
+                                                    pal.muted
+                                                })
+                                                .child(val),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .size(px(12.0))
+                                    .flex_shrink_0()
+                                    .text_color(if is_active { pal.accent } else { pal.muted }),
+                            ),
+                    );
+                }
+
+                // Helper for Level-2 rows with consistent 28px height, left check slot, and optional shortcut hint
+                let sub_row = |id_key: (&'static str, usize),
+                               label: String,
+                               shortcut: Option<&'static str>,
+                               checked: bool,
+                               enabled: bool| {
+                    h_flex()
+                        .id(id_key)
+                        .w_full()
+                        .h(px(SETTINGS_L2_ROW_H))
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .when(enabled, |r| {
+                            r.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                        })
+                        .when(!enabled, |r| r.opacity(0.42))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .w(px(14.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(checked, |c| {
+                                            c.child(
+                                                Icon::new(IconName::Check)
+                                                    .size(px(12.5))
+                                                    .text_color(pal.accent),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(if checked {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if checked { pal.accent } else { pal.text })
+                                        .child(label),
+                                ),
+                        )
+                        .when_some(shortcut, |r, sc| {
+                            r.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .text_color(pal.muted)
+                                    .child(sc),
+                            )
+                        })
+                };
+
+                let sub_panel: Option<AnyElement> = active_sub.map(|sub_idx| {
+                    let (rows, seps, min_w, mut body) = match sub_idx {
+                        0 => {
+                            let mut b = v_flex().w_full();
+                            let e_def = e_menu.clone();
+                            b = b.child(
+                                sub_row(
+                                    ("set-dev", 0),
+                                    "System Default".to_string(),
+                                    None,
+                                    selected_dev_id.is_none(),
+                                    true,
+                                )
+                                .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                    e_def.update(cx, |t, cx| {
+                                        t.selected_device_id = None;
+                                        t.engine.select_device(None);
+                                        t.settings_submenu = None;
+                                        t.persist_settings();
+                                        cx.notify();
+                                    });
+                                    state.dismiss(win, cx);
+                                })),
+                            );
+                            for (di, dev) in live_devices.iter().enumerate() {
+                                let e_i = e_menu.clone();
+                                let id_c = dev.id.clone();
+                                let checked = selected_dev_id.as_deref() == Some(dev.id.as_str());
+                                b = b.child(
+                                    sub_row(
+                                        ("set-dev", di + 1),
+                                        dev.name.clone(),
+                                        None,
+                                        checked,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        let id_val = id_c.clone();
+                                        e_i.update(cx, |t, cx| {
+                                            t.selected_device_id = Some(id_val.clone());
+                                            t.engine.select_device(Some(id_val));
+                                            t.settings_submenu = None;
                                             t.persist_settings();
                                             cx.notify();
                                         });
-                                    }),
-                            );
-                            for dev in &live_devices {
-                                let e_i = e_dev.clone();
-                                let id_c = dev.id.clone();
-                                let checked = sel_id.as_deref() == Some(dev.id.as_str());
-                                sub = sub.item(
-                                    PopupMenuItem::new(dev.name.clone())
-                                        .checked(checked)
-                                        .on_click(move |_, _, app| {
-                                            let id_val = id_c.clone();
-                                            e_i.update(app, |t, cx| {
-                                                t.selected_device_id = Some(id_val.clone());
-                                                t.engine.select_device(Some(id_val));
-                                                t.persist_settings();
-                                                cx.notify();
-                                            });
-                                        }),
+                                        state.dismiss(win, cx);
+                                    })),
                                 );
                             }
-                            let e_ref = e_dev.clone();
-                            sub.separator().item(
-                                PopupMenuItem::new("Refresh Devices").on_click(move |_, _, app| {
-                                    e_ref.update(app, |t, cx| {
+                            let e_ref = e_menu.clone();
+                            b = b.child(sep_line()).child(
+                                sub_row(
+                                    ("set-dev-ref", 0),
+                                    "Refresh Devices".to_string(),
+                                    None,
+                                    false,
+                                    true,
+                                )
+                                .on_click(pop_cx.listener(move |_, _, _, cx| {
+                                    e_ref.update(cx, |t, cx| {
                                         t.engine.refresh_devices();
                                         cx.notify();
                                     });
-                                }),
-                            )
-                        },
-                    )
-                    .submenu(
-                        format!(
-                            "WASAPI Mode   ·   {}",
-                            if exclusive { "Exclusive" } else { "Shared" }
-                        ),
-                        window,
-                        cx,
-                        move |sub, _, _| {
-                            let e1 = e_wasapi.clone();
-                            let e2 = e_wasapi.clone();
-                            sub.item(
-                                PopupMenuItem::new("Shared")
-                                    .checked(!exclusive)
-                                    .on_click(move |_, _, app| {
-                                        e1.update(app, |t, cx| {
+                                    cx.notify();
+                                })),
+                            );
+                            (2 + live_devices.len(), 1, 240.0_f32, b)
+                        }
+                        1 => {
+                            let e1 = e_menu.clone();
+                            let e2 = e_menu.clone();
+                            let b = v_flex()
+                                .w_full()
+                                .child(
+                                    sub_row(
+                                        ("set-wasapi", 0),
+                                        "Shared".to_string(),
+                                        None,
+                                        !exclusive,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        e1.update(cx, |t, cx| {
                                             t.exclusive = false;
                                             t.engine.set_exclusive(false);
+                                            t.settings_submenu = None;
                                             t.persist_settings();
                                             cx.notify();
                                         });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("Exclusive (Bit-Exact)")
-                                    .checked(exclusive)
-                                    .on_click(move |_, _, app| {
-                                        e2.update(app, |t, cx| {
+                                        state.dismiss(win, cx);
+                                    })),
+                                )
+                                .child(
+                                    sub_row(
+                                        ("set-wasapi", 1),
+                                        "Exclusive (Bit-Exact)".to_string(),
+                                        None,
+                                        exclusive,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        e2.update(cx, |t, cx| {
                                             t.exclusive = true;
                                             t.engine.set_exclusive(true);
+                                            t.settings_submenu = None;
                                             t.persist_settings();
                                             cx.notify();
                                         });
-                                    }),
-                            )
-                        },
-                    )
-                    .submenu(
-                        format!("DSD Output   ·   {}", dsd_mode.as_str()),
-                        window,
-                        cx,
-                        move |sub, _, _| {
-                            let ed1 = e_dsd.clone();
-                            let ed2 = e_dsd.clone();
-                            let ed3 = e_dsd.clone();
-                            sub.item(
-                                PopupMenuItem::new("DoP (DSD over PCM · Exclusive)")
-                                    .checked(dsd_mode == DsdMode::Dop)
-                                    .on_click(move |_, _, app| {
-                                        ed1.update(app, |t, cx| {
-                                            t.dsd_mode = DsdMode::Dop;
-                                            t.engine.set_dsd_mode(DsdMode::Dop);
+                                        state.dismiss(win, cx);
+                                    })),
+                                );
+                            (2, 0, 200.0_f32, b)
+                        }
+                        2 => {
+                            let mut b = v_flex().w_full();
+                            for (i, (lbl, mode)) in [
+                                ("DoP (DSD over PCM · Exclusive)", DsdMode::Dop),
+                                ("Native DSD (Direct · Exclusive)", DsdMode::Native),
+                                ("PCM (Software Decode)", DsdMode::Pcm),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let ed = e_menu.clone();
+                                b = b.child(
+                                    sub_row(
+                                        ("set-dsd", i),
+                                        lbl.to_string(),
+                                        None,
+                                        dsd_mode == mode,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        ed.update(cx, |t, cx| {
+                                            t.dsd_mode = mode;
+                                            t.engine.set_dsd_mode(mode);
+                                            t.settings_submenu = None;
                                             t.persist_settings();
                                             cx.notify();
                                         });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("Native DSD (Direct · Exclusive)")
-                                    .checked(dsd_mode == DsdMode::Native)
-                                    .on_click(move |_, _, app| {
-                                        ed2.update(app, |t, cx| {
-                                            t.dsd_mode = DsdMode::Native;
-                                            t.engine.set_dsd_mode(DsdMode::Native);
-                                            t.persist_settings();
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("PCM (Software Decode)")
-                                    .checked(dsd_mode == DsdMode::Pcm)
-                                    .on_click(move |_, _, app| {
-                                        ed3.update(app, |t, cx| {
-                                            t.dsd_mode = DsdMode::Pcm;
-                                            t.engine.set_dsd_mode(DsdMode::Pcm);
-                                            t.persist_settings();
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                        },
-                    )
-                    .separator()
-                    .submenu(
-                        format!("Analyzer View   ·   {}", analyzer_view.short_label()),
-                        window,
-                        cx,
-                        move |mut sub, _, _| {
-                            for &mode in &AnalyzerViewMode::ALL {
-                                let ev = e_view.clone();
-                                sub = sub.item(
-                                    PopupMenuItem::new(mode.label())
-                                        .checked(analyzer_view == mode)
-                                        .on_click(move |_, win, app| {
-                                            ev.update(app, |t, cx| {
-                                                t.set_analyzer_view(mode, win, cx);
-                                            });
-                                        }),
+                                        state.dismiss(win, cx);
+                                    })),
                                 );
                             }
-                            sub
-                        },
-                    )
-                    .submenu(
-                        format!("Spectrum Range   ·   {} dB", db_floor as i32),
-                        window,
-                        cx,
-                        move |mut sub, _, _| {
-                            for (lbl, val) in [
+                            (3, 0, 250.0_f32, b)
+                        }
+                        3 => {
+                            let mut b = v_flex().w_full();
+                            for (i, &mode) in AnalyzerViewMode::ALL.iter().enumerate() {
+                                let ev = e_menu.clone();
+                                b = b.child(
+                                    sub_row(
+                                        ("set-view", i),
+                                        mode.label().to_string(),
+                                        None,
+                                        analyzer_view == mode,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        ev.update(cx, |t, cx| {
+                                            t.settings_submenu = None;
+                                            t.set_analyzer_view(mode, win, cx);
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
+                                );
+                            }
+                            (AnalyzerViewMode::ALL.len(), 0, 210.0_f32, b)
+                        }
+                        4 => {
+                            let mut b = v_flex().w_full();
+                            for (i, (lbl, val)) in [
                                 ("-60 dB", -60.0_f32),
                                 ("-72 dB", -72.0_f32),
                                 ("-96 dB", -96.0_f32),
-                            ] {
-                                let er = e_range.clone();
-                                sub = sub.item(
-                                    PopupMenuItem::new(lbl)
-                                        .checked((db_floor - val).abs() < 0.5)
-                                        .on_click(move |_, win, app| {
-                                            er.update(app, |t, cx| {
-                                                t.spectrum.set_db_floor(val);
-                                                t.stereo.set_db_floor(val);
-                                                t.persist_settings();
-                                                t.ensure_raf(win, cx);
-                                                cx.notify();
-                                            });
-                                        }),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let er = e_menu.clone();
+                                b = b.child(
+                                    sub_row(
+                                        ("set-range", i),
+                                        lbl.to_string(),
+                                        None,
+                                        (db_floor - val).abs() < 0.5,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        er.update(cx, |t, cx| {
+                                            t.spectrum.set_db_floor(val);
+                                            t.stereo.set_db_floor(val);
+                                            t.settings_submenu = None;
+                                            t.persist_settings();
+                                            t.ensure_raf(win, cx);
+                                            cx.notify();
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
                                 );
                             }
-                            sub
-                        },
-                    )
-                    .submenu(
-                        format!("Refresh Rate   ·   {fps_summary}"),
-                        window,
-                        cx,
-                        move |mut sub, _, _| {
-                            for (lbl, val) in [
+                            (3, 0, 128.0_f32, b)
+                        }
+                        5 => {
+                            let mut b = v_flex().w_full();
+                            for (i, (lbl, val)) in [
                                 ("30 FPS", 30_u32),
                                 ("60 FPS", 60_u32),
                                 ("90 FPS", 90_u32),
                                 ("120 FPS", 120_u32),
                                 ("MAX (Monitor)", 0_u32),
-                            ] {
-                                let ef = e_fps.clone();
-                                sub = sub.item(
-                                    PopupMenuItem::new(lbl)
-                                        .checked(fps_cap == val)
-                                        .on_click(move |_, _, app| {
-                                            ef.update(app, |t, cx| {
-                                                t.fps_cap = val;
-                                                t.fps_budget_ms = 0.0;
-                                                t.persist_settings();
-                                                cx.notify();
-                                            });
-                                        }),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let ef = e_menu.clone();
+                                b = b.child(
+                                    sub_row(
+                                        ("set-fps", i),
+                                        lbl.to_string(),
+                                        None,
+                                        fps_cap == val,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        ef.update(cx, |t, cx| {
+                                            t.fps_cap = val;
+                                            t.fps_budget_ms = 0.0;
+                                            t.settings_submenu = None;
+                                            t.persist_settings();
+                                            cx.notify();
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
                                 );
                             }
-                            sub
-                        },
-                    )
-                    .submenu(
-                        format!("Loudness Norm   ·   {norm_menu_val}"),
-                        window,
-                        cx,
-                        move |mut sub, _, _| {
-                            let e_off = e_rg.clone();
-                            sub = sub
-                                .item(
-                                    PopupMenuItem::new("OFF")
-                                        .checked(!norm_on)
-                                        .on_click(move |_, win, app| {
-                                            e_off.update(app, |t, cx| {
-                                                t.norm_on = false;
-                                                let (g, p) = t.current_track_rg();
-                                                t.engine.set_norm_gain(g, p, false);
-                                                t.persist_settings();
-                                                t.ensure_raf(win, cx);
-                                                cx.notify();
-                                            });
-                                        }),
+                            (5, 0, 168.0_f32, b)
+                        }
+                        6 => {
+                            let e_off = e_menu.clone();
+                            let e_trk = e_menu.clone();
+                            let e_alb = e_menu.clone();
+                            let mut b = v_flex()
+                                .w_full()
+                                .child(
+                                    sub_row(
+                                        ("set-rg", 0),
+                                        "OFF".to_string(),
+                                        None,
+                                        !norm_on,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        e_off.update(cx, |t, cx| {
+                                            t.norm_on = false;
+                                            let (g, p) = t.current_track_rg();
+                                            t.engine.set_norm_gain(g, p, false);
+                                            t.settings_submenu = None;
+                                            t.persist_settings();
+                                            t.ensure_raf(win, cx);
+                                            cx.notify();
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
                                 )
-                                .separator();
-                            for (lbl, lufs) in [
+                                .child(sep_line());
+                            for (i, (lbl, lufs)) in [
                                 ("-18 LUFS (ReplayGain 2.0 · Dynamic)", -18.0_f64),
                                 ("-16 LUFS (Apple Music · Balanced)", -16.0_f64),
                                 ("-14 LUFS (Streaming · Louder)", -14.0_f64),
-                            ] {
-                                let er = e_rg.clone();
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let er = e_menu.clone();
                                 let checked = norm_on && (norm_target_lufs - lufs).abs() < 0.5;
-                                sub = sub.item(
-                                    PopupMenuItem::new(lbl)
-                                        .checked(checked)
-                                        .on_click(move |_, win, app| {
-                                            er.update(app, |t, cx| {
+                                b = b.child(
+                                    sub_row(("set-rg", i + 1), lbl.to_string(), None, checked, true)
+                                        .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                            er.update(cx, |t, cx| {
                                                 t.norm_on = true;
                                                 t.norm_target_lufs = lufs;
                                                 let (g, p) = t.current_track_rg();
                                                 t.engine.set_norm_target_lufs(lufs);
                                                 t.engine.set_norm_gain(g, p, true);
+                                                t.settings_submenu = None;
                                                 t.persist_settings();
                                                 t.ensure_raf(win, cx);
                                                 cx.notify();
                                             });
-                                        }),
+                                            state.dismiss(win, cx);
+                                        })),
                                 );
                             }
-                            let e_trk = e_rg.clone();
-                            let e_alb = e_rg.clone();
-                            sub.separator()
-                                .item(
-                                    PopupMenuItem::new("ReplayGain: Track Mode")
-                                        .checked(!norm_album_mode)
-                                        .on_click(move |_, win, app| {
-                                            e_trk.update(app, |t, cx| {
-                                                t.norm_album_mode = false;
-                                                let (g, p) = t.current_track_rg();
-                                                t.engine.set_norm_gain(g, p, t.norm_on);
-                                                t.preloaded_for_seq = None;
-                                                t.engine.clear_preload();
-                                                t.persist_settings();
-                                                t.ensure_raf(win, cx);
-                                                cx.notify();
-                                            });
-                                        }),
+                            b = b
+                                .child(sep_line())
+                                .child(
+                                    sub_row(
+                                        ("set-rg", 4),
+                                        "ReplayGain: Track Mode".to_string(),
+                                        None,
+                                        !norm_album_mode,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        e_trk.update(cx, |t, cx| {
+                                            t.norm_album_mode = false;
+                                            let (g, p) = t.current_track_rg();
+                                            t.engine.set_norm_gain(g, p, t.norm_on);
+                                            t.preloaded_for_seq = None;
+                                            t.engine.clear_preload();
+                                            t.settings_submenu = None;
+                                            t.persist_settings();
+                                            t.ensure_raf(win, cx);
+                                            cx.notify();
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
                                 )
-                                .item(
-                                    PopupMenuItem::new("ReplayGain: Album Mode")
-                                        .checked(norm_album_mode)
-                                        .on_click(move |_, win, app| {
-                                            e_alb.update(app, |t, cx| {
-                                                t.norm_album_mode = true;
-                                                let (g, p) = t.current_track_rg();
-                                                t.engine.set_norm_gain(g, p, t.norm_on);
-                                                t.preloaded_for_seq = None;
-                                                t.engine.clear_preload();
-                                                t.persist_settings();
-                                                t.ensure_raf(win, cx);
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                        },
-                    )
-                    .submenu(
-                        format!("A/V Sync Offset   ·   {av_sync_summary}"),
-                        window,
-                        cx,
-                        move |mut sub, _, _| {
-                            for (lbl, ms) in [
+                                .child(
+                                    sub_row(
+                                        ("set-rg", 5),
+                                        "ReplayGain: Album Mode".to_string(),
+                                        None,
+                                        norm_album_mode,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        e_alb.update(cx, |t, cx| {
+                                            t.norm_album_mode = true;
+                                            let (g, p) = t.current_track_rg();
+                                            t.engine.set_norm_gain(g, p, t.norm_on);
+                                            t.preloaded_for_seq = None;
+                                            t.engine.clear_preload();
+                                            t.settings_submenu = None;
+                                            t.persist_settings();
+                                            t.ensure_raf(win, cx);
+                                            cx.notify();
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
+                                );
+                            (6, 2, 276.0_f32, b)
+                        }
+                        7 => {
+                            let mut b = v_flex().w_full();
+                            for (i, (lbl, ms)) in [
                                 ("-50 ms (Lead)", -50_i32),
                                 ("-25 ms", -25_i32),
                                 ("0 ms (Wired DAC · Exact)", 0_i32),
@@ -746,68 +1044,51 @@ impl LinvernoApp {
                                 ("+100 ms (Bluetooth aptX)", 100_i32),
                                 ("+150 ms (Bluetooth AAC/LDAC)", 150_i32),
                                 ("+200 ms (Bluetooth SBC)", 200_i32),
-                            ] {
-                                let es = e_sync.clone();
-                                sub = sub.item(
-                                    PopupMenuItem::new(lbl)
-                                        .checked(av_sync_offset_ms == ms)
-                                        .on_click(move |_, win, app| {
-                                            es.update(app, |t, cx| {
-                                                t.av_sync_offset_ms = ms;
-                                                t.engine.set_av_sync_offset_ms(ms);
-                                                t.persist_settings();
-                                                t.ensure_raf(win, cx);
-                                                cx.notify();
-                                            });
-                                        }),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let es = e_menu.clone();
+                                b = b.child(
+                                    sub_row(
+                                        ("set-sync", i),
+                                        lbl.to_string(),
+                                        None,
+                                        av_sync_offset_ms == ms,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        es.update(cx, |t, cx| {
+                                            t.av_sync_offset_ms = ms;
+                                            t.engine.set_av_sync_offset_ms(ms);
+                                            t.settings_submenu = None;
+                                            t.persist_settings();
+                                            t.ensure_raf(win, cx);
+                                            cx.notify();
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
                                 );
                             }
-                            sub
-                        },
-                    )
-                    .separator()
-                    .submenu("Library & Playlists", window, cx, move |sub, _, app| {
-                        let has_tracks = !e_imp.read(app).tracks.is_empty();
-                        let ef = e_imp.clone();
-                        let ed = e_imp.clone();
-                        let el = e_imp.clone();
-                        let ei = e_imp.clone();
-                        let ex = e_imp.clone();
-                        sub.item(
-                            PopupMenuItem::new("Add Files / Playlist / CUE…").on_click(
-                                move |_, win, app| {
-                                    ef.update(app, |t, cx| t.open_add_files_dialog(win, cx));
-                                },
-                            ),
-                        )
-                        .item(
-                            PopupMenuItem::new("Add Folder…").on_click(move |_, win, app| {
-                                ed.update(app, |t, cx| t.open_add_folder_dialog(win, cx));
-                            }),
-                        )
-                        .separator()
-                        .item(
-                            PopupMenuItem::new("New Library from Playlist…   (Ctrl+Shift+O)")
-                                .on_click(move |_, win, app| {
-                                    el.update(app, |t, cx| {
-                                        t.open_load_playlist_as_library_dialog(win, cx);
-                                    });
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new("Import Playlist (Append)…").on_click(
-                                move |_, win, app| {
-                                    ei.update(app, |t, cx| {
-                                        t.open_import_playlist_dialog(win, cx);
-                                    });
-                                },
-                            ),
-                        )
-                        .item(
-                            PopupMenuItem::new("Export Library as Playlist…   (Ctrl+S)")
-                                .disabled(!has_tracks)
-                                .on_click(move |_, win, app| {
-                                    ex.update(app, |t, cx| {
+                            (7, 0, 248.0_f32, b)
+                        }
+                        _ => {
+                            let ef = e_menu.clone();
+                            let ed = e_menu.clone();
+                            let el = e_menu.clone();
+                            let ei = e_menu.clone();
+                            let ex = e_menu.clone();
+                            let export_row = sub_row(
+                                ("set-lib", 4),
+                                "Export Library as Playlist…".to_string(),
+                                Some("Ctrl+S"),
+                                false,
+                                has_tracks,
+                            );
+                            let export_row = if has_tracks {
+                                export_row.on_click(pop_cx.listener(move |state, _, win, cx| {
+                                    ex.update(cx, |t, cx| {
+                                        t.settings_submenu = None;
                                         t.open_export_playlist_dialog(
                                             PlaylistExportScope::FullLibrary,
                                             None,
@@ -815,9 +1096,124 @@ impl LinvernoApp {
                                             cx,
                                         );
                                     });
-                                }),
+                                    state.dismiss(win, cx);
+                                }))
+                            } else {
+                                export_row
+                            };
+                            let b = v_flex()
+                                .w_full()
+                                .child(
+                                    sub_row(
+                                        ("set-lib", 0),
+                                        "Add Files / Playlist / CUE…".to_string(),
+                                        None,
+                                        false,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        ef.update(cx, |t, cx| {
+                                            t.settings_submenu = None;
+                                            t.open_add_files_dialog(win, cx);
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
+                                )
+                                .child(
+                                    sub_row(
+                                        ("set-lib", 1),
+                                        "Add Folder…".to_string(),
+                                        None,
+                                        false,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        ed.update(cx, |t, cx| {
+                                            t.settings_submenu = None;
+                                            t.open_add_folder_dialog(win, cx);
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
+                                )
+                                .child(sep_line())
+                                .child(
+                                    sub_row(
+                                        ("set-lib", 2),
+                                        "New Library from Playlist…".to_string(),
+                                        Some("Ctrl+Shift+O"),
+                                        false,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        el.update(cx, |t, cx| {
+                                            t.settings_submenu = None;
+                                            t.open_load_playlist_as_library_dialog(win, cx);
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
+                                )
+                                .child(
+                                    sub_row(
+                                        ("set-lib", 3),
+                                        "Import Playlist (Append)…".to_string(),
+                                        None,
+                                        false,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        ei.update(cx, |t, cx| {
+                                            t.settings_submenu = None;
+                                            t.open_import_playlist_dialog(win, cx);
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
+                                )
+                                .child(export_row);
+                            (5, 1, 296.0_f32, b)
+                        }
+                    };
+
+                    let raw_h = settings_sub_raw_height(rows, seps);
+                    let clamped_h = raw_h.min(SETTINGS_L1_H);
+                    let row_y = SETTINGS_ROW_Y[sub_idx.min(SETTINGS_ROW_Y.len() - 1)];
+                    let sub_top = clamp_submenu_top(row_y, clamped_h, SETTINGS_L1_H);
+                    let needs_scroll = raw_h > SETTINGS_L1_H;
+
+                    if needs_scroll {
+                        body = body.max_h(px(SETTINGS_L1_H - SETTINGS_CHROME_H));
+                    }
+
+                    div()
+                        .pl(px(5.0))
+                        .pt(px(sub_top))
+                        .child(
+                            v_flex()
+                                .id("settings-l2-card")
+                                .min_w(px(min_w))
+                                .max_w(px(340.0))
+                                .p(px(5.0))
+                                .bg(pal.panel)
+                                .border_1()
+                                .border_color(card_border)
+                                .rounded(px(8.0))
+                                .shadow(glacial_popover_shadows(pal))
+                                .when(needs_scroll, |el| {
+                                    el.max_h(px(SETTINGS_L1_H)).overflow_y_scroll()
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(body),
                         )
-                    })
+                        .into_any_element()
+                });
+
+                h_flex()
+                    .items_start()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        pop_cx.listener(|state, _, win, cx| state.dismiss(win, cx)),
+                    )
+                    .child(l1)
+                    .when_some(sub_panel, |row, panel| row.child(panel))
             });
 
         let win_btn = |id: &'static str,
@@ -1109,12 +1505,50 @@ impl LinvernoApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{APP_ICO_BYTES, extract_ico_png_bytes};
+    use super::{
+        APP_ICO_BYTES, SETTINGS_L1_H, SETTINGS_L1_ROW_H, SETTINGS_ROW_Y, clamp_submenu_top,
+        extract_ico_png_bytes, settings_sub_raw_height,
+    };
 
     #[test]
     fn extracts_embedded_256px_png_from_app_ico() {
         let png = extract_ico_png_bytes(APP_ICO_BYTES).expect("app.ico must contain 256px PNG");
         let img = image::load_from_memory(png).expect("valid PNG");
         assert_eq!((img.width(), img.height()), (256, 256));
+    }
+
+    #[test]
+    fn settings_submenus_never_exceed_level1_bottom_and_stay_horizontally_reachable() {
+        // (category_idx, rows, separators) for all 9 Settings submenus (plus many-device case)
+        let specs: &[(usize, usize, usize)] = &[
+            (0, 2, 1),  // Output Device (0 extra devices)
+            (0, 6, 1),  // Output Device (4 devices)
+            (0, 16, 1), // Output Device (14 devices -> clamped + scrollable)
+            (1, 2, 0),  // WASAPI Mode
+            (2, 3, 0),  // DSD Output
+            (3, 2, 0),  // Analyzer View
+            (4, 3, 0),  // Spectrum Range
+            (5, 5, 0),  // Refresh Rate
+            (6, 6, 2),  // Loudness Norm
+            (7, 7, 0),  // A/V Sync Offset
+            (8, 5, 1),  // Library & Playlists
+        ];
+        for &(idx, rows, seps) in specs {
+            let row_y = SETTINGS_ROW_Y[idx];
+            let clamped_h = settings_sub_raw_height(rows, seps).min(SETTINGS_L1_H);
+            let top = clamp_submenu_top(row_y, clamped_h, SETTINGS_L1_H);
+            let bottom = top + clamped_h;
+            assert!(top >= 0.0, "cat {idx} top negative: {top}");
+            assert!(
+                bottom <= SETTINGS_L1_H + 1e-4,
+                "cat {idx} bottom {bottom} exceeded L1 bottom {SETTINGS_L1_H}"
+            );
+            // Moving mouse horizontally from the center of the hovered L1 row lands inside L2!
+            let row_mid = row_y + SETTINGS_L1_ROW_H * 0.5;
+            assert!(
+                row_mid >= top && row_mid <= bottom,
+                "cat {idx} row center {row_mid} outside L2 [{top}, {bottom}]"
+            );
+        }
     }
 }

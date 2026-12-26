@@ -19,7 +19,7 @@ use crate::theme::Palette;
 use crate::ui::{
     StudioKeyTone, StudioPopoverTrigger, cool_shadow_base, glacial_card_bg, glacial_card_border,
     glacial_card_shadows, glacial_card_top_color, glacial_popover_shadows, lerp_f32, mix_col,
-    pal_darkness, recessed_bay_bg, recessed_bay_shadows, studio_key,
+    pal_darkness, recessed_bay_bg, recessed_bay_shadows, sliding_tab_thumb_style, studio_key,
 };
 use crate::waveform::{render_level_meter, render_waveform_canvas};
 use crate::{CoverLightbox, LinvernoApp, PlayOrder};
@@ -1049,40 +1049,32 @@ impl LinvernoApp {
                                 .child(lbl),
                         )
                 };
-                let view_pill = |id: &'static str, mode: AnalyzerViewMode| {
-                    let active = view_mode == mode;
-                    let active_bg = mix_col(pal.panel, pal.accent, lerp_f32(0.16, 0.24, d));
-                    let hover_bg = mix_col(pal.panel, pal.accent, lerp_f32(0.08, 0.14, d));
+                const VIEW_W: f32 = 56.0;
+                const VIEW_H: f32 = 21.0;
+                const VIEW_GAP: f32 = 3.0;
+                const VIEW_PAD: f32 = 3.0;
+                let view_slide = self.view_slide_pos.clamp(0.0, 1.0);
+                let (view_thumb_bg, view_thumb_shadows) = sliding_tab_thumb_style(pal);
+                let view_thumb_left = VIEW_PAD + view_slide * (VIEW_W + VIEW_GAP);
+
+                let view_tab_label = |id: &'static str, mode: AnalyzerViewMode, weight: f32| {
+                    let fg = mix_col(pal.muted, pal.accent, weight);
+                    let hover_fg = mix_col(pal.text, pal.accent, weight);
                     div()
                         .id(id)
-                        .cursor_pointer()
-                        .px(px(9.0))
-                        .h(px(19.0))
-                        .rounded(px(4.0))
+                        .w(px(VIEW_W))
+                        .h(px(VIEW_H))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .font_family(FONT_MONO)
-                        .text_size(px(9.5))
-                        .font_weight(if active {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active { pal.accent } else { pal.muted })
-                        .when(active, |el| {
-                            el.bg(active_bg)
-                                .border_1()
-                                .border_color(pal.accent.alpha(lerp_f32(0.42, 0.48, d)))
-                        })
-                        .hover(move |s| {
-                            if active {
-                                s
-                            } else {
-                                s.bg(hover_bg).text_color(pal.text)
-                            }
-                        })
+                        .cursor_pointer()
+                        .rounded(px(4.5))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .hover(move |s| s.text_color(hover_fg))
                         .on_click(cx.listener(move |this, _, win, cx| {
+                            win.focus(&this.focus_handle, cx);
                             this.set_analyzer_view(mode, win, cx);
                         }))
                         .child(mode.short_label())
@@ -1168,12 +1160,12 @@ impl LinvernoApp {
                     .px(px(8.0))
                     .pt(px(6.0))
                     .pb(px(8.0))
-                    .gap(px(2.0))
-                    // Slim instrument header strip (mode label + band legend + SPEC/SPLIT toggle)
+                    .gap(px(3.0))
+                    // Slim instrument header strip (mode label + band legend + 3D SPEC/SPLIT sliding switcher)
                     .child(
                         h_flex()
                             .w_full()
-                            .h(px(23.0))
+                            .h(px(28.0))
                             .px(px(4.0))
                             .justify_between()
                             .items_center()
@@ -1201,15 +1193,41 @@ impl LinvernoApp {
                                     }),
                             )
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .p(px(2.0))
-                                    .rounded(px(5.5))
+                                div()
+                                    .relative()
+                                    .p(px(VIEW_PAD))
+                                    .rounded(px(7.0))
                                     .bg(recessed_bay_bg(pal))
                                     .shadow(recessed_bay_shadows(pal))
-                                    .child(view_pill("view-mode-spec", AnalyzerViewMode::Spectrum))
-                                    .child(view_pill("view-mode-split", AnalyzerViewMode::Split)),
+                                    // Smoothly sliding raised frost-cyan 3D thumb (matching ANALYZER / LIBRARY)
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(VIEW_PAD))
+                                            .left(px(view_thumb_left))
+                                            .w(px(VIEW_W))
+                                            .h(px(VIEW_H))
+                                            .rounded(px(4.5))
+                                            .bg(view_thumb_bg)
+                                            .shadow(view_thumb_shadows),
+                                    )
+                                    // Interactive equal-width labels with crossfading colors
+                                    .child(
+                                        h_flex()
+                                            .relative()
+                                            .items_center()
+                                            .gap(px(VIEW_GAP))
+                                            .child(view_tab_label(
+                                                "view-mode-spec",
+                                                AnalyzerViewMode::Spectrum,
+                                                1.0 - view_slide,
+                                            ))
+                                            .child(view_tab_label(
+                                                "view-mode-split",
+                                                AnalyzerViewMode::Split,
+                                                view_slide,
+                                            )),
+                                    ),
                             ),
                     )
                     // Main visualization body
@@ -1263,7 +1281,7 @@ impl LinvernoApp {
                         card.child(
                             div()
                                 .absolute()
-                                .top(px(34.0))
+                                .top(px(39.0))
                                 .left_0()
                                 .right_0()
                                 .flex()

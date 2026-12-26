@@ -35,6 +35,7 @@ impl LinvernoApp {
             && (self.snap.is_playing || self.title_hovered);
         self.theme_anim.is_some()
             || self.tab_anim_active
+            || self.view_anim_active
             || self.snap.applied_gen < self.engine.pending_gen()
             || self.snap.is_playing
             || self.snap.rms > 1e-6
@@ -273,6 +274,19 @@ impl LinvernoApp {
             if raw >= 1.0 {
                 self.tab_slide_pos = self.tab_anim_to;
                 self.tab_anim_active = false;
+            }
+        }
+        if self.view_anim_active {
+            const VIEW_SLIDE_SECS: f32 = 0.24;
+            tab_anim_stepped = true;
+            self.view_anim_elapsed += dt;
+            let raw = (self.view_anim_elapsed / VIEW_SLIDE_SECS).clamp(0.0, 1.0);
+            let eased = ease_out_quart(raw);
+            self.view_slide_pos =
+                self.view_anim_from + (self.view_anim_to - self.view_anim_from) * eased;
+            if raw >= 1.0 {
+                self.view_slide_pos = self.view_anim_to;
+                self.view_anim_active = false;
             }
         }
 

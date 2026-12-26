@@ -195,6 +195,11 @@ pub(crate) struct LinvernoApp {
     tab_anim_to: f32,
     tab_anim_elapsed: f32,
     tab_anim_active: bool,
+    pub(crate) view_slide_pos: f32, // 0.0 = Spec, 1.0 = Split
+    view_anim_from: f32,
+    view_anim_to: f32,
+    view_anim_elapsed: f32,
+    view_anim_active: bool,
     raf_running: bool,
     last_frame: Instant,
     pub(crate) fps_budget_ms: f32,
@@ -390,6 +395,10 @@ impl LinvernoApp {
         let restore_pos = settings.last_pos_secs.max(0.0);
 
         let now = Instant::now();
+        let initial_view_pos = match analyzer_view {
+            AnalyzerViewMode::Spectrum => 0.0_f32,
+            AnalyzerViewMode::Split => 1.0_f32,
+        };
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             engine,
@@ -457,6 +466,11 @@ impl LinvernoApp {
             tab_anim_to: 0.0,
             tab_anim_elapsed: 0.0,
             tab_anim_active: false,
+            view_slide_pos: initial_view_pos,
+            view_anim_from: initial_view_pos,
+            view_anim_to: initial_view_pos,
+            view_anim_elapsed: 0.0,
+            view_anim_active: false,
             raf_running: false,
             last_frame: now,
             fps_budget_ms: 0.0,
@@ -765,7 +779,20 @@ impl LinvernoApp {
         if self.analyzer_view == mode {
             return;
         }
+        let target_pos = match mode {
+            AnalyzerViewMode::Spectrum => 0.0_f32,
+            AnalyzerViewMode::Split => 1.0_f32,
+        };
         self.analyzer_view = mode;
+        if (self.view_slide_pos - target_pos).abs() > 1e-4 {
+            self.view_anim_from = self.view_slide_pos;
+            self.view_anim_to = target_pos;
+            self.view_anim_elapsed = 0.0;
+            self.view_anim_active = true;
+        } else {
+            self.view_slide_pos = target_pos;
+            self.view_anim_active = false;
+        }
         if !mode.shows_stereo() {
             self.stereo_hover_pos = None;
         } else {

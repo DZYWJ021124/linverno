@@ -223,7 +223,7 @@ impl LinvernoApp {
                 self.snap.rms_r,
                 self.snap.clipped,
             );
-            if self.analyzer_view.shows_stereo() {
+            if self.analyzer_view.shows_stereo() || self.view_anim_active {
                 self.stereo.step(
                     dt,
                     self.snap.is_playing,
@@ -277,7 +277,7 @@ impl LinvernoApp {
             }
         }
         if self.view_anim_active {
-            const VIEW_SLIDE_SECS: f32 = 0.24;
+            const VIEW_SLIDE_SECS: f32 = 0.26;
             tab_anim_stepped = true;
             self.view_anim_elapsed += dt;
             let raw = (self.view_anim_elapsed / VIEW_SLIDE_SECS).clamp(0.0, 1.0);
@@ -287,6 +287,7 @@ impl LinvernoApp {
             if raw >= 1.0 {
                 self.view_slide_pos = self.view_anim_to;
                 self.view_anim_active = false;
+                self.sync_stereo_active();
             }
         }
 
@@ -551,6 +552,7 @@ impl Render for LinvernoApp {
                                 }
                             } else if self.spectrum.settled
                                 && (!self.analyzer_view.shows_stereo() || self.stereo.settled)
+                                && !self.view_anim_active
                             {
                                 "IDLE · 0 FPS".to_string()
                             } else {

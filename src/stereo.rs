@@ -33,7 +33,7 @@ pub enum AnalyzerViewMode {
 }
 
 impl AnalyzerViewMode {
-    pub const ALL: [Self; 2] = [Self::Spectrum, Self::Split];
+    pub const ALL: [Self; 2] = [Self::Split, Self::Spectrum];
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {

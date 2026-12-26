@@ -195,11 +195,11 @@ pub(crate) struct LinvernoApp {
     tab_anim_to: f32,
     tab_anim_elapsed: f32,
     tab_anim_active: bool,
-    pub(crate) view_slide_pos: f32, // 0.0 = Spec, 1.0 = Split
+    pub(crate) view_slide_pos: f32, // 0.0 = Split (left), 1.0 = Spec (right)
     view_anim_from: f32,
     view_anim_to: f32,
     view_anim_elapsed: f32,
-    view_anim_active: bool,
+    pub(crate) view_anim_active: bool,
     raf_running: bool,
     last_frame: Instant,
     pub(crate) fps_budget_ms: f32,
@@ -396,8 +396,8 @@ impl LinvernoApp {
 
         let now = Instant::now();
         let initial_view_pos = match analyzer_view {
-            AnalyzerViewMode::Spectrum => 0.0_f32,
-            AnalyzerViewMode::Split => 1.0_f32,
+            AnalyzerViewMode::Split => 0.0_f32,
+            AnalyzerViewMode::Spectrum => 1.0_f32,
         };
         let mut app = Self {
             focus_handle: cx.focus_handle(),
@@ -766,7 +766,9 @@ impl LinvernoApp {
 
     pub(crate) fn sync_stereo_active(&self) {
         self.engine.set_stereo_active(
-            !self.was_hidden && self.page == Page::Analyzer && self.analyzer_view.shows_stereo(),
+            !self.was_hidden
+                && self.page == Page::Analyzer
+                && (self.analyzer_view.shows_stereo() || self.view_anim_active),
         );
     }
 
@@ -780,8 +782,8 @@ impl LinvernoApp {
             return;
         }
         let target_pos = match mode {
-            AnalyzerViewMode::Spectrum => 0.0_f32,
-            AnalyzerViewMode::Split => 1.0_f32,
+            AnalyzerViewMode::Split => 0.0_f32,
+            AnalyzerViewMode::Spectrum => 1.0_f32,
         };
         self.analyzer_view = mode;
         if (self.view_slide_pos - target_pos).abs() > 1e-4 {

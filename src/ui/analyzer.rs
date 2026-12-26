@@ -1053,7 +1053,15 @@ impl LinvernoApp {
                 const VIEW_H: f32 = 21.0;
                 const VIEW_GAP: f32 = 3.0;
                 const VIEW_PAD: f32 = 3.0;
+                // 0.0 = SPLIT (left, stereo field open), 1.0 = SPEC (right, stereo field stowed)
                 let view_slide = self.view_slide_pos.clamp(0.0, 1.0);
+                let stereo_reveal = (1.0 - view_slide).clamp(0.0, 1.0);
+                let show_stereo_layer = stereo_reveal > 0.002;
+                let stereo_hover = if self.view_anim_active {
+                    None
+                } else {
+                    self.stereo_hover_pos
+                };
                 let (view_thumb_bg, view_thumb_shadows) = sliding_tab_thumb_style(pal);
                 let view_thumb_left = VIEW_PAD + view_slide * (VIEW_W + VIEW_GAP);
 
@@ -1104,8 +1112,10 @@ impl LinvernoApp {
 
                 let stereo_pane_side = div()
                     .id("stereo-pane-side")
+                    .absolute()
+                    .top_0()
+                    .left_0()
                     .w(px(right_col_w))
-                    .flex_shrink_0()
                     .h_full()
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         if !*hovered && this.stereo_hover_pos.is_some() {
@@ -1119,16 +1129,19 @@ impl LinvernoApp {
                     }))
                     .child(render_stereo_canvas(
                         stereo_snapshot.clone(),
-                        self.stereo_hover_pos,
+                        stereo_hover,
                         StereoLayout::SideColumn,
                         pal,
                     ));
 
+                let bottom_slide_x = card_w * (1.0 - stereo_reveal);
                 let stereo_pane_bottom = div()
                     .id("stereo-pane-bottom")
+                    .absolute()
+                    .top_0()
+                    .left(px(bottom_slide_x))
                     .w_full()
                     .h(px(bottom_strip_h))
-                    .flex_shrink_0()
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         if !*hovered && this.stereo_hover_pos.is_some() {
                             this.stereo_hover_pos = None;
@@ -1141,7 +1154,7 @@ impl LinvernoApp {
                     }))
                     .child(render_stereo_canvas(
                         stereo_snapshot,
-                        self.stereo_hover_pos,
+                        stereo_hover,
                         StereoLayout::BottomStrip,
                         pal,
                     ));
@@ -1161,7 +1174,7 @@ impl LinvernoApp {
                     .pt(px(6.0))
                     .pb(px(8.0))
                     .gap(px(3.0))
-                    // Slim instrument header strip (mode label + band legend + 3D SPEC/SPLIT sliding switcher)
+                    // Slim instrument header strip (mode label + band legend + 3D SPLIT/SPEC sliding switcher)
                     .child(
                         h_flex()
                             .w_full()
@@ -1181,11 +1194,12 @@ impl LinvernoApp {
                                             .text_color(pal.muted)
                                             .child(mode_heading),
                                     )
-                                    .when(view_mode.shows_stereo(), |row| {
+                                    .when(show_stereo_layer, |row| {
                                         row.child(
                                             h_flex()
                                                 .items_center()
                                                 .gap(px(8.0))
+                                                .opacity(stereo_reveal)
                                                 .child(band_dot(pal.amber, "LOW"))
                                                 .child(band_dot(pal.accent, "MID"))
                                                 .child(band_dot(high_dot_col, "HIGH")),
@@ -1211,70 +1225,109 @@ impl LinvernoApp {
                                             .bg(view_thumb_bg)
                                             .shadow(view_thumb_shadows),
                                     )
-                                    // Interactive equal-width labels with crossfading colors
+                                    // SPLIT (left) pushes field in from right; SPEC (right) sweeps field out right
                                     .child(
                                         h_flex()
                                             .relative()
                                             .items_center()
                                             .gap(px(VIEW_GAP))
                                             .child(view_tab_label(
-                                                "view-mode-spec",
-                                                AnalyzerViewMode::Spectrum,
+                                                "view-mode-split",
+                                                AnalyzerViewMode::Split,
                                                 1.0 - view_slide,
                                             ))
                                             .child(view_tab_label(
-                                                "view-mode-split",
-                                                AnalyzerViewMode::Split,
+                                                "view-mode-spec",
+                                                AnalyzerViewMode::Spectrum,
                                                 view_slide,
                                             )),
                                     ),
                             ),
                     )
-                    // Main visualization body
+                    // Main visualization body with right-edge slide-in / slide-out spatial field drawer
                     .child(
                         div()
                             .flex_1()
                             .min_h(px(0.0))
                             .w_full()
+                            .overflow_hidden()
                             .flex()
-                            .child(match view_mode {
-                                AnalyzerViewMode::Spectrum => spec_pane.into_any_element(),
-                                AnalyzerViewMode::Split if split_stacked => v_flex()
+                            .child(if !show_stereo_layer {
+                                spec_pane.into_any_element()
+                            } else if split_stacked {
+                                let vis_h = (bottom_strip_h * stereo_reveal).max(0.0);
+                                let div_h = if stereo_reveal >= 0.999 {
+                                    1.0
+                                } else {
+                                    stereo_reveal
+                                };
+                                v_flex()
                                     .flex_1()
                                     .min_h(px(0.0))
                                     .w_full()
+                                    .overflow_hidden()
                                     .child(spec_pane)
                                     .child(
                                         div()
-                                            .h(px(1.0))
+                                            .h(px(div_h))
+                                            .flex_shrink_0()
                                             .w_full()
                                             .px(px(8.0))
+                                            .opacity(stereo_reveal)
                                             .child(
                                                 div()
                                                     .size_full()
                                                     .bg(pal.line.alpha(lerp_f32(0.70, 0.55, d))),
                                             ),
                                     )
-                                    .child(stereo_pane_bottom)
-                                    .into_any_element(),
-                                AnalyzerViewMode::Split => h_flex()
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .h(px(vis_h))
+                                            .flex_shrink_0()
+                                            .overflow_hidden()
+                                            .opacity(stereo_reveal.powf(0.55))
+                                            .child(stereo_pane_bottom),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                let vis_w = (right_col_w * stereo_reveal).max(0.0);
+                                let div_w = if stereo_reveal >= 0.999 {
+                                    1.0
+                                } else {
+                                    stereo_reveal
+                                };
+                                h_flex()
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .h_full()
+                                    .overflow_hidden()
                                     .child(spec_pane)
                                     .child(
                                         div()
-                                            .w(px(1.0))
+                                            .w(px(div_w))
+                                            .flex_shrink_0()
                                             .h_full()
                                             .py(px(8.0))
+                                            .opacity(stereo_reveal)
                                             .child(
                                                 div()
                                                     .size_full()
                                                     .bg(pal.line.alpha(lerp_f32(0.70, 0.55, d))),
                                             ),
                                     )
-                                    .child(stereo_pane_side)
-                                    .into_any_element(),
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(vis_w))
+                                            .flex_shrink_0()
+                                            .h_full()
+                                            .overflow_hidden()
+                                            .opacity(stereo_reveal.powf(0.55))
+                                            .child(stereo_pane_side),
+                                    )
+                                    .into_any_element()
                             }),
                     )
                     .when(self.snap.device_lost, |card| {

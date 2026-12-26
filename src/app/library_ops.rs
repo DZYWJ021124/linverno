@@ -5,9 +5,13 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
-use crate::library::{SortMode, TrackEntry, collect_track_metas};
+use crate::library::{
+    PlaylistExportScope, SortMode, TrackEntry, collect_track_metas, load_playlist_tracks,
+    write_playlist_file,
+};
+use crate::tags::TrackMeta;
 
-use super::LinvernoApp;
+use super::{LinvernoApp, Page};
 
 impl LinvernoApp {
     pub(super) fn start_async_availability_check(&self, cx: &mut Context<Self>) {
@@ -93,22 +97,7 @@ impl LinvernoApp {
         self.sync_smtc();
     }
 
-    pub(crate) fn filtered_sorted_tracks(&self) -> Vec<&TrackEntry> {
-        let q = self.search_query.trim().to_lowercase();
-        let mut list: Vec<&TrackEntry> = self
-            .tracks
-            .iter()
-            .filter(|t| {
-                if q.is_empty() {
-                    return true;
-                }
-                t.title_lc.contains(&q)
-                    || t.artist_lc.contains(&q)
-                    || t.album_lc.contains(&q)
-                    || t.spec_lc.contains(&q)
-            })
-            .collect();
-
+    fn sort_track_refs(&self, list: &mut Vec<&TrackEntry>) {
         match self.sort_mode {
             SortMode::Import => list.sort_by_key(|t| t.seq),
             SortMode::TitleAsc => list.sort_by(|a, b| a.title_lc.cmp(&b.title_lc)),
@@ -142,6 +131,31 @@ impl LinvernoApp {
                     .then_with(|| a.title_lc.cmp(&b.title_lc))
             }),
         }
+    }
+
+    pub(crate) fn filtered_sorted_tracks(&self) -> Vec<&TrackEntry> {
+        let q = self.search_query.trim().to_lowercase();
+        let mut list: Vec<&TrackEntry> = self
+            .tracks
+            .iter()
+            .filter(|t| {
+                if q.is_empty() {
+                    return true;
+                }
+                t.title_lc.contains(&q)
+                    || t.artist_lc.contains(&q)
+                    || t.album_lc.contains(&q)
+                    || t.spec_lc.contains(&q)
+            })
+            .collect();
+
+        self.sort_track_refs(&mut list);
+        list
+    }
+
+    fn all_sorted_tracks(&self) -> Vec<&TrackEntry> {
+        let mut list: Vec<&TrackEntry> = self.tracks.iter().collect();
+        self.sort_track_refs(&mut list);
         list
     }
 
@@ -240,10 +254,10 @@ impl LinvernoApp {
                             "Audio & Playlists",
                             &[
                                 "flac", "wav", "mp3", "m4a", "alac", "aac", "ogg", "aiff", "aif",
-                                "dsf", "dff", "m3u", "m3u8", "cue",
+                                "dsf", "dff", "m3u", "m3u8", "pls", "cue",
                             ],
                         )
-                        .add_filter("Playlists & CUE", &["m3u", "m3u8", "cue"]);
+                        .add_filter("Playlists & CUE", &["m3u8", "m3u", "pls", "cue"]);
                     if let Some(dir) = start_dir {
                         if dir.exists() {
                             dlg = dlg.set_directory(dir);
@@ -286,6 +300,294 @@ impl LinvernoApp {
                     let _ = win_handle.update(app, |_, window, app| {
                         let _ = weak.update(app, |this, cx| {
                             this.import_paths_async(vec![folder], false, false, window, cx);
+                        });
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Creates/replaces the current Library strictly from a standard playlist file
+    /// (`.m3u8`, `.m3u`, `.pls`, or `.cue`), preserving the playlist's exact track order.
+    pub(crate) fn open_load_playlist_as_library_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start_dir = self.last_dir.clone();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |weak, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut dlg = rfd::FileDialog::new()
+                        .set_title("New Library from Standard Playlist")
+                        .add_filter(
+                            "Standard Playlists (*.m3u8, *.m3u, *.pls, *.cue)",
+                            &["m3u8", "m3u", "pls", "cue"],
+                        );
+                    if let Some(dir) = start_dir {
+                        if dir.exists() {
+                            dlg = dlg.set_directory(dir);
+                        }
+                    }
+                    dlg.pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let _ = cx.update(|app| {
+                    let _ = win_handle.update(app, |_, window, app| {
+                        let _ = weak.update(app, |this, cx| {
+                            this.load_playlist_as_library_async(path, window, cx);
+                        });
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn load_playlist_as_library_async(
+        &mut self,
+        playlist_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(parent) = playlist_path.parent() {
+            self.last_dir = Some(parent.to_path_buf());
+            self.persist_settings();
+        }
+        let file_label = playlist_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("playlist")
+            .to_string();
+        self.status_hint = Some(format!("Loading {file_label}…"));
+        cx.notify();
+
+        let win_handle = window.window_handle();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { load_playlist_tracks(&playlist_path) })
+                .await;
+            let _ = cx.update(|app| {
+                let _ = win_handle.update(app, |_, window, app| {
+                    let _ = weak.update(app, |this, cx| {
+                        if result.metas.is_empty() {
+                            this.status_hint = Some(if result.missing_count > 0 {
+                                format!("No reachable files in {file_label} ({} missing)", result.missing_count)
+                            } else {
+                                format!("No playable tracks found in {file_label}")
+                            });
+                            cx.notify();
+                            return;
+                        }
+
+                        // Replace current library cleanly while preserving playlist track order.
+                        this.clear_current_track_state(window, cx);
+                        this.tracks.clear();
+                        this.next_seq = 0;
+                        this.up_next.clear();
+                        this.clear_confirm_until = None;
+                        this.track_info_seq = None;
+                        this.preloaded_for_seq = None;
+                        this.engine.clear_preload();
+
+                        for meta in result.metas {
+                            let seq = this.next_seq;
+                            this.tracks.push(TrackEntry::new(seq, meta));
+                            this.next_seq += 1;
+                        }
+
+                        this.sort_mode = SortMode::Import;
+                        if !this.search_query.is_empty() {
+                            this.search_query.clear();
+                            this.search_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                        }
+                        this.mark_library_dirty();
+                        this.ensure_visible_cache();
+
+                        if let Some(first) = this.tracks.first() {
+                            this.select_single(first.seq);
+                            this.lib_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        } else {
+                            this.selected_seq = None;
+                            this.selected_seqs.clear();
+                            this.selection_anchor = None;
+                        }
+
+                        let loaded = this.tracks.len();
+                        this.status_hint = Some(if result.missing_count > 0 {
+                            format!("Loaded {loaded} tracks · {} missing", result.missing_count)
+                        } else {
+                            format!("Loaded {loaded} tracks · {file_label}")
+                        });
+                        this.persist_library();
+                        this.persist_settings();
+                        if this.page != Page::Library {
+                            this.switch_page(Page::Library, window, cx);
+                        }
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    });
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Picks one or more standard playlist files and appends their tracks to the existing Library.
+    pub(crate) fn open_import_playlist_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start_dir = self.last_dir.clone();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |weak, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut dlg = rfd::FileDialog::new()
+                        .set_title("Import Playlist into Library")
+                        .add_filter(
+                            "Standard Playlists (*.m3u8, *.m3u, *.pls, *.cue)",
+                            &["m3u8", "m3u", "pls", "cue"],
+                        );
+                    if let Some(dir) = start_dir {
+                        if dir.exists() {
+                            dlg = dlg.set_directory(dir);
+                        }
+                    }
+                    dlg.pick_files().unwrap_or_default()
+                })
+                .await;
+            if !picked.is_empty() {
+                let _ = cx.update(|app| {
+                    let _ = win_handle.update(app, |_, window, app| {
+                        let _ = weak.update(app, |this, cx| {
+                            this.import_paths_async(picked, true, false, window, cx);
+                        });
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Exports tracks from the Library (full library, filtered search view, or selection) to a
+    /// standard playlist file (`.m3u8`, `.m3u`, or `.pls`).
+    pub(crate) fn open_export_playlist_dialog(
+        &mut self,
+        scope: PlaylistExportScope,
+        explicit_seqs: Option<Vec<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let metas: Vec<TrackMeta> = match scope {
+            PlaylistExportScope::FullLibrary => self
+                .all_sorted_tracks()
+                .into_iter()
+                .map(|t| t.meta.clone())
+                .collect(),
+            PlaylistExportScope::VisibleFiltered => {
+                self.ensure_visible_cache();
+                self.visible_entries_cache
+                    .iter()
+                    .map(|t| t.meta.clone())
+                    .collect()
+            }
+            PlaylistExportScope::Selected => {
+                self.ensure_visible_cache();
+                let target_set: HashSet<usize> = if let Some(seqs) = explicit_seqs {
+                    seqs.into_iter().collect()
+                } else {
+                    let mut s = self.selected_seqs.clone();
+                    if let Some(sel) = self.selected_seq {
+                        s.insert(sel);
+                    }
+                    s
+                };
+                self.visible_entries_cache
+                    .iter()
+                    .filter(|t| target_set.contains(&t.seq))
+                    .map(|t| t.meta.clone())
+                    .collect()
+            }
+        };
+
+        if metas.is_empty() {
+            self.status_hint = Some("No tracks to export".into());
+            cx.notify();
+            return;
+        }
+
+        let start_dir = self.last_dir.clone();
+        let default_name = match scope {
+            PlaylistExportScope::Selected => "L'inverno Selection.m3u8",
+            PlaylistExportScope::VisibleFiltered => "L'inverno Filtered.m3u8",
+            PlaylistExportScope::FullLibrary => "L'inverno Library.m3u8",
+        };
+        let win_handle = window.window_handle();
+
+        cx.spawn(async move |weak, cx| {
+            let save_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut dlg = rfd::FileDialog::new()
+                        .set_title("Export Standard Playlist")
+                        .set_file_name(default_name)
+                        .add_filter("Extended M3U8 Playlist (*.m3u8)", &["m3u8"])
+                        .add_filter("M3U Playlist (*.m3u)", &["m3u"])
+                        .add_filter("PLS Playlist (*.pls)", &["pls"]);
+                    if let Some(dir) = start_dir {
+                        if dir.exists() {
+                            dlg = dlg.set_directory(dir);
+                        }
+                    }
+                    let mut out_path = dlg.save_file()?;
+                    let valid_ext = out_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "m3u8" | "m3u" | "pls"))
+                        .unwrap_or(false);
+                    if !valid_ext {
+                        let mut name = out_path.as_os_str().to_os_string();
+                        name.push(".m3u8");
+                        out_path = PathBuf::from(name);
+                    }
+                    let refs: Vec<&TrackMeta> = metas.iter().collect();
+                    let res = write_playlist_file(&out_path, &refs);
+                    Some((out_path, res))
+                })
+                .await;
+
+            if let Some((out_path, write_res)) = save_res {
+                let _ = cx.update(|app| {
+                    let _ = win_handle.update(app, |_, _, app| {
+                        let _ = weak.update(app, |this, cx| {
+                            if let Some(parent) = out_path.parent() {
+                                this.last_dir = Some(parent.to_path_buf());
+                                this.persist_settings();
+                            }
+                            let file_label = out_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("playlist");
+                            this.status_hint = Some(match write_res {
+                                Ok(stats) if stats.cue_collapsed > 0 => format!(
+                                    "Exported {} files → {file_label} ({} CUE slices merged)",
+                                    stats.written, stats.cue_collapsed
+                                ),
+                                Ok(stats) => {
+                                    format!("Exported {} tracks → {file_label}", stats.written)
+                                }
+                                Err(e) => format!("Export failed: {e}"),
+                            });
+                            cx.notify();
                         });
                     });
                 });

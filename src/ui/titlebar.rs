@@ -12,6 +12,7 @@ use gpui_kit::*;
 
 use crate::audio::{DsdMode, NormSource, format_gain_db};
 use crate::fonts::{FONT_BRAND, FONT_MONO};
+use crate::library::PlaylistExportScope;
 use crate::spectrum::ClipLevel;
 use crate::stereo::AnalyzerViewMode;
 use crate::theme::{Palette, lerp_color};
@@ -765,9 +766,13 @@ impl LinvernoApp {
                         },
                     )
                     .separator()
-                    .submenu("Import Audio", window, cx, move |sub, _, _| {
+                    .submenu("Library & Playlists", window, cx, move |sub, _, app| {
+                        let has_tracks = !e_imp.read(app).tracks.is_empty();
                         let ef = e_imp.clone();
                         let ed = e_imp.clone();
+                        let el = e_imp.clone();
+                        let ei = e_imp.clone();
+                        let ex = e_imp.clone();
                         sub.item(
                             PopupMenuItem::new("Add Files / Playlist / CUE…").on_click(
                                 move |_, win, app| {
@@ -779,6 +784,38 @@ impl LinvernoApp {
                             PopupMenuItem::new("Add Folder…").on_click(move |_, win, app| {
                                 ed.update(app, |t, cx| t.open_add_folder_dialog(win, cx));
                             }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("New Library from Playlist…   (Ctrl+Shift+O)")
+                                .on_click(move |_, win, app| {
+                                    el.update(app, |t, cx| {
+                                        t.open_load_playlist_as_library_dialog(win, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Import Playlist (Append)…").on_click(
+                                move |_, win, app| {
+                                    ei.update(app, |t, cx| {
+                                        t.open_import_playlist_dialog(win, cx);
+                                    });
+                                },
+                            ),
+                        )
+                        .item(
+                            PopupMenuItem::new("Export Library as Playlist…   (Ctrl+S)")
+                                .disabled(!has_tracks)
+                                .on_click(move |_, win, app| {
+                                    ex.update(app, |t, cx| {
+                                        t.open_export_playlist_dialog(
+                                            PlaylistExportScope::FullLibrary,
+                                            None,
+                                            win,
+                                            cx,
+                                        );
+                                    });
+                                }),
                         )
                     })
             });

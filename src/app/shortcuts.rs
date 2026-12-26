@@ -1,5 +1,7 @@
 use gpui_kit::*;
 
+use crate::library::PlaylistExportScope;
+
 use super::{LinvernoApp, Page};
 
 impl LinvernoApp {
@@ -73,6 +75,19 @@ impl LinvernoApp {
                 }
                 "l" => {
                     self.locate_current_track(window, cx);
+                    return;
+                }
+                "o" if shift => {
+                    self.open_load_playlist_as_library_dialog(window, cx);
+                    return;
+                }
+                "s" if !shift => {
+                    self.open_export_playlist_dialog(
+                        PlaylistExportScope::FullLibrary,
+                        None,
+                        window,
+                        cx,
+                    );
                     return;
                 }
                 "left" => {

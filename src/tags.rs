@@ -14,7 +14,7 @@ pub const AUDIO_EXTS: &[&str] = &[
     "flac", "wav", "mp3", "m4a", "alac", "aac", "ogg", "aiff", "aif", "dsf", "dff",
 ];
 
-pub const PLAYLIST_EXTS: &[&str] = &["m3u", "m3u8", "cue"];
+pub const PLAYLIST_EXTS: &[&str] = &["m3u", "m3u8", "pls", "cue"];
 
 pub fn is_audio_file(path: &Path) -> bool {
     path.extension()

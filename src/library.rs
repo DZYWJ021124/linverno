@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use crate::storage::atomic_write;
 use crate::tags::{TrackMeta, is_audio_file, is_playlist_file, read_track_meta};
 
 #[derive(Clone)]
@@ -111,15 +112,20 @@ pub fn collect_track_metas(
         }
     }
 
-    // 2. Add `.m3u` / `.m3u8` playlist entries & regular audio files
+    // 2. Add `.m3u` / `.m3u8` / `.pls` playlist entries & regular audio files
     for p in other_files {
         let ext = p
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if ext == "m3u" || ext == "m3u8" {
-            for target in parse_m3u_file(&p) {
+        if ext == "m3u" || ext == "m3u8" || ext == "pls" {
+            let entries = if ext == "pls" {
+                parse_pls_file(&p)
+            } else {
+                parse_m3u_file(&p)
+            };
+            for target in entries {
                 if !target.exists() {
                     continue;
                 }
@@ -160,6 +166,84 @@ pub fn collect_track_metas(
     }
 
     (added, skipped)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PlaylistLoadResult {
+    pub metas: Vec<TrackMeta>,
+    pub total_entries: usize,
+    pub missing_count: usize,
+    pub duplicate_count: usize,
+}
+
+/// Loads a single standard playlist file (`.m3u8`, `.m3u`, `.pls`, or `.cue`) in exact playlist
+/// order, returning loaded tracks plus missing/duplicate counts for creating a fresh Library.
+pub fn load_playlist_tracks(path: &Path) -> PlaylistLoadResult {
+    let mut res = PlaylistLoadResult::default();
+    let mut seen = HashSet::new();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if ext == "cue" {
+        let parsed = parse_cue_file(path);
+        res.total_entries = parsed.len();
+        for m in parsed {
+            if seen.insert(track_key(&m)) {
+                res.metas.push(m);
+            } else {
+                res.duplicate_count += 1;
+            }
+        }
+        return res;
+    }
+
+    let targets = if ext == "pls" {
+        parse_pls_file(path)
+    } else if ext == "m3u" || ext == "m3u8" {
+        parse_m3u_file(path)
+    } else {
+        return res;
+    };
+
+    res.total_entries = targets.len();
+    for target in targets {
+        if !target.exists() {
+            res.missing_count += 1;
+            continue;
+        }
+        let t_ext = target
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if t_ext == "cue" {
+            let cue_tracks = parse_cue_file(&target);
+            if cue_tracks.is_empty() {
+                res.missing_count += 1;
+                continue;
+            }
+            for m in cue_tracks {
+                if seen.insert(track_key(&m)) {
+                    res.metas.push(m);
+                } else {
+                    res.duplicate_count += 1;
+                }
+            }
+        } else if is_audio_file(&target) {
+            let key = canonical_key(&target);
+            if seen.insert(key) {
+                res.metas.push(read_track_meta(&target));
+            } else {
+                res.duplicate_count += 1;
+            }
+        } else {
+            res.missing_count += 1;
+        }
+    }
+    res
 }
 
 fn walk_dir_sorted(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -316,6 +400,82 @@ pub fn decode_text_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Lexically resolves `.` and `..` components without requiring filesystem access.
+fn normalize_path_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_playlist_entry_path(raw: &str, base_dir: &Path) -> Option<PathBuf> {
+    let line = raw.trim().trim_matches('"');
+    if line.is_empty() {
+        return None;
+    }
+    let lower = line.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("mms://")
+    {
+        return None;
+    }
+    let cleaned = if lower.starts_with("file://") {
+        let rest = &line[7..];
+        let rest = rest
+            .strip_prefix("localhost")
+            .or_else(|| rest.strip_prefix("LOCALHOST"))
+            .unwrap_or(rest);
+        let decoded = percent_decode_utf8(rest);
+        // On Windows, `file:///C:/Music/...` yields `/C:/Music/...`; strip the leading `/` before drive letters.
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        }
+    } else {
+        line.to_string()
+    };
+    let cand = PathBuf::from(&cleaned);
+    let joined = if cand.is_absolute() {
+        cand
+    } else {
+        base_dir.join(cand)
+    };
+    Some(normalize_path_lexical(&joined))
+}
+
 /// Parses an `.m3u` or `.m3u8` playlist file into resolved local `PathBuf`s.
 pub fn parse_m3u_file(path: &Path) -> Vec<PathBuf> {
     let Ok(bytes) = fs::read(path) else {
@@ -336,25 +496,218 @@ fn parse_m3u_str(text: &str, base_dir: &Path) -> Vec<PathBuf> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        // Skip HTTP/HTTPS streaming URLs
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            continue;
+        if let Some(resolved) = resolve_playlist_entry_path(line, base_dir) {
+            out.push(resolved);
         }
-        let cleaned = if let Some(rest) = line.strip_prefix("file:///") {
-            rest.replace("%20", " ")
-        } else {
-            line.to_string()
-        };
-        let cand = PathBuf::from(&cleaned);
-        let resolved = if cand.is_absolute() {
-            cand
-        } else {
-            base_dir.join(cand)
-        };
-        out.push(resolved);
     }
     out
+}
+
+/// Parses a standard `.pls` playlist file (`[playlist]` / `File1=...`) into resolved local `PathBuf`s
+/// ordered strictly by entry index.
+pub fn parse_pls_file(path: &Path) -> Vec<PathBuf> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let text = decode_text_bytes(&bytes);
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    parse_pls_str(&text, base_dir)
+}
+
+fn parse_pls_str(text: &str, base_dir: &Path) -> Vec<PathBuf> {
+    let mut indexed: Vec<(usize, PathBuf)> = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let mut line = raw_line.trim();
+        if idx == 0 {
+            line = line.trim_start_matches('\u{FEFF}');
+        }
+        if line.is_empty() || line.starts_with('[') || line.starts_with(';') || line.starts_with('#')
+        {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.len() > 4 && key[..4].eq_ignore_ascii_case("file") {
+            if let Ok(num) = key[4..].parse::<usize>() {
+                if let Some(resolved) = resolve_playlist_entry_path(v, base_dir) {
+                    indexed.push((num, resolved));
+                }
+            }
+        }
+    }
+    indexed.sort_by_key(|(num, _)| *num);
+    indexed.into_iter().map(|(_, p)| p).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaylistExportScope {
+    /// All tracks in the Library, ordered by the active sort mode (ignoring any search filter).
+    FullLibrary,
+    /// Only the tracks currently matching the active search filter, in visible order.
+    VisibleFiltered,
+    /// Selected tracks in visible order (or explicit sequence IDs from a context menu).
+    Selected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaylistFormat {
+    M3u8,
+    M3u,
+    Pls,
+}
+
+impl PlaylistFormat {
+    pub fn from_path(path: &Path) -> Self {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("pls") => Self::Pls,
+            Some("m3u") => Self::M3u,
+            _ => Self::M3u8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlaylistExportStats {
+    pub written: usize,
+    pub cue_collapsed: usize,
+    pub skipped_duplicates: usize,
+}
+
+/// Formats a track path for playlist output: uses a clean portable relative path when the track
+/// resides inside `playlist_dir`, and keeps the absolute path otherwise so moving the playlist
+/// file elsewhere on the system does not break links.
+pub fn format_playlist_path(track_path: &Path, playlist_dir: &Path) -> String {
+    let norm_track = normalize_path_lexical(track_path);
+    let norm_dir = normalize_path_lexical(playlist_dir);
+    let track_key_str = canonical_key(&norm_track);
+    let dir_key_str = canonical_key(&norm_dir);
+
+    if !dir_key_str.is_empty() && track_key_str.starts_with(&dir_key_str) {
+        let rest_start = dir_key_str.len();
+        let norm_track_str = norm_track.to_string_lossy().replace('/', "\\");
+        if norm_track_str.len() > rest_start
+            && norm_track_str.as_bytes()[rest_start] == b'\\'
+        {
+            let rel = &norm_track_str[rest_start + 1..];
+            if !rel.is_empty() {
+                return rel.replace('\\', "/");
+            }
+        }
+    }
+    norm_track.to_string_lossy().into_owned()
+}
+
+fn sanitize_playlist_text(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+fn playlist_display_title(meta: &TrackMeta) -> String {
+    let title = sanitize_playlist_text(&meta.title);
+    let title = if title.is_empty() {
+        TrackMeta::fallback_title(&meta.path)
+    } else {
+        title
+    };
+    let artist = sanitize_playlist_text(&meta.artist);
+    if !artist.is_empty() && !artist.eq_ignore_ascii_case("Unknown Artist") {
+        format!("{artist} - {title}")
+    } else {
+        title
+    }
+}
+
+/// Serializes tracks to a standard Extended M3U8, M3U, or PLS playlist string.
+/// Automatically deduplicates backing file paths (e.g., multiple virtual CUE slices pointing to
+/// the same single-image FLAC) so external players never receive duplicate file entries.
+pub fn serialize_playlist(
+    tracks: &[&TrackMeta],
+    playlist_dir: &Path,
+    fmt: PlaylistFormat,
+) -> (String, PlaylistExportStats) {
+    let mut stats = PlaylistExportStats::default();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut entries: Vec<(&TrackMeta, String)> = Vec::with_capacity(tracks.len());
+
+    for &meta in tracks {
+        let file_key = canonical_key(&meta.path);
+        if !seen_files.insert(file_key) {
+            if meta.cue_start_secs.is_some() {
+                stats.cue_collapsed += 1;
+            } else {
+                stats.skipped_duplicates += 1;
+            }
+            continue;
+        }
+        let path_str = format_playlist_path(&meta.path, playlist_dir);
+        entries.push((meta, path_str));
+    }
+    stats.written = entries.len();
+
+    let mut out = String::new();
+    match fmt {
+        PlaylistFormat::M3u8 => {
+            out.push_str("#EXTM3U\n");
+            for (meta, path_str) in &entries {
+                let dur = if meta.duration_secs > 0.0 && meta.duration_secs.is_finite() {
+                    meta.duration_secs.round() as i64
+                } else {
+                    -1
+                };
+                let label = playlist_display_title(meta);
+                out.push_str(&format!("#EXTINF:{dur},{label}\n{path_str}\n"));
+            }
+        }
+        PlaylistFormat::M3u => {
+            // UTF-8 BOM + CRLF ensures legacy Windows media players decode CJK/Unicode titles properly.
+            out.push_str("\u{FEFF}#EXTM3U\r\n");
+            for (meta, path_str) in &entries {
+                let dur = if meta.duration_secs > 0.0 && meta.duration_secs.is_finite() {
+                    meta.duration_secs.round() as i64
+                } else {
+                    -1
+                };
+                let label = playlist_display_title(meta);
+                out.push_str(&format!("#EXTINF:{dur},{label}\r\n{path_str}\r\n"));
+            }
+        }
+        PlaylistFormat::Pls => {
+            out.push_str("[playlist]\n");
+            for (i, (meta, path_str)) in entries.iter().enumerate() {
+                let n = i + 1;
+                let dur = if meta.duration_secs > 0.0 && meta.duration_secs.is_finite() {
+                    meta.duration_secs.round() as i64
+                } else {
+                    -1
+                };
+                let label = playlist_display_title(meta);
+                out.push_str(&format!(
+                    "File{n}={path_str}\nTitle{n}={label}\nLength{n}={dur}\n"
+                ));
+            }
+            out.push_str(&format!("NumberOfEntries={}\nVersion=2\n", entries.len()));
+        }
+    }
+
+    (out, stats)
+}
+
+/// Atomically writes a standard playlist file (`.m3u8`, `.m3u`, or `.pls`, selected by extension).
+pub fn write_playlist_file(
+    path: &Path,
+    tracks: &[&TrackMeta],
+) -> Result<PlaylistExportStats, String> {
+    let fmt = PlaylistFormat::from_path(path);
+    let playlist_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let (content, stats) = serialize_playlist(tracks, playlist_dir, fmt);
+    atomic_write(path, content.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(stats)
 }
 
 /// Parses a `.cue` sheet (single-image FLAC/WAV + CUE or multi-file CUE) into `TrackMeta` entries.
@@ -765,5 +1118,93 @@ FILE "FourSeasons.wav" WAVE
         assert_eq!(SortMode::Import.cycle_duration(), SortMode::DurationAsc);
         assert_eq!(SortMode::DurationAsc.cycle_duration(), SortMode::DurationDesc);
         assert_eq!(SortMode::DurationDesc.cycle_duration(), SortMode::Import);
+    }
+
+    fn dummy_meta(path: &str, title: &str, artist: &str, dur: f32) -> TrackMeta {
+        TrackMeta {
+            path: PathBuf::from(path),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: String::new(),
+            disc_number: 0,
+            track_number: 0,
+            format: "FLAC".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            duration_secs: dur,
+            is_dsd: false,
+            rg_gain_db: None,
+            rg_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
+            mtime_secs: 0,
+            file_size: 0,
+            cue_start_secs: None,
+            cue_end_secs: None,
+        }
+    }
+
+    #[test]
+    fn m3u_percent_decodes_utf8_file_uri_and_normalizes_dot_segments() {
+        // `%E5%8C%97%E9%A2%A8` = "北風"
+        let sample = "#EXTM3U\nfile:///D:/Music/%E5%8C%97%E9%A2%A8/First%20Breeze.flac\n./sub/../02.wav\n";
+        let base = Path::new("D:\\Playlists");
+        let parsed = parse_m3u_str(sample, base);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], PathBuf::from("D:\\Music\\北風\\First Breeze.flac"));
+        assert_eq!(parsed[1], PathBuf::from("D:\\Playlists\\02.wav"));
+    }
+
+    #[test]
+    fn m3u8_export_and_reimport_roundtrip_handles_relative_and_absolute_paths() {
+        let t1 = dummy_meta("D:\\Music\\Winter\\01 First Breeze.flac", "First Breeze", "L'inverno", 107.4);
+        let t2 = dummy_meta("E:\\Archive\\02 Nocturne.wav", "Nocturne", "Unknown Artist", 240.0);
+        let playlist_dir = Path::new("D:\\Music");
+
+        let (text, stats) = serialize_playlist(&[&t1, &t2], playlist_dir, PlaylistFormat::M3u8);
+        assert_eq!(stats.written, 2);
+        assert_eq!(stats.cue_collapsed, 0);
+        assert!(text.starts_with("#EXTM3U\n"));
+        assert!(text.contains("#EXTINF:107,L'inverno - First Breeze\nWinter/01 First Breeze.flac\n"));
+        assert!(text.contains("#EXTINF:240,Nocturne\nE:\\Archive\\02 Nocturne.wav\n"));
+
+        let parsed = parse_m3u_str(&text, playlist_dir);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], PathBuf::from("D:\\Music\\Winter\\01 First Breeze.flac"));
+        assert_eq!(parsed[1], PathBuf::from("E:\\Archive\\02 Nocturne.wav"));
+    }
+
+    #[test]
+    fn pls_export_and_parse_preserves_numeric_order_and_skips_urls() {
+        let sample = "[playlist]\nFile10=C:\\Music\\ten.flac\nFile2=sub/two.flac\nFile1=https://example.com/live\nFile3=one.wav\nNumberOfEntries=4\nVersion=2\n";
+        let base = Path::new("D:\\Audio");
+        let parsed = parse_pls_str(sample, base);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0], PathBuf::from("D:\\Audio\\sub\\two.flac"));
+        assert_eq!(parsed[1], PathBuf::from("D:\\Audio\\one.wav"));
+        assert_eq!(parsed[2], PathBuf::from("C:\\Music\\ten.flac"));
+
+        let t1 = dummy_meta("D:\\Audio\\sub\\two.flac", "Two", "Artist", 95.0);
+        let t2 = dummy_meta("C:\\Music\\ten.flac", "Ten", "", 180.0);
+        let (pls_out, stats) = serialize_playlist(&[&t1, &t2], base, PlaylistFormat::Pls);
+        assert_eq!(stats.written, 2);
+        assert!(pls_out.contains("File1=sub/two.flac\nTitle1=Artist - Two\nLength1=95\n"));
+        assert!(pls_out.contains("File2=C:\\Music\\ten.flac\nTitle2=Ten\nLength2=180\n"));
+        assert!(pls_out.contains("NumberOfEntries=2\nVersion=2\n"));
+        let reparsed = parse_pls_str(&pls_out, base);
+        assert_eq!(reparsed, vec![t1.path, t2.path]);
+    }
+
+    #[test]
+    fn export_collapses_duplicate_cue_backing_images() {
+        let mut c1 = dummy_meta("D:\\Albums\\Seasons.flac", "Track 1", "Vivaldi", 180.0);
+        c1.cue_start_secs = Some(0.0);
+        let mut c2 = dummy_meta("D:\\Albums\\Seasons.flac", "Track 2", "Vivaldi", 200.0);
+        c2.cue_start_secs = Some(180.0);
+        let (text, stats) = serialize_playlist(&[&c1, &c2], Path::new("D:\\Albums"), PlaylistFormat::M3u8);
+        assert_eq!(stats.written, 1);
+        assert_eq!(stats.cue_collapsed, 1);
+        assert_eq!(parse_m3u_str(&text, Path::new("D:\\Albums")).len(), 1);
     }
 }

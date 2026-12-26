@@ -4,6 +4,7 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -11,12 +12,12 @@ use gpui_kit::*;
 
 use crate::audio::loudness;
 use crate::fonts::FONT_MONO;
-use crate::library::{SortMode, TrackEntry, fmt_time};
+use crate::library::{PlaylistExportScope, SortMode, TrackEntry, fmt_time};
 use crate::theme::Palette;
 use crate::ui::{
-    StudioKeyTone, cool_shadow_base, glacial_card_bg, glacial_card_border, glacial_card_shadows,
-    glacial_popover_shadows, lerp_f32, pal_darkness, recessed_bay_bg, recessed_input_shadows,
-    studio_key,
+    StudioKeyTone, StudioPopoverTrigger, cool_shadow_base, glacial_card_bg, glacial_card_border,
+    glacial_card_shadows, glacial_popover_shadows, lerp_f32, mix_col, pal_darkness,
+    recessed_bay_bg, recessed_input_shadows, studio_key,
 };
 use crate::{LinvernoApp, Page};
 
@@ -226,11 +227,69 @@ impl LinvernoApp {
                         .text_sm()
                         .text_color(pal.muted)
                         .child(if self.tracks.is_empty() {
-                            "Drop audio files, playlists (.m3u8/.cue), or folders anywhere"
+                            "Drop audio files, playlists (.m3u8/.pls/.cue), or folders anywhere"
                         } else {
                             "No matching tracks"
                         }),
                 )
+                .when(self.tracks.is_empty(), |box_el| {
+                    box_el.child(
+                        h_flex()
+                            .pt(px(6.0))
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                studio_key("empty-open-playlist", StudioKeyTone::Accent, pal)
+                                    .h(px(30.0))
+                                    .px(px(13.0))
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        this.open_load_playlist_as_library_dialog(win, cx);
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                Icon::new(IconName::ListMusic)
+                                                    .size(px(13.0))
+                                                    .text_color(pal.accent),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.accent)
+                                                    .child("New Library from Playlist…"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                studio_key("empty-add-folder", StudioKeyTone::Neutral, pal)
+                                    .h(px(30.0))
+                                    .px(px(13.0))
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        this.open_add_folder_dialog(win, cx);
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                Icon::new(IconName::FolderOpen)
+                                                    .size(px(13.0))
+                                                    .text_color(pal.muted),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.text)
+                                                    .child("Add Folder…"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                })
                 .into_any_element()
         } else {
             let item_count = sorted.len();
@@ -357,6 +416,7 @@ impl LinvernoApp {
                                 let e_play = e_ctx.clone();
                                 let e_next = e_ctx.clone();
                                 let e_add = e_ctx.clone();
+                                let e_exp = e_ctx.clone();
                                 let e_rev = e_ctx.clone();
                                 let e_info = e_ctx.clone();
                                 let e_rem = e_ctx.clone();
@@ -371,6 +431,11 @@ impl LinvernoApp {
                                     format!("Add {batch_n} Tracks to Up Next")
                                 } else {
                                     "Add to Up Next Queue".to_string()
+                                };
+                                let exp_lbl = if batch_n > 1 {
+                                    format!("Export {batch_n} Tracks to Playlist…")
+                                } else {
+                                    "Export Track to Playlist…".to_string()
                                 };
                                 fn collect_batch_targets(t: &mut LinvernoApp, seq: usize) -> Vec<usize> {
                                     if t.selected_seqs.contains(&seq) && t.selected_seqs.len() > 1 {
@@ -407,6 +472,19 @@ impl LinvernoApp {
                                         },
                                     ))
                                     .separator()
+                                    .item(PopupMenuItem::new(exp_lbl).on_click(
+                                        move |_, win, app| {
+                                            e_exp.update(app, |t, cx| {
+                                                let targets = collect_batch_targets(t, seq);
+                                                t.open_export_playlist_dialog(
+                                                    PlaylistExportScope::Selected,
+                                                    Some(targets),
+                                                    win,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ))
                                     .item(PopupMenuItem::new("Reveal in Explorer").on_click(
                                         move |_, _, app| {
                                             let p = p_rev.clone();
@@ -630,6 +708,242 @@ impl LinvernoApp {
             base_count
         };
         let search_focused = self.search_input.focus_handle(cx).is_focused(window);
+        let total_tracks_count = self.tracks.len();
+        let filtered_tracks_count = sorted.len();
+        let e_pl = cx.entity().clone();
+        let d_pl = pal_darkness(pal);
+
+        let playlist_trigger = StudioPopoverTrigger::new(move |is_open| {
+            studio_key(
+                "lib-playlist-menu",
+                if is_open {
+                    StudioKeyTone::Accent
+                } else {
+                    StudioKeyTone::Neutral
+                },
+                pal,
+            )
+            .h(px(30.0))
+            .px(px(11.0))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(5.5))
+                    .child(
+                        Icon::new(IconName::ListMusic)
+                            .size(px(12.5))
+                            .text_color(if is_open { pal.accent } else { pal.muted }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_open { pal.accent } else { pal.text })
+                            .child("Playlist"),
+                    )
+                    .child(
+                        Icon::new(if is_open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(px(11.0))
+                        .text_color(if is_open { pal.accent } else { pal.muted }),
+                    ),
+            )
+        });
+
+        let playlist_popover = Popover::new("lib-playlist-pop")
+            .anchor(Anchor::BottomLeft)
+            .offset(px(6.0))
+            .appearance(false)
+            .trigger(playlist_trigger)
+            .content(move |_, _, pop_cx| {
+                let hover_row = mix_col(pal.panel, pal.accent, lerp_f32(0.08, 0.14, d_pl));
+                let can_export_all = total_tracks_count > 0;
+                let can_export_filtered = is_filtered && filtered_tracks_count > 0;
+                let can_export_sel = sel_count > 0 && total_tracks_count > 0;
+
+                let e_load = e_pl.clone();
+                let e_imp = e_pl.clone();
+                let e_exp_all = e_pl.clone();
+                let e_exp_flt = e_pl.clone();
+                let e_exp_sel = e_pl.clone();
+
+                let make_row = |id: &'static str,
+                                icon: IconName,
+                                title: String,
+                                desc: &'static str,
+                                enabled: bool| {
+                    h_flex()
+                        .id(id)
+                        .w_full()
+                        .items_center()
+                        .gap(px(9.0))
+                        .px(px(9.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .when(enabled, |r| {
+                            r.cursor_pointer().hover(move |s| s.bg(hover_row))
+                        })
+                        .when(!enabled, |r| r.opacity(0.45))
+                        .child(
+                            Icon::new(icon)
+                                .size(px(13.5))
+                                .text_color(if enabled { pal.accent } else { pal.muted }),
+                        )
+                        .child(
+                            v_flex()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(pal.muted)
+                                        .child(desc),
+                                ),
+                        )
+                };
+
+                let mut menu = v_flex()
+                    .w(px(268.0))
+                    .p(px(6.0))
+                    .gap(px(2.0))
+                    .bg(pal.panel)
+                    .rounded(px(9.0))
+                    .shadow(glacial_popover_shadows(pal))
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .pt(px(4.0))
+                            .pb(px(5.0))
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.muted)
+                            .child("STANDARD PLAYLISTS"),
+                    )
+                    .child(
+                        make_row(
+                            "pl-act-load-replace",
+                            IconName::FolderInput,
+                            "New Library from Playlist…".to_string(),
+                            "Replace library from .m3u8 / .m3u / .pls / .cue",
+                            true,
+                        )
+                        .on_click(pop_cx.listener(move |state, _, win, cx| {
+                            e_load.update(cx, |this, cx| {
+                                this.open_load_playlist_as_library_dialog(win, cx);
+                            });
+                            state.dismiss(win, cx);
+                        })),
+                    )
+                    .child(
+                        make_row(
+                            "pl-act-import-append",
+                            IconName::ListPlus,
+                            "Import Playlist (Append)…".to_string(),
+                            "Add playlist tracks into current library",
+                            true,
+                        )
+                        .on_click(pop_cx.listener(move |state, _, win, cx| {
+                            e_imp.update(cx, |this, cx| {
+                                this.open_import_playlist_dialog(win, cx);
+                            });
+                            state.dismiss(win, cx);
+                        })),
+                    )
+                    .child(
+                        div()
+                            .my(px(4.0))
+                            .mx(px(6.0))
+                            .h(px(1.0))
+                            .bg(pal.line.alpha(0.6)),
+                    )
+                    .child({
+                        let lbl = if can_export_all {
+                            format!("Export Library ({total_tracks_count})…")
+                        } else {
+                            "Export Library…".to_string()
+                        };
+                        let row = make_row(
+                            "pl-act-export-all",
+                            IconName::Save,
+                            lbl,
+                            "Save as .m3u8, .m3u, or .pls",
+                            can_export_all,
+                        );
+                        if can_export_all {
+                            row.on_click(pop_cx.listener(move |state, _, win, cx| {
+                                e_exp_all.update(cx, |this, cx| {
+                                    this.open_export_playlist_dialog(
+                                        PlaylistExportScope::FullLibrary,
+                                        None,
+                                        win,
+                                        cx,
+                                    );
+                                });
+                                state.dismiss(win, cx);
+                            }))
+                        } else {
+                            row
+                        }
+                    });
+
+                if can_export_filtered {
+                    menu = menu.child(
+                        make_row(
+                            "pl-act-export-filtered",
+                            IconName::ListFilter,
+                            format!("Export Filtered View ({filtered_tracks_count})…"),
+                            "Save current search results as playlist",
+                            true,
+                        )
+                        .on_click(pop_cx.listener(move |state, _, win, cx| {
+                            e_exp_flt.update(cx, |this, cx| {
+                                this.open_export_playlist_dialog(
+                                    PlaylistExportScope::VisibleFiltered,
+                                    None,
+                                    win,
+                                    cx,
+                                );
+                            });
+                            state.dismiss(win, cx);
+                        })),
+                    );
+                }
+
+                if can_export_sel {
+                    menu = menu.child(
+                        make_row(
+                            "pl-act-export-selected",
+                            IconName::FileDown,
+                            format!("Export Selected ({sel_count})…"),
+                            "Save selected tracks as playlist",
+                            true,
+                        )
+                        .on_click(pop_cx.listener(move |state, _, win, cx| {
+                            e_exp_sel.update(cx, |this, cx| {
+                                this.open_export_playlist_dialog(
+                                    PlaylistExportScope::Selected,
+                                    None,
+                                    win,
+                                    cx,
+                                );
+                            });
+                            state.dismiss(win, cx);
+                        })),
+                    );
+                }
+
+                menu
+            });
 
         v_flex()
             .flex_1()
@@ -702,6 +1016,7 @@ impl LinvernoApp {
                                                     ),
                                             ),
                                     )
+                                    .child(playlist_popover)
                                     .child(
                                         studio_key("lib-remove", StudioKeyTone::Neutral, pal)
                                             .h(px(30.0))

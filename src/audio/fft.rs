@@ -1,9 +1,11 @@
+use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
 use crate::spectrum::{BAND_N, BANDS_PER_DECADE, band_freq_bounds};
+use crate::stereo::{STEREO_BINS, STEREO_HI_HZ, STEREO_LO_HZ, StereoFrame};
 
 /// Ring buffer holds 65536 mono samples (~1.48 s @ 44.1 kHz, ~682 ms @ 96 kHz, ~341 ms @ 192 kHz),
 /// providing ample past + future lookahead headroom for exact zero-phase symmetric windows AND
@@ -203,6 +205,37 @@ fn smooth_crossfade(f: f32, f0: f32, f1: f32) -> f64 {
     }
 }
 
+struct StereoFftPlan {
+    size: usize,
+    fft: Arc<dyn Fft<f32>>,
+    window: Vec<f32>,
+    /// Parseval calibration scale: `2.0 / (N * sum(w^2))` so a 0 dBFS mono sine (`L = R = sin`)
+    /// has total single-sided stereo power `1.0` (`0.0 dBFS`), and hard-left/right 0 dBFS sine
+    /// has power `0.5` (`-3.01 dBFS`).
+    pwr_scale: f64,
+}
+
+impl StereoFftPlan {
+    fn new(planner: &mut FftPlanner<f32>, size: usize) -> Self {
+        let fft = planner.plan_fft_forward(size);
+        let mut window = Vec::with_capacity(size);
+        let mut sum_w2 = 0.0_f64;
+        let n_f = size as f64;
+        for i in 0..size {
+            let w = 0.5 * (1.0 - (2.0 * PI * (i as f64) / n_f).cos());
+            sum_w2 += w * w;
+            window.push(w as f32);
+        }
+        let pwr_scale = 2.0 / (n_f * sum_w2);
+        Self {
+            size,
+            fft,
+            window,
+            pwr_scale,
+        }
+    }
+}
+
 /// True source digital flat-top clipping threshold (`>= 0.999` / `-0.0087 dBFS`) sustained for
 /// at least 3 consecutive samples on the SAME channel. Catches real hard-clipped masters while
 /// avoiding false red alarms on clean `-0.1 dBFS` brickwall-limited tracks or isolated 1-sample kisses.
@@ -216,6 +249,8 @@ pub struct FftAnalyzer {
     tier_4096: FftTier,
     tier_8192: FftTier,
     tier_16384: FftTier,
+    stereo_2048: StereoFftPlan,
+    stereo_4096: StereoFftPlan,
 
     ring: Vec<f32>,
     /// Zero-phase stereo L/R ring aligned 1:1 with `ring` so the L/R level meter stays locked
@@ -252,6 +287,7 @@ pub struct FftAnalyzer {
     pub clipped: bool,
     pub source_clip_events: u64,
     pub output_clip_events: u64,
+    pub stereo: StereoFrame,
 }
 
 impl FftAnalyzer {
@@ -262,6 +298,8 @@ impl FftAnalyzer {
         let tier_4096 = FftTier::new(&mut planner, 4096, 8192);
         let tier_8192 = FftTier::new(&mut planner, 8192, 16384);
         let tier_16384 = FftTier::new(&mut planner, 16384, 32768);
+        let stereo_2048 = StereoFftPlan::new(&mut planner, 2048);
+        let stereo_4096 = StereoFftPlan::new(&mut planner, 4096);
 
         let max_scratch = [
             tier_1024.fft.get_inplace_scratch_len(),
@@ -269,6 +307,8 @@ impl FftAnalyzer {
             tier_4096.fft.get_inplace_scratch_len(),
             tier_8192.fft.get_inplace_scratch_len(),
             tier_16384.fft.get_inplace_scratch_len(),
+            stereo_2048.fft.get_inplace_scratch_len(),
+            stereo_4096.fft.get_inplace_scratch_len(),
         ]
         .into_iter()
         .max()
@@ -290,6 +330,8 @@ impl FftAnalyzer {
             tier_4096,
             tier_8192,
             tier_16384,
+            stereo_2048,
+            stereo_4096,
             ring: vec![0.0; RING_SIZE],
             lr_ring: vec![[0.0; 2]; RING_SIZE],
             clip_ring: vec![0; RING_SIZE],
@@ -315,6 +357,7 @@ impl FftAnalyzer {
             clipped: false,
             source_clip_events: 0,
             output_clip_events: 0,
+            stereo: StereoFrame::default(),
         }
     }
 
@@ -334,6 +377,7 @@ impl FftAnalyzer {
         self.rms_l = 0.0;
         self.rms_r = 0.0;
         self.clipped = false;
+        self.stereo = StereoFrame::default();
     }
 
     pub fn reset_clip_counts(&mut self) {
@@ -559,6 +603,257 @@ impl FftAnalyzer {
 
             self.bands_db[i] = pow_to_db(p);
         }
+    }
+
+    /// Computes zero-phase multi-band polar stereo direction, Mid/Side width, L/R balance, and
+    /// broadband/per-band phase correlation from `lr_ring` centered at `total_written - lag_from_newest`.
+    ///
+    /// Uses a single dual-real complex FFT (`z[n] = L[n] + j*R[n]`) to recover exact complex
+    /// `L[k]` and `R[k]` for every frequency bin, then applies exact 2×2 Stokes polarization
+    /// decomposition (`P_dir` at principal azimuth `θ₀`, `P_diff` as diffuse envelopment).
+    pub fn compute_stereo(&mut self, sample_rate: u32, lag_from_newest: isize) {
+        if sample_rate == 0 || self.total_written == 0 {
+            self.stereo = StereoFrame::default();
+            return;
+        }
+
+        let mask = RING_SIZE - 1;
+        let oldest = (self.total_written as i64 - RING_SIZE as i64).max(0);
+        let newest_excl = self.total_written as i64;
+        let center = (self.total_written as i64 - lag_from_newest as i64).clamp(oldest, newest_excl);
+
+        // 1. Tight ~28 ms time-domain L/R & M/S RMS + broadband phase correlation
+        let win_len = ((sample_rate as usize) / 36).clamp(512, 4096);
+        let win_start = center - (win_len as i64) / 2;
+        let step = if win_len > 1536 { 2 } else { 1 };
+        let mut sum_l2 = 0.0_f64;
+        let mut sum_r2 = 0.0_f64;
+        let mut sum_lr = 0.0_f64;
+        let mut sum_m2 = 0.0_f64;
+        let mut sum_s2 = 0.0_f64;
+        let mut count = 0_usize;
+        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+
+        let mut i = 0_usize;
+        while i < win_len {
+            let idx = win_start + i as i64;
+            if idx >= oldest && idx < newest_excl {
+                let [vl, vr] = self.lr_ring[(idx as usize) & mask];
+                let l = vl as f64;
+                let r = vr as f64;
+                sum_l2 += l * l;
+                sum_r2 += r * r;
+                sum_lr += l * r;
+                let m = (l + r) * inv_sqrt2;
+                let s = (r - l) * inv_sqrt2;
+                sum_m2 += m * m;
+                sum_s2 += s * s;
+            }
+            count += 1;
+            i += step;
+        }
+
+        if sum_l2 + sum_r2 < 1e-12 {
+            self.stereo = StereoFrame::default();
+            return;
+        }
+
+        let inv_cnt = 1.0 / count.max(1) as f64;
+        let rms_l = (sum_l2 * inv_cnt).sqrt();
+        let rms_r = (sum_r2 * inv_cnt).sqrt();
+        let rms_m = (sum_m2 * inv_cnt).sqrt();
+        let rms_s = (sum_s2 * inv_cnt).sqrt();
+
+        let denom_lr = (sum_l2 * sum_r2).sqrt();
+        let correlation = if denom_lr > 1e-12 {
+            (sum_lr / denom_lr).clamp(-1.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let balance = ((rms_r - rms_l) / (rms_r + rms_l + 1e-12)).clamp(-1.0, 1.0) as f32;
+        let width = (2.0 * rms_s / (rms_m + rms_s + 1e-12)).clamp(0.0, 2.0) as f32;
+
+        // 2. Dual-real complex Hann FFT (`z[n] = L[n]*w[n] + j * R[n]*w[n]`)
+        let plan = if sample_rate > 64_000 {
+            &self.stereo_4096
+        } else {
+            &self.stereo_2048
+        };
+        let n = plan.size;
+        let start = center - (n as i64) / 2;
+        for j in 0..n {
+            let idx = start + j as i64;
+            let (l, r) = if idx >= oldest && idx < newest_excl {
+                let [vl, vr] = self.lr_ring[(idx as usize) & mask];
+                (vl, vr)
+            } else {
+                (0.0, 0.0)
+            };
+            let w = plan.window[j];
+            self.buf[j] = Complex::new(l * w, r * w);
+        }
+
+        let sc_len = plan.fft.get_inplace_scratch_len();
+        plan.fft
+            .process_with_scratch(&mut self.buf[..n], &mut self.scratch[..sc_len]);
+
+        let mut acc_tot = [0.0_f64; STEREO_BINS];
+        let mut acc_lo = [0.0_f64; STEREO_BINS];
+        let mut acc_mid = [0.0_f64; STEREO_BINS];
+        let mut acc_hi = [0.0_f64; STEREO_BINS];
+        let mut diff_tot = 0.0_f64;
+        let mut diff_lo = 0.0_f64;
+        let mut diff_mid = 0.0_f64;
+        let mut diff_hi = 0.0_f64;
+
+        let mut lo_ll = 0.0_f64;
+        let mut lo_rr = 0.0_f64;
+        let mut lo_lr = 0.0_f64;
+        let mut mid_ll = 0.0_f64;
+        let mut mid_rr = 0.0_f64;
+        let mut mid_lr = 0.0_f64;
+        let mut hi_ll = 0.0_f64;
+        let mut hi_rr = 0.0_f64;
+        let mut hi_lr = 0.0_f64;
+
+        let bin_hz = (sample_rate as f32) / (n as f32);
+        let half = n / 2;
+        let max_bin_f = (STEREO_BINS - 1) as f64;
+
+        #[inline]
+        fn deposit(arr: &mut [f64; STEREO_BINS], pos: f64, val: f64) {
+            let p = pos.clamp(0.0, (STEREO_BINS - 1) as f64);
+            let i0 = p.floor() as usize;
+            let frac = p - i0 as f64;
+            arr[i0] += val * (1.0 - frac);
+            if i0 + 1 < STEREO_BINS {
+                arr[i0 + 1] += val * frac;
+            }
+        }
+
+        for k in 1..half {
+            let freq = k as f32 * bin_hz;
+            if !(18.0..=22_000.0).contains(&freq) {
+                continue;
+            }
+            let z1 = self.buf[k];
+            let z2 = self.buf[n - k];
+            let l_re = 0.5 * (z1.re + z2.re) as f64;
+            let l_im = 0.5 * (z1.im - z2.im) as f64;
+            let r_re = 0.5 * (z1.im + z2.im) as f64;
+            let r_im = 0.5 * (z2.re - z1.re) as f64;
+
+            let pl = l_re * l_re + l_im * l_im;
+            let pr = r_re * r_re + r_im * r_im;
+            let ptot = pl + pr;
+            if ptot < 1e-24 {
+                continue;
+            }
+            let re_lr = l_re * r_re + l_im * r_im;
+
+            let band = if freq < STEREO_LO_HZ {
+                lo_ll += pl;
+                lo_rr += pr;
+                lo_lr += re_lr;
+                0u8
+            } else if freq < STEREO_HI_HZ {
+                mid_ll += pl;
+                mid_rr += pr;
+                mid_lr += re_lr;
+                1u8
+            } else {
+                hi_ll += pl;
+                hi_rr += pr;
+                hi_lr += re_lr;
+                2u8
+            };
+
+            // Exact 2×2 Stokes polarization decomposition in (Side, Mid) plane
+            let x = 2.0 * re_lr; // P_M - P_S
+            let y = pr - pl; // 2 * Re(S * M*)
+            let p_dir = (x * x + y * y).sqrt().min(ptot);
+            let p_diff = (ptot - p_dir).max(0.0);
+
+            if p_dir > 1e-24 {
+                let theta = 0.5 * y.atan2(x); // [-π/2, +π/2]
+                let pos = ((theta + FRAC_PI_2) / PI) * max_bin_f;
+                // Continuous symmetric split near ±90° anti-phase axis (`L = -R` has no L/R bias)
+                let sym = if x < 0.0 {
+                    ((-x) / (x.abs() + y.abs() * 4.0 + 1e-24)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let w_mir = 0.5 * sym;
+                let w_pri = 1.0 - w_mir;
+                let p_pri = p_dir * w_pri;
+                let p_mir = p_dir * w_mir;
+                let pos_mir = max_bin_f - pos;
+
+                deposit(&mut acc_tot, pos, p_pri);
+                if p_mir > 1e-24 {
+                    deposit(&mut acc_tot, pos_mir, p_mir);
+                }
+                let band_arr = match band {
+                    0 => &mut acc_lo,
+                    1 => &mut acc_mid,
+                    _ => &mut acc_hi,
+                };
+                deposit(band_arr, pos, p_pri);
+                if p_mir > 1e-24 {
+                    deposit(band_arr, pos_mir, p_mir);
+                }
+            }
+
+            if p_diff > 1e-24 {
+                diff_tot += p_diff;
+                match band {
+                    0 => diff_lo += p_diff,
+                    1 => diff_mid += p_diff,
+                    _ => diff_hi += p_diff,
+                }
+            }
+        }
+
+        let inv_bins = 1.0 / (STEREO_BINS as f64);
+        let d_tot = diff_tot * inv_bins;
+        let d_lo = diff_lo * inv_bins;
+        let d_mid = diff_mid * inv_bins;
+        let d_hi = diff_hi * inv_bins;
+        let pwr_scale = plan.pwr_scale;
+
+        let mut frame = StereoFrame {
+            total_db: [-120.0; STEREO_BINS],
+            low_db: [-120.0; STEREO_BINS],
+            mid_db: [-120.0; STEREO_BINS],
+            high_db: [-120.0; STEREO_BINS],
+            correlation,
+            corr_low: band_corr(lo_ll, lo_rr, lo_lr),
+            corr_mid: band_corr(mid_ll, mid_rr, mid_lr),
+            corr_high: band_corr(hi_ll, hi_rr, hi_lr),
+            balance,
+            width,
+            rms_m: rms_m as f32,
+            rms_s: rms_s as f32,
+        };
+
+        for idx in 0..STEREO_BINS {
+            frame.total_db[idx] = pow_to_db((acc_tot[idx] + d_tot) * pwr_scale);
+            frame.low_db[idx] = pow_to_db((acc_lo[idx] + d_lo) * pwr_scale);
+            frame.mid_db[idx] = pow_to_db((acc_mid[idx] + d_mid) * pwr_scale);
+            frame.high_db[idx] = pow_to_db((acc_hi[idx] + d_hi) * pwr_scale);
+        }
+
+        self.stereo = frame;
+    }
+}
+
+#[inline]
+fn band_corr(ll: f64, rr: f64, lr: f64) -> f32 {
+    let denom = (ll * rr).sqrt();
+    if denom > 1e-14 {
+        (lr / denom).clamp(-1.0, 1.0) as f32
+    } else {
+        0.0
     }
 }
 
@@ -799,5 +1094,106 @@ mod tests {
         fft.compute(48_000, 4096, false);
         assert!((fft.rms_l - 0.8).abs() < 0.02, "rms_l={}", fft.rms_l);
         assert!((fft.rms_r - 0.1).abs() < 0.02, "rms_r={}", fft.rms_r);
+    }
+
+    #[test]
+    fn stereo_polar_resolves_center_left_right_antiphase_quadrature_and_three_bands() {
+        let sr = 48_000_u32;
+        let n = 8192_usize;
+        let mut fft = FftAnalyzer::new();
+
+        // 1. Mono 0 dBFS 1 kHz sine (L = R) -> dead center (bin 32, 0.0 dB), corr = +1, width = 0
+        let mut buf = vec![0.0_f32; n * 2];
+        for i in 0..n {
+            let s = (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr as f32).sin();
+            buf[i * 2] = s;
+            buf[i * 2 + 1] = s;
+        }
+        fft.push_interleaved(&buf, 2);
+        fft.compute_stereo(sr, (n / 2) as isize);
+        let best_c = fft.stereo.total_db.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        assert_eq!(best_c.0, 32, "mono sine must peak at center bin 32");
+        assert!((*best_c.1 - 0.0).abs() < 0.35, "0 dBFS mono sine expected ~0.0 dB, got {:.2}", best_c.1);
+        assert!((fft.stereo.correlation - 1.0).abs() < 0.01);
+        assert!(fft.stereo.width < 0.01);
+        assert!(fft.stereo.balance.abs() < 0.01);
+
+        // 2. Hard Left 0 dBFS 1 kHz sine -> bin 16 (-45°), ~-3.01 dB, balance = -1, width = 1
+        fft.clear();
+        for i in 0..n {
+            let s = (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr as f32).sin();
+            buf[i * 2] = s;
+            buf[i * 2 + 1] = 0.0;
+        }
+        fft.push_interleaved(&buf, 2);
+        fft.compute_stereo(sr, (n / 2) as isize);
+        let best_l = fft.stereo.total_db.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        assert_eq!(best_l.0, 16, "hard-left sine must peak at bin 16 (-45°)");
+        assert!((*best_l.1 - (-3.01)).abs() < 0.35, "hard-left 0 dBFS expected ~-3.01 dB, got {:.2}", best_l.1);
+        assert!((fft.stereo.balance - (-1.0)).abs() < 0.01);
+        assert!((fft.stereo.width - 1.0).abs() < 0.02);
+
+        // 3. Hard Right 0 dBFS 1 kHz sine -> bin 48 (+45°), ~-3.01 dB, balance = +1
+        fft.clear();
+        for i in 0..n {
+            let s = (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr as f32).sin();
+            buf[i * 2] = 0.0;
+            buf[i * 2 + 1] = s;
+        }
+        fft.push_interleaved(&buf, 2);
+        fft.compute_stereo(sr, (n / 2) as isize);
+        let best_r = fft.stereo.total_db.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        assert_eq!(best_r.0, 48, "hard-right sine must peak at bin 48 (+45°)");
+        assert!((*best_r.1 - (-3.01)).abs() < 0.35);
+        assert!((fft.stereo.balance - 1.0).abs() < 0.01);
+
+        // 4. Pure Anti-Phase (L = -R) -> symmetric ±90° wings (bin 0 and bin 64), corr = -1, width = 2
+        fft.clear();
+        for i in 0..n {
+            let s = (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr as f32).sin();
+            buf[i * 2] = s;
+            buf[i * 2 + 1] = -s;
+        }
+        fft.push_interleaved(&buf, 2);
+        fft.compute_stereo(sr, (n / 2) as isize);
+        assert!((fft.stereo.total_db[0] - (-3.01)).abs() < 0.4, "bin 0 = {:.2}", fft.stereo.total_db[0]);
+        assert!((fft.stereo.total_db[64] - (-3.01)).abs() < 0.4, "bin 64 = {:.2}", fft.stereo.total_db[64]);
+        assert!(fft.stereo.total_db[32] < -40.0, "center must be null for anti-phase");
+        assert!((fft.stereo.correlation - (-1.0)).abs() < 0.01);
+        assert!((fft.stereo.width - 2.0).abs() < 0.02);
+
+        // 5. 90° Quadrature (L = sin, R = cos) -> uniform diffuse semicircle, corr ≈ 0
+        fft.clear();
+        for i in 0..n {
+            let ph = 2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr as f32;
+            buf[i * 2] = ph.sin();
+            buf[i * 2 + 1] = ph.cos();
+        }
+        fft.push_interleaved(&buf, 2);
+        fft.compute_stereo(sr, (n / 2) as isize);
+        assert!(fft.stereo.correlation.abs() < 0.05);
+        let min_q = fft.stereo.total_db.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_q = fft.stereo.total_db.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!((max_q - min_q) < 0.5, "quadrature must spread uniformly across all 65 bins: min={min_q:.2}, max={max_q:.2}");
+
+        // 6. Simultaneous 3-band separation: 100 Hz Center (Low) + 1 kHz Hard Left (Mid) + 6 kHz Hard Right (High)
+        fft.clear();
+        for i in 0..n {
+            let t = i as f32 / sr as f32;
+            let lo = 0.3 * (2.0 * std::f32::consts::PI * 100.0 * t).sin();
+            let mid = 0.3 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
+            let hi = 0.3 * (2.0 * std::f32::consts::PI * 6000.0 * t).sin();
+            buf[i * 2] = lo + mid;
+            buf[i * 2 + 1] = lo + hi;
+        }
+        fft.push_interleaved(&buf, 2);
+        fft.compute_stereo(sr, (n / 2) as isize);
+        let best_lo = fft.stereo.low_db.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let best_mid = fft.stereo.mid_db.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let best_hi = fft.stereo.high_db.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        assert_eq!(best_lo, 32, "100 Hz bass must land at center (32)");
+        assert_eq!(best_mid, 16, "1 kHz left mid must land at hard-left (16)");
+        assert_eq!(best_hi, 48, "6 kHz right high must land at hard-right (48)");
+        assert!(fft.stereo.corr_low > 0.95, "low band mono corr={}", fft.stereo.corr_low);
     }
 }

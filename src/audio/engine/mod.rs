@@ -13,6 +13,7 @@ use crate::audio::decoder::AudioSource;
 use crate::audio::dsd::DsdMode;
 use crate::audio::loudness::{NormSource, ProvisionalLoudnessGuard};
 use crate::spectrum::BAND_N;
+use crate::stereo::StereoFrame;
 use crate::waveform::WaveformData;
 
 use worker::audio_thread_main;
@@ -61,6 +62,7 @@ pub struct AudioSnapshot {
     pub source_clip_events: u64,
     pub output_clip_events: u64,
     pub bands_db: [f32; BAND_N],
+    pub stereo: StereoFrame,
     pub chain_label: String,
     pub signal_path: Option<SignalPathInfo>,
     pub is_bit_perfect: bool,
@@ -92,6 +94,7 @@ impl Default for AudioSnapshot {
             source_clip_events: 0,
             output_clip_events: 0,
             bands_db: [-120.0; BAND_N],
+            stereo: StereoFrame::default(),
             chain_label: "SHARED · DEFAULT".to_string(),
             signal_path: None,
             is_bit_perfect: false,
@@ -246,6 +249,7 @@ pub struct AudioEngine {
     shared: Arc<Mutex<AudioSnapshot>>,
     devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
     fft_active: Arc<AtomicBool>,
+    stereo_active: Arc<AtomicBool>,
     wave_scan_gen: Arc<AtomicU64>,
     playing_flag: Arc<AtomicBool>,
     event_gen: Arc<AtomicU64>,
@@ -268,6 +272,7 @@ impl AudioEngine {
         let shared = Arc::new(Mutex::new(AudioSnapshot::default()));
         let devices = Arc::new(Mutex::new(Vec::new()));
         let fft_active = Arc::new(AtomicBool::new(true));
+        let stereo_active = Arc::new(AtomicBool::new(false));
         let wave_scan_gen = Arc::new(AtomicU64::new(0));
         let playing_flag = Arc::new(AtomicBool::new(false));
         let event_gen = Arc::new(AtomicU64::new(0));
@@ -276,6 +281,7 @@ impl AudioEngine {
         let shared_bg = shared.clone();
         let devices_bg = devices.clone();
         let fft_bg = fft_active.clone();
+        let stereo_bg = stereo_active.clone();
         let scan_gen_bg = wave_scan_gen.clone();
         let playing_bg = playing_flag.clone();
         let event_gen_bg = event_gen.clone();
@@ -289,6 +295,7 @@ impl AudioEngine {
                     shared_bg,
                     devices_bg,
                     fft_bg,
+                    stereo_bg,
                     scan_gen_bg,
                     playing_bg,
                     event_gen_bg,
@@ -309,6 +316,7 @@ impl AudioEngine {
             shared,
             devices,
             fft_active,
+            stereo_active,
             wave_scan_gen,
             playing_flag,
             event_gen,
@@ -342,6 +350,10 @@ impl AudioEngine {
 
     pub fn set_fft_active(&self, active: bool) {
         self.fft_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn set_stereo_active(&self, active: bool) {
+        self.stereo_active.store(active, Ordering::Relaxed);
     }
 
     #[allow(clippy::too_many_arguments)]

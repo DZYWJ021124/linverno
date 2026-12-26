@@ -41,6 +41,7 @@ struct PlaybackWorker {
     shared: Arc<Mutex<AudioSnapshot>>,
     devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
     fft_active: Arc<AtomicBool>,
+    stereo_active: Arc<AtomicBool>,
     scan_gen: Arc<AtomicU64>,
     playing_flag: Arc<AtomicBool>,
     event_gen: Arc<AtomicU64>,
@@ -94,6 +95,7 @@ impl PlaybackWorker {
         shared: Arc<Mutex<AudioSnapshot>>,
         devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
         fft_active: Arc<AtomicBool>,
+        stereo_active: Arc<AtomicBool>,
         scan_gen: Arc<AtomicU64>,
         playing_flag: Arc<AtomicBool>,
         event_gen: Arc<AtomicU64>,
@@ -112,6 +114,7 @@ impl PlaybackWorker {
             shared,
             devices,
             fft_active,
+            stereo_active,
             scan_gen,
             playing_flag,
             event_gen,
@@ -270,8 +273,10 @@ impl PlaybackWorker {
             g.output_clip_events = self.fft.output_clip_events;
             if reported_playing {
                 g.bands_db = self.fft.bands_db;
+                g.stereo = self.fft.stereo;
             } else {
                 g.bands_db.fill(-120.0);
+                g.stereo = crate::stereo::StereoFrame::default();
             }
             g.chain_label = self.last_chain.clone();
             g.signal_path = match (self.stream.as_ref(), self.source.as_ref()) {
@@ -1089,8 +1094,12 @@ impl PlaybackWorker {
         {
             if let Some(ref s) = self.stream {
                 let full = self.fft_active.load(Ordering::Relaxed);
+                let want_stereo = full && self.stereo_active.load(Ordering::Relaxed);
                 let lag = s.fft_lag_samples(self.av_sync_offset_ms);
                 self.fft.compute(s.fft_rate, lag, full);
+                if want_stereo {
+                    self.fft.compute_stereo(s.fft_rate, lag);
+                }
                 self.last_fft_t = Instant::now();
                 self.publish(false, gapless_committed);
             }
@@ -1231,6 +1240,7 @@ pub(super) fn audio_thread_main(
     shared: Arc<Mutex<AudioSnapshot>>,
     devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
     fft_active: Arc<AtomicBool>,
+    stereo_active: Arc<AtomicBool>,
     scan_gen: Arc<AtomicU64>,
     playing_flag: Arc<AtomicBool>,
     event_gen: Arc<AtomicU64>,
@@ -1249,6 +1259,7 @@ pub(super) fn audio_thread_main(
         shared,
         devices,
         fft_active,
+        stereo_active,
         scan_gen,
         playing_flag,
         event_gen,

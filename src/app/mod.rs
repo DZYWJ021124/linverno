@@ -20,6 +20,7 @@ use crate::capture;
 use crate::library::{SortMode, TrackEntry, collect_track_metas, track_key};
 use crate::shuffle::ShuffleRng;
 use crate::spectrum::SpectrumState;
+use crate::stereo::{AnalyzerViewMode, StereoState};
 use crate::storage::{
     AppSettings, flush_library_saves, load_library, load_settings, save_library_async,
     save_settings, save_settings_async,
@@ -128,6 +129,7 @@ pub(crate) struct LinvernoApp {
     // Preferences
     pub(crate) dark: bool,
     pub(crate) page: Page,
+    pub(crate) analyzer_view: AnalyzerViewMode,
     pub(crate) order: PlayOrder,
     pub(crate) exclusive: bool,
     pub(crate) dsd_mode: DsdMode,
@@ -174,16 +176,18 @@ pub(crate) struct LinvernoApp {
     pub(crate) clear_confirm_until: Option<Instant>,
     pub(crate) track_info_seq: Option<usize>,
 
-    // Interactive waveform hover/scrub + spectrum hover probe + overflowing long-title marquee
+    // Interactive waveform hover/scrub + spectrum/stereo hover probe + overflowing long-title marquee
     pub(crate) wave_hover_ratio: Option<f32>,
     pub(crate) wave_scrubbing: bool,
     pub(crate) spec_hover_pos: Option<Point<Pixels>>,
+    pub(crate) stereo_hover_pos: Option<Point<Pixels>>,
     pub(crate) title_marquee_secs: f32,
     pub(crate) title_hovered: bool,
     pub(crate) title_overflow: Rc<Cell<bool>>,
 
-    // Spectrum & on-demand RAF loop
+    // Spectrum, Polar Stereo Field & on-demand RAF loop
     pub(crate) spectrum: SpectrumState,
+    pub(crate) stereo: StereoState,
     pub(crate) wave_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     theme_anim: Option<ThemeTransition>,
     pub(crate) tab_slide_pos: f32, // 0.0 = Analyzer, 1.0 = Library
@@ -247,6 +251,7 @@ impl LinvernoApp {
         }
 
         let dsd_mode = DsdMode::from_str(&settings.dsd_mode);
+        let analyzer_view = AnalyzerViewMode::from_str(&settings.analyzer_view);
         let engine = AudioEngine::new(
             settings.volume_pct,
             settings.exclusive,
@@ -257,6 +262,7 @@ impl LinvernoApp {
             settings.av_sync_offset_ms,
             no_save,
         );
+        engine.set_stereo_active(analyzer_view.shows_stereo());
         let devices = engine.devices();
 
         let vol_slider = cx.new(|_| {
@@ -303,9 +309,11 @@ impl LinvernoApp {
             WindowVisibility::Hidden => {
                 this.was_hidden = true;
                 this.engine.set_fft_active(false);
+                this.engine.set_stereo_active(false);
             }
             WindowVisibility::Visible => {
                 this.engine.set_fft_active(true);
+                this.sync_stereo_active();
                 let was_hidden = this.was_hidden;
                 if was_hidden {
                     this.was_hidden = false;
@@ -377,6 +385,7 @@ impl LinvernoApp {
             preloaded_for_seq: None,
             dark: settings.dark,
             page: Page::Analyzer,
+            analyzer_view,
             order: PlayOrder::from_idx(settings.order_idx),
             exclusive: settings.exclusive,
             dsd_mode,
@@ -419,10 +428,12 @@ impl LinvernoApp {
             wave_hover_ratio: None,
             wave_scrubbing: false,
             spec_hover_pos: None,
+            stereo_hover_pos: None,
             title_marquee_secs: 0.0,
             title_hovered: false,
             title_overflow: Rc::new(Cell::new(false)),
             spectrum: SpectrumState::new(settings.db_floor),
+            stereo: StereoState::new(settings.db_floor),
             wave_bounds: Rc::new(Cell::new(None)),
             theme_anim: None,
             tab_slide_pos: 0.0,
@@ -723,12 +734,43 @@ impl LinvernoApp {
         .detach();
     }
 
+    pub(crate) fn sync_stereo_active(&self) {
+        self.engine.set_stereo_active(
+            !self.was_hidden && self.page == Page::Analyzer && self.analyzer_view.shows_stereo(),
+        );
+    }
+
+    pub(crate) fn set_analyzer_view(
+        &mut self,
+        mode: AnalyzerViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.analyzer_view == mode {
+            return;
+        }
+        self.analyzer_view = mode;
+        if !mode.shows_spectrum() {
+            self.spec_hover_pos = None;
+        }
+        if !mode.shows_stereo() {
+            self.stereo_hover_pos = None;
+        } else {
+            self.stereo.settled = false;
+        }
+        self.sync_stereo_active();
+        self.persist_settings();
+        self.ensure_raf(window, cx);
+        cx.notify();
+    }
+
     fn build_settings_snapshot(&self) -> AppSettings {
         let last_track_key = self.current_track().map(|t| t.path_key.clone());
         AppSettings {
             dark: self.dark,
             volume_pct: self.volume_pct,
             db_floor: self.spectrum.db_floor,
+            analyzer_view: self.analyzer_view.as_str().to_string(),
             fps_cap: self.fps_cap,
             exclusive: self.exclusive,
             dsd_mode: self.dsd_mode.as_str().to_string(),

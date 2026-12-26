@@ -14,6 +14,7 @@ use crate::audio::engine::slider_to_db;
 use crate::audio::{DsdMode, NormSource, format_gain_db};
 use crate::fonts::{FONT_BRAND, FONT_MONO};
 use crate::spectrum::ClipLevel;
+use crate::stereo::AnalyzerViewMode;
 use crate::theme::{Palette, lerp_color};
 use crate::ui::{
     cool_shadow_base, glacial_popover_shadows, lerp_f32, mix_col, pal_darkness, recessed_bay_bg,
@@ -358,6 +359,7 @@ impl LinvernoApp {
     ) -> impl IntoElement {
         let fps_cap = self.fps_cap;
         let db_floor = self.spectrum.db_floor;
+        let analyzer_view = self.analyzer_view;
         let exclusive = self.exclusive;
         let dsd_mode = self.dsd_mode;
         let norm_on = self.norm_on;
@@ -408,6 +410,7 @@ impl LinvernoApp {
                 let sel_id = selected_dev_id.clone();
                 let e_wasapi = e_menu.clone();
                 let e_dsd = e_menu.clone();
+                let e_view = e_menu.clone();
                 let e_range = e_menu.clone();
                 let e_fps = e_menu.clone();
                 let e_rg = e_menu.clone();
@@ -553,6 +556,26 @@ impl LinvernoApp {
                     )
                     .separator()
                     .submenu(
+                        format!("Analyzer View   ·   {}", analyzer_view.short_label()),
+                        window,
+                        cx,
+                        move |mut sub, _, _| {
+                            for &mode in &AnalyzerViewMode::ALL {
+                                let ev = e_view.clone();
+                                sub = sub.item(
+                                    PopupMenuItem::new(mode.label())
+                                        .checked(analyzer_view == mode)
+                                        .on_click(move |_, win, app| {
+                                            ev.update(app, |t, cx| {
+                                                t.set_analyzer_view(mode, win, cx);
+                                            });
+                                        }),
+                                );
+                            }
+                            sub
+                        },
+                    )
+                    .submenu(
                         format!("Spectrum Range   ·   {} dB", db_floor as i32),
                         window,
                         cx,
@@ -569,6 +592,7 @@ impl LinvernoApp {
                                         .on_click(move |_, win, app| {
                                             er.update(app, |t, cx| {
                                                 t.spectrum.set_db_floor(val);
+                                                t.stereo.set_db_floor(val);
                                                 t.persist_settings();
                                                 t.ensure_raf(win, cx);
                                                 cx.notify();

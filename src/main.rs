@@ -7,6 +7,7 @@ mod fonts;
 mod library;
 mod shuffle;
 mod spectrum;
+mod stereo;
 mod storage;
 mod tags;
 mod theme;

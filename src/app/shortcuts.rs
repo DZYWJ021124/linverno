@@ -235,9 +235,14 @@ impl LinvernoApp {
                     -60.0
                 };
                 self.spectrum.set_db_floor(next);
+                self.stereo.set_db_floor(next);
                 self.persist_settings();
                 self.ensure_raf(window, cx);
                 cx.notify();
+            }
+            "v" => {
+                let next = self.analyzer_view.next();
+                self.set_analyzer_view(next, window, cx);
             }
             "n" => {
                 self.norm_on = !self.norm_on;

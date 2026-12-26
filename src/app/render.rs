@@ -41,7 +41,9 @@ impl LinvernoApp {
             || self.snap.wave_scanning
             || self.snap.norm_source == NormSource::Scanning
             || marquee_active
-            || (!self.was_hidden && !self.spectrum.settled)
+            || (!self.was_hidden
+                && (!self.spectrum.settled
+                    || (self.analyzer_view.shows_stereo() && !self.stereo.settled)))
     }
 
     pub(crate) fn switch_page(&mut self, target: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -61,7 +63,11 @@ impl LinvernoApp {
         }
         if target == Page::Analyzer {
             self.spectrum.settled = false;
+            if self.analyzer_view.shows_stereo() {
+                self.stereo.settled = false;
+            }
         }
+        self.sync_stereo_active();
         self.ensure_raf(window, cx);
         cx.notify();
     }
@@ -216,6 +222,15 @@ impl LinvernoApp {
                 self.snap.rms_r,
                 self.snap.clipped,
             );
+            if self.analyzer_view.shows_stereo() {
+                self.stereo.step(
+                    dt,
+                    self.snap.is_playing,
+                    has_content,
+                    &self.snap.stereo,
+                    self.snap.rms,
+                );
+            }
         }
 
         let wave_updated = self.snap.waveform_version != prev_wave_ver;
@@ -507,6 +522,7 @@ impl Render for LinvernoApp {
                                                     .child(row("I", "Track Information"))
                                                     .child(row("T", "Toggle Dark / Light"))
                                                     .child(row("R", "Cycle Spectrum Range"))
+                                                    .child(row("V", "Cycle Spectrum / Stereo View"))
                                                     .child(row("N", "Toggle Loudness Norm"))
                                             }),
                                     ),
@@ -517,7 +533,9 @@ impl Render for LinvernoApp {
                                 } else {
                                     format!("ACTIVE · {} FPS", self.fps_cap)
                                 }
-                            } else if self.spectrum.settled {
+                            } else if self.spectrum.settled
+                                && (!self.analyzer_view.shows_stereo() || self.stereo.settled)
+                            {
                                 "IDLE · 0 FPS".to_string()
                             } else {
                                 "DECAYING".to_string()

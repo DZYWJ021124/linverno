@@ -14,6 +14,7 @@ use crate::audio::{NormSource, SignalPathInfo, format_gain_db};
 use crate::fonts::{FONT_MONO, FONT_TITLE, title_font_fallbacks};
 use crate::library::fmt_time;
 use crate::spectrum::render_spectrum_canvas;
+use crate::stereo::{AnalyzerViewMode, high_band_color, render_stereo_canvas};
 use crate::theme::Palette;
 use crate::ui::{
     StudioKeyTone, StudioPopoverTrigger, cool_shadow_base, glacial_card_bg, glacial_card_border,
@@ -222,6 +223,8 @@ impl LinvernoApp {
         };
 
         let spec_snapshot = Arc::new(self.spectrum.clone());
+        let stereo_snapshot = Arc::new(self.stereo.clone());
+        let view_mode = self.analyzer_view;
 
         let mut chain_text = self.snap.chain_label.clone();
         if let Some(ref err) = self.snap.error {
@@ -1016,20 +1019,71 @@ impl LinvernoApp {
             .w_full()
             .p(px(18.0))
             .gap(px(14.0))
-            // Glacial frosted-glass spectrum display card
-            .child(
-                div()
-                    .id("spectrum-card")
-                    .relative()
+            // Glacial frosted-glass spectrum / polar stereo field display card
+            .child({
+                let high_dot_col = high_band_color(pal);
+                let mode_heading = match view_mode {
+                    AnalyzerViewMode::Spectrum => "SPECTRUM  ·  1/15 OCT",
+                    AnalyzerViewMode::Split => "SPECTRUM  +  POLAR STEREO FIELD",
+                    AnalyzerViewMode::Stereo => "POLAR STEREO FIELD  ·  MULTI-BAND",
+                };
+                let band_dot = |col: Hsla, lbl: &'static str| {
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(div().size(px(6.0)).rounded_full().bg(col))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(9.5))
+                                .text_color(pal.muted)
+                                .child(lbl),
+                        )
+                };
+                let view_pill = |id: &'static str, mode: AnalyzerViewMode| {
+                    let active = view_mode == mode;
+                    let active_bg = mix_col(pal.panel, pal.accent, lerp_f32(0.16, 0.24, d));
+                    let hover_bg = mix_col(pal.panel, pal.accent, lerp_f32(0.08, 0.14, d));
+                    div()
+                        .id(id)
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .h(px(19.0))
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family(FONT_MONO)
+                        .text_size(px(9.5))
+                        .font_weight(if active {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active { pal.accent } else { pal.muted })
+                        .when(active, |el| {
+                            el.bg(active_bg)
+                                .border_1()
+                                .border_color(pal.accent.alpha(lerp_f32(0.42, 0.48, d)))
+                        })
+                        .hover(move |s| {
+                            if active {
+                                s
+                            } else {
+                                s.bg(hover_bg).text_color(pal.text)
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, win, cx| {
+                            this.set_analyzer_view(mode, win, cx);
+                        }))
+                        .child(mode.short_label())
+                };
+
+                let spec_pane = div()
+                    .id("spectrum-pane")
                     .flex_1()
-                    .min_h(px(230.0))
-                    .w_full()
-                    .bg(glacial_card_bg(pal, 0.80))
-                    .border_1()
-                    .border_color(glacial_card_border(pal))
-                    .rounded(px(8.0))
-                    .shadow(glacial_card_shadows(pal))
-                    .p(px(8.0))
+                    .min_w(px(0.0))
+                    .h_full()
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         if !*hovered && this.spec_hover_pos.is_some() {
                             this.spec_hover_pos = None;
@@ -1040,12 +1094,150 @@ impl LinvernoApp {
                         this.spec_hover_pos = Some(ev.position);
                         cx.notify();
                     }))
-                    .child(render_spectrum_canvas(spec_snapshot, self.spec_hover_pos, pal))
+                    .child(render_spectrum_canvas(
+                        spec_snapshot,
+                        self.spec_hover_pos,
+                        pal,
+                    ));
+
+                let stereo_pane_compact = div()
+                    .id("stereo-pane-split")
+                    .w(px(274.0))
+                    .flex_shrink_0()
+                    .h_full()
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered && this.stereo_hover_pos.is_some() {
+                            this.stereo_hover_pos = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        this.stereo_hover_pos = Some(ev.position);
+                        cx.notify();
+                    }))
+                    .child(render_stereo_canvas(
+                        stereo_snapshot.clone(),
+                        self.stereo_hover_pos,
+                        true,
+                        pal,
+                    ));
+
+                let stereo_pane_full = div()
+                    .id("stereo-pane-full")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered && this.stereo_hover_pos.is_some() {
+                            this.stereo_hover_pos = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        this.stereo_hover_pos = Some(ev.position);
+                        cx.notify();
+                    }))
+                    .child(render_stereo_canvas(
+                        stereo_snapshot,
+                        self.stereo_hover_pos,
+                        false,
+                        pal,
+                    ));
+
+                v_flex()
+                    .id("spectrum-card")
+                    .relative()
+                    .flex_1()
+                    .min_h(px(230.0))
+                    .w_full()
+                    .bg(glacial_card_bg(pal, 0.80))
+                    .border_1()
+                    .border_color(glacial_card_border(pal))
+                    .rounded(px(8.0))
+                    .shadow(glacial_card_shadows(pal))
+                    .px(px(8.0))
+                    .pt(px(6.0))
+                    .pb(px(8.0))
+                    .gap(px(2.0))
+                    // Slim instrument header strip (mode label + band legend + SPEC/SPLIT/FIELD switch)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h(px(23.0))
+                            .px(px(4.0))
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pal.muted)
+                                            .child(mode_heading),
+                                    )
+                                    .when(view_mode.shows_stereo(), |row| {
+                                        row.child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(band_dot(pal.amber, "LOW"))
+                                                .child(band_dot(pal.accent, "MID"))
+                                                .child(band_dot(high_dot_col, "HIGH")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .p(px(2.0))
+                                    .rounded(px(5.5))
+                                    .bg(recessed_bay_bg(pal))
+                                    .shadow(recessed_bay_shadows(pal))
+                                    .child(view_pill("view-mode-spec", AnalyzerViewMode::Spectrum))
+                                    .child(view_pill("view-mode-split", AnalyzerViewMode::Split))
+                                    .child(view_pill("view-mode-field", AnalyzerViewMode::Stereo)),
+                            ),
+                    )
+                    // Main visualization body
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .flex()
+                            .child(match view_mode {
+                                AnalyzerViewMode::Spectrum => spec_pane.into_any_element(),
+                                AnalyzerViewMode::Split => h_flex()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .h_full()
+                                    .child(spec_pane)
+                                    .child(
+                                        div()
+                                            .w(px(1.0))
+                                            .h_full()
+                                            .py(px(8.0))
+                                            .child(
+                                                div()
+                                                    .size_full()
+                                                    .bg(pal.line.alpha(lerp_f32(0.70, 0.55, d))),
+                                            ),
+                                    )
+                                    .child(stereo_pane_compact)
+                                    .into_any_element(),
+                                AnalyzerViewMode::Stereo => stereo_pane_full.into_any_element(),
+                            }),
+                    )
                     .when(self.snap.device_lost, |card| {
                         card.child(
                             div()
                                 .absolute()
-                                .top(px(14.0))
+                                .top(px(34.0))
                                 .left_0()
                                 .right_0()
                                 .flex()
@@ -1075,8 +1267,8 @@ impl LinvernoApp {
                                         ),
                                 ),
                         )
-                    }),
-            )
+                    })
+            })
             // Glacial frosted-glass Transport + Album Cover + Recessed Waveform deck
             .child(
                 v_flex()

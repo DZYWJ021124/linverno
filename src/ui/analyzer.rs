@@ -14,7 +14,7 @@ use crate::audio::{NormSource, SignalPathInfo, format_gain_db};
 use crate::fonts::{FONT_MONO, FONT_TITLE, title_font_fallbacks};
 use crate::library::fmt_time;
 use crate::spectrum::render_spectrum_canvas;
-use crate::stereo::{AnalyzerViewMode, high_band_color, render_stereo_canvas};
+use crate::stereo::{AnalyzerViewMode, StereoLayout, high_band_color, render_stereo_canvas};
 use crate::theme::Palette;
 use crate::ui::{
     StudioKeyTone, StudioPopoverTrigger, cool_shadow_base, glacial_card_bg, glacial_card_border,
@@ -181,6 +181,7 @@ impl LinvernoApp {
     pub(crate) fn render_analyzer_page(
         &self,
         pal: Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let cur = self.current_track();
@@ -1019,14 +1020,22 @@ impl LinvernoApp {
             .w_full()
             .p(px(18.0))
             .gap(px(14.0))
-            // Glacial frosted-glass spectrum / polar stereo field display card
+            // Glacial frosted-glass spectrum / aspect-adaptive polar stereo field display card
             .child({
                 let high_dot_col = high_band_color(pal);
                 let mode_heading = match view_mode {
                     AnalyzerViewMode::Spectrum => "SPECTRUM  ·  1/15 OCT",
                     AnalyzerViewMode::Split => "SPECTRUM  +  POLAR STEREO FIELD",
-                    AnalyzerViewMode::Stereo => "POLAR STEREO FIELD  ·  MULTI-BAND",
                 };
+                let vp = window.viewport_size();
+                let card_w = (f32::from(vp.width) - 52.0).max(400.0);
+                let card_h = (f32::from(vp.height) - 340.0).max(200.0);
+                // Switch SPLIT smoothly between horizontal side-by-side (normal/wide) and
+                // vertical stacked strip (tall/square) so the 2:1 semicircle never sits in a void!
+                let split_stacked = card_w / card_h < 1.55;
+                let right_col_w = (card_w * 0.28).clamp(264.0, 380.0);
+                let bottom_strip_h = (card_h * 0.31).clamp(174.0, 218.0);
+
                 let band_dot = |col: Hsla, lbl: &'static str| {
                     h_flex()
                         .items_center()
@@ -1047,7 +1056,7 @@ impl LinvernoApp {
                     div()
                         .id(id)
                         .cursor_pointer()
-                        .px(px(8.0))
+                        .px(px(9.0))
                         .h(px(19.0))
                         .rounded(px(4.0))
                         .flex()
@@ -1083,6 +1092,7 @@ impl LinvernoApp {
                     .id("spectrum-pane")
                     .flex_1()
                     .min_w(px(0.0))
+                    .min_h(px(0.0))
                     .h_full()
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         if !*hovered && this.spec_hover_pos.is_some() {
@@ -1100,9 +1110,9 @@ impl LinvernoApp {
                         pal,
                     ));
 
-                let stereo_pane_compact = div()
-                    .id("stereo-pane-split")
-                    .w(px(274.0))
+                let stereo_pane_side = div()
+                    .id("stereo-pane-side")
+                    .w(px(right_col_w))
                     .flex_shrink_0()
                     .h_full()
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -1118,15 +1128,15 @@ impl LinvernoApp {
                     .child(render_stereo_canvas(
                         stereo_snapshot.clone(),
                         self.stereo_hover_pos,
-                        true,
+                        StereoLayout::SideColumn,
                         pal,
                     ));
 
-                let stereo_pane_full = div()
-                    .id("stereo-pane-full")
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h_full()
+                let stereo_pane_bottom = div()
+                    .id("stereo-pane-bottom")
+                    .w_full()
+                    .h(px(bottom_strip_h))
+                    .flex_shrink_0()
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         if !*hovered && this.stereo_hover_pos.is_some() {
                             this.stereo_hover_pos = None;
@@ -1140,7 +1150,7 @@ impl LinvernoApp {
                     .child(render_stereo_canvas(
                         stereo_snapshot,
                         self.stereo_hover_pos,
-                        false,
+                        StereoLayout::BottomStrip,
                         pal,
                     ));
 
@@ -1159,7 +1169,7 @@ impl LinvernoApp {
                     .pt(px(6.0))
                     .pb(px(8.0))
                     .gap(px(2.0))
-                    // Slim instrument header strip (mode label + band legend + SPEC/SPLIT/FIELD switch)
+                    // Slim instrument header strip (mode label + band legend + SPEC/SPLIT toggle)
                     .child(
                         h_flex()
                             .w_full()
@@ -1199,8 +1209,7 @@ impl LinvernoApp {
                                     .bg(recessed_bay_bg(pal))
                                     .shadow(recessed_bay_shadows(pal))
                                     .child(view_pill("view-mode-spec", AnalyzerViewMode::Spectrum))
-                                    .child(view_pill("view-mode-split", AnalyzerViewMode::Split))
-                                    .child(view_pill("view-mode-field", AnalyzerViewMode::Stereo)),
+                                    .child(view_pill("view-mode-split", AnalyzerViewMode::Split)),
                             ),
                     )
                     // Main visualization body
@@ -1212,6 +1221,24 @@ impl LinvernoApp {
                             .flex()
                             .child(match view_mode {
                                 AnalyzerViewMode::Spectrum => spec_pane.into_any_element(),
+                                AnalyzerViewMode::Split if split_stacked => v_flex()
+                                    .flex_1()
+                                    .min_h(px(0.0))
+                                    .w_full()
+                                    .child(spec_pane)
+                                    .child(
+                                        div()
+                                            .h(px(1.0))
+                                            .w_full()
+                                            .px(px(8.0))
+                                            .child(
+                                                div()
+                                                    .size_full()
+                                                    .bg(pal.line.alpha(lerp_f32(0.70, 0.55, d))),
+                                            ),
+                                    )
+                                    .child(stereo_pane_bottom)
+                                    .into_any_element(),
                                 AnalyzerViewMode::Split => h_flex()
                                     .flex_1()
                                     .min_w(px(0.0))
@@ -1228,9 +1255,8 @@ impl LinvernoApp {
                                                     .bg(pal.line.alpha(lerp_f32(0.70, 0.55, d))),
                                             ),
                                     )
-                                    .child(stereo_pane_compact)
+                                    .child(stereo_pane_side)
                                     .into_any_element(),
-                                AnalyzerViewMode::Stereo => stereo_pane_full.into_any_element(),
                             }),
                     )
                     .when(self.snap.device_lost, |card| {

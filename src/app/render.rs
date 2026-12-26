@@ -408,7 +408,9 @@ impl Render for LinvernoApp {
                                 1.0
                             })
                             .child(match self.page {
-                                Page::Analyzer => self.render_analyzer_page(pal, cx).into_any_element(),
+                                Page::Analyzer => {
+                                    self.render_analyzer_page(pal, window, cx).into_any_element()
+                                }
                                 Page::Library => {
                                     self.render_library_page(pal, window, cx).into_any_element()
                                 }
@@ -522,7 +524,7 @@ impl Render for LinvernoApp {
                                                     .child(row("I", "Track Information"))
                                                     .child(row("T", "Toggle Dark / Light"))
                                                     .child(row("R", "Cycle Spectrum Range"))
-                                                    .child(row("V", "Cycle Spectrum / Stereo View"))
+                                                    .child(row("V", "Toggle Stereo Field Split"))
                                                     .child(row("N", "Toggle Loudness Norm"))
                                             }),
                                     ),

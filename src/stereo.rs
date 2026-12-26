@@ -19,26 +19,25 @@ pub const STEREO_BINS: usize = 65;
 pub const STEREO_LO_HZ: f32 = 250.0;
 pub const STEREO_HI_HZ: f32 = 2500.0;
 
-const POLAR_PEAK_HOLD_SECS: f32 = 0.45;
-const POLAR_PEAK_GRAV_DB_S2: f32 = 115.0;
-const POLAR_PEAK_MAX_VEL: f32 = 150.0;
+/// Crisp peak-hold duration before gravity release (prioritizes live transient clarity).
+const POLAR_PEAK_HOLD_SECS: f32 = 0.34;
+const POLAR_PEAK_GRAV_DB_S2: f32 = 148.0;
+const POLAR_PEAK_MAX_VEL: f32 = 185.0;
 
-/// Analyzer card display mode (persisted in `settings.json`, cycled via card toggle, Settings menu, or `V`).
+/// Analyzer card display mode (persisted in `settings.json`, toggled via card pill, Settings, or `V`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AnalyzerViewMode {
     #[default]
     Spectrum,
     Split,
-    Stereo,
 }
 
 impl AnalyzerViewMode {
-    pub const ALL: [Self; 3] = [Self::Spectrum, Self::Split, Self::Stereo];
+    pub const ALL: [Self; 2] = [Self::Spectrum, Self::Split];
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "split" => Self::Split,
-            "stereo" | "field" => Self::Stereo,
+            "split" | "stereo" | "field" => Self::Split,
             _ => Self::Spectrum,
         }
     }
@@ -47,15 +46,13 @@ impl AnalyzerViewMode {
         match self {
             Self::Spectrum => "spectrum",
             Self::Split => "split",
-            Self::Stereo => "stereo",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Spectrum => "Spectrum",
+            Self::Spectrum => "Spectrum Only",
             Self::Split => "Split (Spectrum + Field)",
-            Self::Stereo => "Stereo Field",
         }
     }
 
@@ -63,27 +60,29 @@ impl AnalyzerViewMode {
         match self {
             Self::Spectrum => "SPEC",
             Self::Split => "SPLIT",
-            Self::Stereo => "FIELD",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
             Self::Spectrum => Self::Split,
-            Self::Split => Self::Stereo,
-            Self::Stereo => Self::Spectrum,
+            Self::Split => Self::Spectrum,
         }
     }
 
     #[inline]
-    pub fn shows_spectrum(self) -> bool {
-        !matches!(self, Self::Stereo)
-    }
-
-    #[inline]
     pub fn shows_stereo(self) -> bool {
-        !matches!(self, Self::Spectrum)
+        matches!(self, Self::Split)
     }
+}
+
+/// Adaptive container orientation for the stereo field panel in `SPLIT` mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StereoLayout {
+    /// Side column beside the spectrum (normal, wide, and ultra-wide windows).
+    SideColumn,
+    /// Full-width horizontal strip beneath the spectrum (tall / square windows).
+    BottomStrip,
 }
 
 /// Exact angle in radians (`-π/2 .. +π/2`, `0` = Center up) for polar bin `idx` (`0..STEREO_BINS`).
@@ -134,7 +133,7 @@ impl Default for StereoFrame {
     }
 }
 
-/// Smoothed UI display state for the Polar Stereo Field + Phase Correlation meters.
+/// High-responsiveness UI display state for the Polar Stereo Field + Phase Correlation meters.
 #[derive(Clone)]
 pub struct StereoState {
     pub total: [f32; STEREO_BINS],
@@ -200,6 +199,10 @@ impl StereoState {
         self.settled = false;
     }
 
+    /// Advances display ballistics with response speed prioritized first:
+    /// - Instantaneous 1-frame transient attack (`0.97`, locked to `SpectrumState`) + brisk `0.26` release
+    /// - Snappy directional needle & M/S gauges (`0.72` attack / `0.34` release)
+    /// - Fast correlation tracking (`0.46`) to catch transient phase drops immediately
     pub fn step(
         &mut self,
         dt: f32,
@@ -217,11 +220,12 @@ impl StereoState {
             self.settled = false;
         }
 
-        // Crisp attack + fluid musical release for polar petals, steadier smoothing for needle gauges
-        let k_atk = 1.0 - (1.0 - 0.86_f32).powf(dt * 60.0);
-        let k_rel = 1.0 - (1.0 - 0.18_f32).powf(dt * 60.0);
-        let k_gauge = 1.0 - (1.0 - 0.18_f32).powf(dt * 60.0);
-        let k_decay = 1.0 - (1.0 - 0.14_f32).powf(dt * 60.0);
+        let k_atk = 1.0 - (1.0 - 0.97_f32).powf(dt * 60.0);
+        let k_rel = 1.0 - (1.0 - 0.26_f32).powf(dt * 60.0);
+        let k_fast_up = 1.0 - (1.0 - 0.72_f32).powf(dt * 60.0);
+        let k_fast_dn = 1.0 - (1.0 - 0.34_f32).powf(dt * 60.0);
+        let k_corr = 1.0 - (1.0 - 0.46_f32).powf(dt * 60.0);
+        let k_decay = 1.0 - (1.0 - 0.24_f32).powf(dt * 60.0);
 
         let target_corr = if has_signal { frame.correlation } else { 0.0 };
         let target_cl = if has_signal { frame.corr_low } else { 0.0 };
@@ -232,16 +236,28 @@ impl StereoState {
         let target_m = if has_signal { frame.rms_m } else { 0.0 };
         let target_s = if has_signal { frame.rms_s } else { 0.0 };
 
-        let kg = if has_signal { k_gauge } else { k_decay };
-        self.correlation += (target_corr - self.correlation) * kg;
-        self.corr_low += (target_cl - self.corr_low) * kg;
-        self.corr_mid += (target_cm - self.corr_mid) * kg;
-        self.corr_high += (target_ch - self.corr_high) * kg;
-        self.balance += (target_bal - self.balance) * kg;
-        self.width += (target_wid - self.width) * kg;
-        self.rms_m += (target_m - self.rms_m) * kg;
-        self.rms_s += (target_s - self.rms_s) * kg;
-        self.rms += (eff_rms - self.rms) * kg;
+        let kc = if has_signal { k_corr } else { k_decay };
+        self.correlation += (target_corr - self.correlation) * kc;
+        self.corr_low += (target_cl - self.corr_low) * kc;
+        self.corr_mid += (target_cm - self.corr_mid) * kc;
+        self.corr_high += (target_ch - self.corr_high) * kc;
+
+        // Snappy directional needle & M/S energy tracking
+        let step_asym = |cur: &mut f32, target: f32| {
+            let k = if !has_signal {
+                k_decay
+            } else if target.abs() > cur.abs() {
+                k_fast_up
+            } else {
+                k_fast_dn
+            };
+            *cur += (target - *cur) * k;
+        };
+        step_asym(&mut self.balance, target_bal);
+        step_asym(&mut self.width, target_wid);
+        step_asym(&mut self.rms_m, target_m);
+        step_asym(&mut self.rms_s, target_s);
+        step_asym(&mut self.rms, eff_rms);
 
         let mut all_settled = !has_signal
             && self.correlation.abs() < 0.002
@@ -322,8 +338,7 @@ fn normalize_floor(db_floor: f32) -> f32 {
 }
 
 /// Maps calibrated polar sector dBFS to `[0.0, 1.0]` radial radius using the active dynamic range
-/// with slight headroom tuning so `-18 LUFS` masters fill ~65–85% of the stage while quiet passages
-/// remain gracefully legible.
+/// with headroom tuned so `-18 LUFS` masters fill ~68–88% of the stage while quiet passages remain clear.
 #[inline]
 fn polar_db_to_radius(db: f32, db_floor: f32, visual_lift_db: f32) -> f32 {
     let eff_floor = if db_floor <= -90.0 {
@@ -339,17 +354,16 @@ fn polar_db_to_radius(db: f32, db_floor: f32, visual_lift_db: f32) -> f32 {
         return 0.0;
     }
     let norm = ((shifted - eff_floor) / (eff_ceil - eff_floor)).clamp(0.0, 1.0);
-    norm.powf(1.12)
+    norm.powf(1.08)
 }
 
-/// Mild 3-tap angular smoothing `[0.16, 0.68, 0.16]` on visual radii so multi-band petals form
-/// fluid acoustic lobes while keeping centered mono spikes razor-sharp.
+/// Tight 3-tap angular smoothing `[0.10, 0.80, 0.10]` preserving sharp directional azimuth accuracy.
 fn smooth_radii(src: &[f32; STEREO_BINS]) -> [f32; STEREO_BINS] {
     let mut out = [0.0_f32; STEREO_BINS];
     for i in 0..STEREO_BINS {
         let prev = if i > 0 { src[i - 1] } else { src[i] };
         let next = if i + 1 < STEREO_BINS { src[i + 1] } else { src[i] };
-        out[i] = 0.16 * prev + 0.68 * src[i] + 0.16 * next;
+        out[i] = 0.10 * prev + 0.80 * src[i] + 0.10 * next;
     }
     out
 }
@@ -359,7 +373,6 @@ fn polar_xy(cx: f32, cy: f32, r: f32, angle_rad: f32) -> (f32, f32) {
     (cx + r * angle_rad.sin(), cy - r * angle_rad.cos())
 }
 
-/// Appends a closed wedge/sector fill from `(cx, cy)` spanning `[ang0, ang1]` at radius `r`.
 fn push_wedge(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, ang0: f32, ang1: f32, segs: usize) {
     let segs = segs.max(2);
     pb.move_to(point(px(cx), px(cy)));
@@ -371,7 +384,6 @@ fn push_wedge(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, ang0: f32, ang1: f
     pb.close();
 }
 
-/// Appends an analytical Slug-AA circular arc ribbon of radius `r` and half-width `hw`.
 fn push_arc_ribbon(
     pb: &mut PathBuilder,
     cx: f32,
@@ -400,7 +412,6 @@ fn push_arc_ribbon(
     pb.close();
 }
 
-/// Appends a crisp anti-aliased line segment quad of half-width `hw` into a `PathBuilder::fill()`.
 fn push_line_ribbon(pb: &mut PathBuilder, x0: f32, y0: f32, x1: f32, y1: f32, hw: f32) {
     let dx = x1 - x0;
     let dy = y1 - y0;
@@ -417,7 +428,6 @@ fn push_line_ribbon(pb: &mut PathBuilder, x0: f32, y0: f32, x1: f32, y1: f32, hw
     pb.close();
 }
 
-/// Appends a continuous ribbon outline along a polyline `pts` using clamped vertex normals.
 fn push_polyline_ribbon(pb: &mut PathBuilder, pts: &[(f32, f32)], hw: f32) {
     let n = pts.len();
     if n < 2 {
@@ -453,8 +463,12 @@ fn push_polyline_ribbon(pb: &mut PathBuilder, pts: &[(f32, f32)], hw: f32) {
     pb.close();
 }
 
-/// Builds a closed polar fan polygon from `(cx, cy)` through the 65 angular vertices.
-fn build_polar_fan_path(cx: f32, cy: f32, radius: f32, radii: &[f32; STEREO_BINS]) -> Option<(gpui_kit::Path, Vec<(f32, f32)>)> {
+fn build_polar_fan_path(
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    radii: &[f32; STEREO_BINS],
+) -> Option<(gpui_kit::Path, Vec<(f32, f32)>)> {
     let mut pts = Vec::with_capacity(STEREO_BINS);
     let mut any = false;
     for (i, &rn) in radii.iter().enumerate() {
@@ -588,7 +602,6 @@ fn paint_text_right(
     tw
 }
 
-/// Paints a recessed glacial bipolar meter bar (`-1` .. `0` .. `+1`) used for Phase Correlation and Balance.
 #[allow(clippy::too_many_arguments)]
 fn paint_bipolar_bar(
     window: &mut Window,
@@ -633,7 +646,6 @@ fn paint_bipolar_bar(
     let inner_h = (h - 2.0).max(2.0);
     let mid_x = inner_x + inner_w * 0.5;
 
-    // Subtle zone divider ticks (-0.5, 0, +0.5)
     let tick_col = pal.muted.alpha(lerp_f32(0.35, 0.30, d));
     for frac in [0.25_f32, 0.50, 0.75] {
         let tx = (inner_x + inner_w * frac).round();
@@ -657,18 +669,20 @@ fn paint_bipolar_bar(
             window.paint_quad(PaintQuad {
                 bounds: Bounds::new(point(px(fx0), px(inner_y)), size(px(fw), px(inner_h))),
                 corner_radii: Corners::all(px(inner_h * 0.45)),
-                background: fill_col.alpha(lerp_f32(0.75, 0.82, d)).into(),
+                background: fill_col.alpha(lerp_f32(0.76, 0.84, d)).into(),
                 border_widths: Edges::default(),
                 border_color: transparent_black(),
                 border_style: BorderStyle::Solid,
             });
         }
-        // Bright needle cursor bead
         let bead_w = 3.0_f32;
         let bx = (cur_x - bead_w * 0.5).clamp(inner_x, inner_x + inner_w - bead_w);
         let bead_col = lerp_color(fill_col, Hsla::white(), lerp_f32(0.18, 0.50, d));
         window.paint_quad(PaintQuad {
-            bounds: Bounds::new(point(px(bx), px(inner_y - 0.5)), size(px(bead_w), px(inner_h + 1.0))),
+            bounds: Bounds::new(
+                point(px(bx), px(inner_y - 0.5)),
+                size(px(bead_w), px(inner_h + 1.0)),
+            ),
             corner_radii: Corners::all(px(1.5)),
             background: bead_col.into(),
             border_widths: Edges::default(),
@@ -678,7 +692,6 @@ fn paint_bipolar_bar(
     }
 }
 
-/// Paints a recessed unipolar telemetry bar (`0.0 .. 1.0`).
 #[allow(clippy::too_many_arguments)]
 fn paint_unipolar_bar(
     window: &mut Window,
@@ -735,13 +748,654 @@ fn paint_unipolar_bar(
     }
 }
 
-/// Renders the Polar Multi-Band Stereo Field instrument + Phase Correlation & spatial telemetry.
-/// - `compact = true`: Split-mode right bay (radar + phase correlation bar + compact telemetry row).
-/// - `compact = false`: Full-width flagship Stereo Field stage (large radar + studio telemetry sidebar).
+/// Paints the semicircular Polar Stereo Field radar with crystal-clear glacial single-fill body
+/// + crisp non-muddy `LOW / MID / HIGH` vector contour lines + peak halo + directional compass needle.
+#[allow(clippy::too_many_arguments)]
+fn paint_polar_radar(
+    window: &mut Window,
+    cx: &mut App,
+    state: &StereoState,
+    hover_pos: Option<Point<Pixels>>,
+    center_x: f32,
+    center_y: f32,
+    r_max: f32,
+    pill_bounds_x: (f32, f32),
+    pill_y: f32,
+    show_ring_labels: bool,
+    font: &Font,
+    font_bold: &Font,
+    pal: Palette,
+) {
+    let d = pal_darkness(pal);
+    let high_col = high_band_color(pal);
+    let mid_col = pal.accent;
+    let low_col = pal.amber;
+
+    // 1. Background stage shading: normal stereo cone (-45°..+45°) vs outer ±S anti-phase wings
+    {
+        let mut safe_cone = PathBuilder::fill();
+        push_wedge(
+            &mut safe_cone,
+            center_x,
+            center_y,
+            r_max,
+            -FRAC_PI_2 * 0.5,
+            FRAC_PI_2 * 0.5,
+            32,
+        );
+        if let Ok(path) = safe_cone.build() {
+            window.paint_path(path, pal.accent.alpha(lerp_f32(0.045, 0.055, d)));
+        }
+
+        let anti_phase_pulse = if state.rms > 1e-4 && state.correlation < -0.05 {
+            ((-state.correlation - 0.05) / 0.95).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut side_wings = PathBuilder::fill();
+        push_wedge(
+            &mut side_wings,
+            center_x,
+            center_y,
+            r_max,
+            -FRAC_PI_2,
+            -FRAC_PI_2 * 0.5,
+            18,
+        );
+        push_wedge(
+            &mut side_wings,
+            center_x,
+            center_y,
+            r_max,
+            FRAC_PI_2 * 0.5,
+            FRAC_PI_2,
+            18,
+        );
+        if let Ok(path) = side_wings.build() {
+            let wing_col = if anti_phase_pulse > 0.01 {
+                lerp_color(pal.amber, pal.danger, anti_phase_pulse)
+                    .alpha(lerp_f32(0.035, 0.045, d) + anti_phase_pulse * 0.14)
+            } else {
+                pal.amber.alpha(lerp_f32(0.022, 0.028, d))
+            };
+            window.paint_path(path, wing_col);
+        }
+    }
+
+    // 2. Precision etched polar reticle (2 batched Slug GPU calls)
+    {
+        let mut minor_pb = PathBuilder::fill();
+        for &ring_f in &[0.25_f32, 0.50, 0.75] {
+            push_arc_ribbon(
+                &mut minor_pb,
+                center_x,
+                center_y,
+                r_max * ring_f,
+                0.45,
+                -FRAC_PI_2,
+                FRAC_PI_2,
+                56,
+            );
+        }
+        for &deg in &[-67.5_f32, -22.5, 22.5, 67.5] {
+            let a = deg.to_radians();
+            let (ex, ey) = polar_xy(center_x, center_y, r_max, a);
+            push_line_ribbon(&mut minor_pb, center_x, center_y, ex, ey, 0.42);
+        }
+        if let Ok(path) = minor_pb.build() {
+            window.paint_path(path, pal.grid);
+        }
+
+        let mut major_pb = PathBuilder::fill();
+        push_arc_ribbon(
+            &mut major_pb,
+            center_x,
+            center_y,
+            r_max,
+            0.58,
+            -FRAC_PI_2,
+            FRAC_PI_2,
+            72,
+        );
+        push_line_ribbon(
+            &mut major_pb,
+            center_x - r_max,
+            center_y,
+            center_x + r_max,
+            center_y,
+            0.58,
+        );
+        for &deg in &[-45.0_f32, 0.0, 45.0] {
+            let a = deg.to_radians();
+            let (ex, ey) = polar_xy(center_x, center_y, r_max, a);
+            push_line_ribbon(&mut major_pb, center_x, center_y, ex, ey, 0.52);
+        }
+        if let Ok(path) = major_pb.build() {
+            window.paint_path(path, pal.grid_major);
+        }
+    }
+
+    // 3. Cardinal azimuth annotations (`-S`, `L`, `C`, `R`, `+S`)
+    {
+        let lbl_pad = if r_max < 115.0 { 11.0 } else { 13.0 };
+        let lbl_sz = if r_max < 115.0 { 9.5 } else { 10.5 };
+        let (cx_l, cy_l) = polar_xy(center_x, center_y, r_max + lbl_pad, -FRAC_PI_2 * 0.5);
+        let (cx_r, cy_r) = polar_xy(center_x, center_y, r_max + lbl_pad, FRAC_PI_2 * 0.5);
+        let (cx_c, cy_c) = polar_xy(center_x, center_y, r_max + lbl_pad - 1.0, 0.0);
+
+        paint_text(window, cx, font_bold, lbl_sz, pal.text.alpha(0.85), "C", cx_c, cy_c - 6.0, true);
+        paint_text(window, cx, font_bold, lbl_sz, pal.accent, "L", cx_l, cy_l - 6.0, true);
+        paint_text(window, cx, font_bold, lbl_sz, pal.accent, "R", cx_r, cy_r - 6.0, true);
+
+        let side_lbl_col = pal.amber.alpha(lerp_f32(0.80, 0.72, d));
+        paint_text(
+            window,
+            cx,
+            font,
+            lbl_sz - 1.0,
+            side_lbl_col,
+            "-S",
+            center_x - r_max - 10.0,
+            center_y - 6.0,
+            true,
+        );
+        paint_text(
+            window,
+            cx,
+            font,
+            lbl_sz - 1.0,
+            side_lbl_col,
+            "+S",
+            center_x + r_max + 10.0,
+            center_y - 6.0,
+            true,
+        );
+
+        if show_ring_labels && r_max >= 112.0 {
+            let eff_floor = if state.db_floor <= -90.0 {
+                -84.0_f32
+            } else if state.db_floor >= -64.0 {
+                -56.0_f32
+            } else {
+                -66.0_f32
+            };
+            let eff_ceil = -4.0_f32;
+            let db_at = |rf: f32| -> i32 {
+                (eff_floor + rf.powf(1.0 / 1.08) * (eff_ceil - eff_floor)).round() as i32
+            };
+            let lbl_50 = format!("{}", db_at(0.50));
+            let lbl_75 = format!("{}", db_at(0.75));
+            for (rf, txt) in [
+                (0.50_f32, lbl_50.as_str()),
+                (0.75_f32, lbl_75.as_str()),
+                (1.00_f32, "-4dB"),
+            ] {
+                paint_text(
+                    window,
+                    cx,
+                    font,
+                    8.5,
+                    pal.muted.alpha(0.65),
+                    txt,
+                    center_x + r_max * rf - 2.0,
+                    center_y + 3.0,
+                    true,
+                );
+            }
+        }
+    }
+
+    // 4. Compute smoothed radii for Total, High, Mid, Low, and Peak contour
+    let floor = state.db_floor;
+    let mut raw_tot = [0.0_f32; STEREO_BINS];
+    let mut raw_hi = [0.0_f32; STEREO_BINS];
+    let mut raw_mid = [0.0_f32; STEREO_BINS];
+    let mut raw_lo = [0.0_f32; STEREO_BINS];
+    let mut raw_pk = [0.0_f32; STEREO_BINS];
+
+    for i in 0..STEREO_BINS {
+        raw_tot[i] = polar_db_to_radius(state.total[i], floor, 0.0);
+        raw_hi[i] = polar_db_to_radius(state.high[i], floor, 5.5);
+        raw_mid[i] = polar_db_to_radius(state.mid[i], floor, 1.5);
+        raw_lo[i] = polar_db_to_radius(state.low[i], floor, -1.0);
+        raw_pk[i] = polar_db_to_radius(state.peak[i], floor, 0.0);
+    }
+
+    let r_tot = smooth_radii(&raw_tot);
+    let r_hi = smooth_radii(&raw_hi);
+    let r_mid = smooth_radii(&raw_mid);
+    let r_lo = smooth_radii(&raw_lo);
+    let r_pk = smooth_radii(&raw_pk);
+
+    // 4a. ONE clean translucent glacial-cyan gradient fill for Total energy (zero muddy orange+cyan mixing!)
+    if let Some((fan, _)) = build_polar_fan_path(center_x, center_y, r_max, &r_tot) {
+        let top_col = lerp_color(pal.accent, rgb(0x88f4fa).into(), d * 0.45)
+            .alpha(lerp_f32(0.28, 0.30, d));
+        let bot_col = pal.accent_dim.alpha(lerp_f32(0.05, 0.06, d));
+        let grad = linear_gradient(
+            180.0,
+            linear_color_stop(top_col, 0.0),
+            linear_color_stop(bot_col, 1.0),
+        );
+        window.paint_path(fan, grad);
+    }
+
+    // 4b. High-band crystal contour ribbon (subtle icy whisper + crisp outline)
+    if let Some((fan, pts)) = build_polar_fan_path(center_x, center_y, r_max, &r_hi) {
+        window.paint_path(fan, high_col.alpha(lerp_f32(0.055, 0.065, d)));
+        let mut stroke = PathBuilder::fill();
+        push_polyline_ribbon(&mut stroke, &pts, 0.72);
+        if let Ok(sp) = stroke.build() {
+            window.paint_path(sp, high_col.alpha(lerp_f32(0.76, 0.78, d)));
+        }
+    }
+
+    // 4c. Mid-band glacial cyan contour ribbon (no stacked murky fill — stays razor crisp!)
+    if let Some((_, pts)) = build_polar_fan_path(center_x, center_y, r_max, &r_mid) {
+        let mut stroke = PathBuilder::fill();
+        push_polyline_ribbon(&mut stroke, &pts, 0.88);
+        if let Ok(sp) = stroke.build() {
+            window.paint_path(sp, mid_col.alpha(lerp_f32(0.92, 0.94, d)));
+        }
+    }
+
+    // 4d. Low-band concert amber contour ribbon (pure crisp warm outline — zero muddy fill!)
+    if let Some((_, pts)) = build_polar_fan_path(center_x, center_y, r_max, &r_lo) {
+        let mut stroke = PathBuilder::fill();
+        push_polyline_ribbon(&mut stroke, &pts, 0.95);
+        if let Ok(sp) = stroke.build() {
+            window.paint_path(sp, low_col.alpha(lerp_f32(0.92, 0.94, d)));
+        }
+    }
+
+    // 4e. Fine frosted peak-hold outer contour (ice-cyan inside ±45°, warm amber outside ±45°)
+    if let Some((_, pk_pts)) = build_polar_fan_path(center_x, center_y, r_max, &r_pk) {
+        let mut inner_pk = PathBuilder::fill();
+        let mut outer_pk = PathBuilder::fill();
+        let mut has_inner = false;
+        let mut has_outer = false;
+        for i in 0..(STEREO_BINS - 1) {
+            if r_pk[i] <= 0.01 && r_pk[i + 1] <= 0.01 {
+                continue;
+            }
+            let is_out_zone = i < 16 || i >= 48;
+            let (x0, y0) = pk_pts[i];
+            let (x1, y1) = pk_pts[i + 1];
+            if is_out_zone {
+                push_line_ribbon(&mut outer_pk, x0, y0, x1, y1, 0.68);
+                has_outer = true;
+            } else {
+                push_line_ribbon(&mut inner_pk, x0, y0, x1, y1, 0.62);
+                has_inner = true;
+            }
+        }
+        let pk_cool = lerp_color(pal.accent, rgb(0xeafcff).into(), lerp_f32(0.10, 0.72, d));
+        if has_inner {
+            if let Ok(p) = inner_pk.build() {
+                window.paint_path(p, pk_cool.alpha(lerp_f32(0.55, 0.76, d)));
+            }
+        }
+        if has_outer {
+            if let Ok(p) = outer_pk.build() {
+                window.paint_path(p, pal.amber.alpha(lerp_f32(0.75, 0.84, d)));
+            }
+        }
+    }
+
+    // 4f. Instantaneous directional centroid compass needle
+    if state.rms > 2e-4 {
+        let dir_angle = state.balance.clamp(-1.0, 1.0) * (FRAC_PI_2 * 0.5);
+        let rms_db = 20.0 * (state.rms + 1e-9).log10();
+        let needle_r = r_max * polar_db_to_radius(rms_db, floor, 4.0).clamp(0.18, 0.96);
+        let (nx, ny) = polar_xy(center_x, center_y, needle_r, dir_angle);
+        let mut needle = PathBuilder::fill();
+        push_line_ribbon(&mut needle, center_x, center_y, nx, ny, 0.72);
+        if let Ok(p) = needle.build() {
+            let ncol = lerp_color(pal.accent, Hsla::white(), lerp_f32(0.08, 0.45, d));
+            window.paint_path(p, ncol.alpha(lerp_f32(0.58, 0.68, d)));
+        }
+        let tip_col = lerp_color(pal.accent, Hsla::white(), lerp_f32(0.16, 0.65, d));
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(point(px(nx - 2.5), px(ny - 2.5)), size(px(5.0), px(5.0))),
+            corner_radii: Corners::all(px(2.5)),
+            background: tip_col.into(),
+            border_widths: Edges::default(),
+            border_color: transparent_black(),
+            border_style: BorderStyle::Solid,
+        });
+    }
+
+    // Center origin pivot jewel
+    window.paint_quad(PaintQuad {
+        bounds: Bounds::new(
+            point(px(center_x - 2.5), px(center_y - 2.5)),
+            size(px(5.0), px(5.0)),
+        ),
+        corner_radii: Corners::all(px(2.5)),
+        background: pal.accent.alpha(0.88).into(),
+        border_widths: Edges::default(),
+        border_color: transparent_black(),
+        border_style: BorderStyle::Solid,
+    });
+
+    // 5. Interactive hover azimuth probe inside the polar semicircle
+    if let Some(hp) = hover_pos {
+        let mx: f32 = hp.x.into();
+        let my: f32 = hp.y.into();
+        let dx = mx - center_x;
+        let dy = center_y - my;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dy >= -6.0 && dist >= 8.0 && dist <= r_max + 14.0 {
+            let ang = dx.atan2(dy.max(0.001)).clamp(-FRAC_PI_2, FRAC_PI_2);
+            let bin_f = ((ang + FRAC_PI_2) / PI) * ((STEREO_BINS - 1) as f32);
+            let bin_idx = (bin_f.round() as isize).clamp(0, (STEREO_BINS - 1) as isize) as usize;
+            let snapped_ang = stereo_bin_angle_rad(bin_idx);
+            let (rx, ry) = polar_xy(center_x, center_y, r_max, snapped_ang);
+
+            let mut ray = PathBuilder::fill();
+            push_line_ribbon(&mut ray, center_x, center_y, rx, ry, 0.55);
+            if let Ok(p) = ray.build() {
+                window.paint_path(p, pal.accent.alpha(lerp_f32(0.55, 0.65, d)));
+            }
+
+            let (px_pt, py_pt) = polar_xy(center_x, center_y, r_tot[bin_idx] * r_max, snapped_ang);
+            window.paint_quad(PaintQuad {
+                bounds: Bounds::new(point(px(px_pt - 2.5), px(py_pt - 2.5)), size(px(5.0), px(5.0))),
+                corner_radii: Corners::all(px(2.5)),
+                background: lerp_color(pal.accent, Hsla::white(), 0.45).into(),
+                border_widths: Edges::default(),
+                border_color: transparent_black(),
+                border_style: BorderStyle::Solid,
+            });
+
+            let deg = snapped_ang.to_degrees();
+            let az_str = format_azimuth_deg(deg);
+            let tot_db = state.total[bin_idx];
+            let dom_band = if state.low[bin_idx] >= state.mid[bin_idx]
+                && state.low[bin_idx] >= state.high[bin_idx]
+            {
+                "LOW"
+            } else if state.mid[bin_idx] >= state.high[bin_idx] {
+                "MID"
+            } else {
+                "HIGH"
+            };
+            let readout = if tot_db > floor + 0.5 {
+                format!("{az_str}  ·  {tot_db:.1} dB  ·  {dom_band}")
+            } else {
+                format!("{az_str}  ·  — dB")
+            };
+
+            let run = TextRun {
+                len: readout.len(),
+                font: font_bold.clone(),
+                color: pal.text,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window
+                .text_system()
+                .shape_line(readout.into(), px(10.0), &[run], None);
+            let tw: f32 = shaped.width.into();
+            let pill_w = tw + 14.0;
+            let pill_h = 19.0_f32;
+            let pill_x = (center_x - pill_w * 0.5)
+                .clamp(pill_bounds_x.0, (pill_bounds_x.1 - pill_w).max(pill_bounds_x.0));
+
+            window.paint_quad(PaintQuad {
+                bounds: Bounds::new(
+                    point(px(pill_x), px(pill_y)),
+                    size(px(pill_w), px(pill_h)),
+                ),
+                corner_radii: Corners::all(px(4.5)),
+                background: pal.panel.alpha(lerp_f32(0.95, 0.93, d)).into(),
+                border_widths: Edges::all(px(1.0)),
+                border_color: pal.accent.alpha(lerp_f32(0.42, 0.52, d)),
+                border_style: BorderStyle::Solid,
+            });
+            let _ = shaped.paint(
+                point(px(pill_x + 7.0), px(pill_y + 3.0)),
+                px(13.0),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_phase_block(
+    window: &mut Window,
+    cx: &mut App,
+    state: &StereoState,
+    sig_active: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    font: &Font,
+    font_bold: &Font,
+    pal: Palette,
+) -> f32 {
+    let corr_val = state.correlation;
+    let corr_col = if sig_active { corr_color(corr_val, pal) } else { pal.muted };
+    let corr_str = if sig_active { format!("{corr_val:+.2}") } else { "—".to_string() };
+    paint_text(window, cx, font_bold, 9.5, pal.muted, "PHASE CORRELATION", x, y, false);
+    paint_text_right(window, cx, font_bold, 10.5, corr_col, &corr_str, x + w, y - 0.5);
+    paint_bipolar_bar(window, x, y + 15.0, w, 9.0, corr_val, sig_active, corr_col, pal);
+    paint_text(window, cx, font, 8.5, pal.danger.alpha(0.75), "-1", x, y + 27.0, false);
+    paint_text(window, cx, font, 8.5, pal.muted, "0", x + w * 0.5, y + 27.0, true);
+    paint_text_right(window, cx, font, 8.5, pal.accent.alpha(0.85), "+1", x + w, y + 27.0);
+    y + 38.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_balance_block(
+    window: &mut Window,
+    cx: &mut App,
+    state: &StereoState,
+    sig_active: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    font: &Font,
+    font_bold: &Font,
+    pal: Palette,
+) -> f32 {
+    let bal_str = if sig_active {
+        format_balance_label(state.balance)
+    } else {
+        "—".to_string()
+    };
+    paint_text(window, cx, font_bold, 9.5, pal.muted, "L / R BALANCE", x, y, false);
+    paint_text_right(window, cx, font_bold, 10.0, pal.accent, &bal_str, x + w, y - 0.5);
+    paint_bipolar_bar(window, x, y + 15.0, w, 8.0, state.balance, sig_active, pal.accent, pal);
+    paint_text(window, cx, font, 8.5, pal.muted, "L", x, y + 26.0, false);
+    paint_text(window, cx, font, 8.5, pal.muted, "C", x + w * 0.5, y + 26.0, true);
+    paint_text_right(window, cx, font, 8.5, pal.muted, "R", x + w, y + 26.0);
+    y + 37.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_width_block(
+    window: &mut Window,
+    cx: &mut App,
+    state: &StereoState,
+    sig_active: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    font_bold: &Font,
+    pal: Palette,
+) -> f32 {
+    let wid_pct = (state.width * 100.0).round() as i32;
+    let wid_col = if !sig_active {
+        pal.muted
+    } else if state.width > 1.15 {
+        pal.amber
+    } else {
+        pal.accent
+    };
+    let wid_tag = if !sig_active {
+        "—".to_string()
+    } else if wid_pct <= 6 {
+        format!("{wid_pct}% MONO")
+    } else if wid_pct > 115 {
+        format!("{wid_pct}% WIDE")
+    } else {
+        format!("{wid_pct}%")
+    };
+    paint_text(window, cx, font_bold, 9.5, pal.muted, "STEREO WIDTH", x, y, false);
+    paint_text_right(window, cx, font_bold, 10.0, wid_col, &wid_tag, x + w, y - 0.5);
+    paint_unipolar_bar(
+        window,
+        x,
+        y + 15.0,
+        w,
+        8.0,
+        if sig_active { (state.width / 1.5).clamp(0.0, 1.0) } else { 0.0 },
+        pal.accent_dim,
+        wid_col,
+        pal,
+    );
+    y + 27.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_ms_block(
+    window: &mut Window,
+    cx: &mut App,
+    state: &StereoState,
+    sig_active: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    font_bold: &Font,
+    pal: Palette,
+) -> f32 {
+    let m_db = 20.0 * (state.rms_m + 1e-9).log10();
+    let s_db = 20.0 * (state.rms_s + 1e-9).log10();
+    let m_frac = if sig_active { ((m_db + 54.0) / 54.0).clamp(0.0, 1.0) } else { 0.0 };
+    let s_frac = if sig_active { ((s_db + 54.0) / 54.0).clamp(0.0, 1.0) } else { 0.0 };
+    let bar_w = (w - 30.0).max(40.0);
+
+    paint_text(window, cx, font_bold, 9.0, pal.muted, "MID", x, y, false);
+    paint_unipolar_bar(window, x + 30.0, y + 2.0, bar_w, 7.0, m_frac, pal.accent_dim, pal.accent, pal);
+    paint_text(window, cx, font_bold, 9.0, pal.muted, "SIDE", x, y + 15.0, false);
+    paint_unipolar_bar(
+        window,
+        x + 30.0,
+        y + 17.0,
+        bar_w,
+        7.0,
+        s_frac,
+        pal.amber.alpha(0.65),
+        pal.amber,
+        pal,
+    );
+    y + 29.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_band_phase_block(
+    window: &mut Window,
+    cx: &mut App,
+    state: &StereoState,
+    sig_active: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    row_h: f32,
+    font: &Font,
+    font_bold: &Font,
+    pal: Palette,
+) -> f32 {
+    let high_col = high_band_color(pal);
+    paint_text(window, cx, font_bold, 9.0, pal.muted, "BAND PHASE", x, y, false);
+    let mut cur_y = y + 15.0;
+    for (lbl, band_col, cval) in [
+        ("LOW   20–250 Hz", pal.amber, state.corr_low),
+        ("MID  250–2.5 kHz", pal.accent, state.corr_mid),
+        ("HIGH 2.5–20 kHz", high_col, state.corr_high),
+    ] {
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(point(px(x), px(cur_y + 2.5)), size(px(7.0), px(7.0))),
+            corner_radii: Corners::all(px(3.5)),
+            background: band_col.into(),
+            border_widths: Edges::default(),
+            border_color: transparent_black(),
+            border_style: BorderStyle::Solid,
+        });
+        paint_text(window, cx, font, 9.0, pal.muted, lbl, x + 12.0, cur_y, false);
+        let c_txt = if sig_active { format!("{cval:+.2}") } else { "—".to_string() };
+        let cc = if sig_active { corr_color(cval, pal) } else { pal.muted };
+        paint_text_right(window, cx, font_bold, 9.5, cc, &c_txt, x + w, cur_y);
+        cur_y += row_h;
+    }
+    cur_y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_compact_footer(
+    window: &mut Window,
+    cx: &mut App,
+    state: &StereoState,
+    sig_active: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    font: &Font,
+    font_bold: &Font,
+    pal: Palette,
+) {
+    let corr_val = state.correlation;
+    let corr_col = if sig_active { corr_color(corr_val, pal) } else { pal.muted };
+    let bar_x = x + 16.0;
+    let bar_w = (w - 32.0).max(52.0);
+
+    paint_text(window, cx, font, 8.5, pal.danger.alpha(0.8), "-1", x, y - 1.0, false);
+    paint_bipolar_bar(window, bar_x, y, bar_w, 8.5, corr_val, sig_active, corr_col, pal);
+    paint_text_right(window, cx, font, 8.5, pal.accent.alpha(0.85), "+1", x + w, y - 1.0);
+
+    let row_y = y + 15.0;
+    let c_str = if sig_active { format!("Φ {corr_val:+.2}") } else { "Φ —".to_string() };
+    let w_str = if sig_active {
+        format!("W {}%", (state.width * 100.0).round() as i32)
+    } else {
+        "W —".to_string()
+    };
+    let b_str = if sig_active {
+        format!("BAL {}", format_balance_label(state.balance))
+    } else {
+        "BAL —".to_string()
+    };
+    paint_text(window, cx, font_bold, 9.5, corr_col, &c_str, x, row_y, false);
+    paint_text(
+        window,
+        cx,
+        font_bold,
+        9.5,
+        if sig_active && state.width > 1.15 { pal.amber } else { pal.text.alpha(0.85) },
+        &w_str,
+        x + w * 0.5,
+        row_y,
+        true,
+    );
+    paint_text_right(window, cx, font_bold, 9.5, pal.muted, &b_str, x + w, row_y);
+}
+
+/// Renders the Polar Multi-Band Stereo Field instrument in aspect-adaptive `SPLIT` layouts:
+/// - `StereoLayout::SideColumn`: radar + cohesive attached telemetry stack (auto-expands from
+///   compact correlation bar on short windows up to full 5-block studio telemetry tower on tall windows,
+///   vertically centered as one unit so there is never an empty void between radar and meters).
+/// - `StereoLayout::BottomStrip`: wide horizontal 2:1 stereo strip beneath the spectrum (large polar
+///   radar on the left + balanced 2-column full studio telemetry deck on the right).
 pub fn render_stereo_canvas(
     state: Arc<StereoState>,
     hover_pos: Option<Point<Pixels>>,
-    compact: bool,
+    layout: StereoLayout,
     pal: Palette,
 ) -> impl IntoElement {
     canvas(
@@ -749,7 +1403,7 @@ pub fn render_stereo_canvas(
         move |bounds, _, window, cx| {
             let w: f32 = bounds.size.width.into();
             let h: f32 = bounds.size.height.into();
-            if w <= 40.0 || h <= 40.0 {
+            if w <= 48.0 || h <= 48.0 {
                 return;
             }
 
@@ -761,608 +1415,192 @@ pub fn render_stereo_canvas(
             font.family = FONT_MONO.into();
             let mut font_bold = font.clone();
             font_bold.weight = FontWeight::BOLD;
+            let sig_active = state.rms > 2e-4;
 
-            // Layout split: Full mode places a dedicated 236 px studio telemetry panel on the right
-            // whenever width >= 600 px; Split mode (or narrow window) stacks compact telemetry below.
-            let show_sidebar = !compact && w >= 600.0;
-            let sidebar_w = if show_sidebar {
-                (w * 0.27).clamp(218.0, 268.0)
-            } else {
-                0.0
-            };
-            let sidebar_gap = if show_sidebar { 16.0 } else { 0.0 };
+            match layout {
+                StereoLayout::BottomStrip => {
+                    // Wide horizontal strip (tall/square window): big 2:1 polar radar on left
+                    // + 2-column full telemetry deck on right (zero empty vertical/horizontal voids).
+                    let pad_x = 12.0_f32;
+                    let pad_top = 18.0_f32;
+                    let pad_bot = 14.0_f32;
+                    let avail_h = (h - pad_top - pad_bot).max(60.0);
 
-            let radar_x = ox + 8.0;
-            let radar_w = (w - 16.0 - sidebar_w - sidebar_gap).max(80.0);
-            let bottom_meter_h = if show_sidebar { 18.0 } else { 44.0 };
-            let radar_top = oy + 18.0;
-            let radar_h = (h - 22.0 - bottom_meter_h).max(56.0);
-
-            let r_max = (radar_w * 0.445).min(radar_h * 0.88).max(34.0);
-            let center_x = radar_x + radar_w * 0.5;
-            // Vertically balance semicircle inside radar bay
-            let center_y = radar_top + (radar_h + r_max) * 0.5;
-
-            let high_col = high_band_color(pal);
-            let mid_col = pal.accent;
-            let low_col = pal.amber;
-
-            // 1. Background stage shading: safe L..R stereo cone (-45°..+45°) vs outer ±S side wings
-            {
-                let mut safe_cone = PathBuilder::fill();
-                push_wedge(
-                    &mut safe_cone,
-                    center_x,
-                    center_y,
-                    r_max,
-                    -FRAC_PI_2 * 0.5,
-                    FRAC_PI_2 * 0.5,
-                    32,
-                );
-                if let Ok(path) = safe_cone.build() {
-                    window.paint_path(path, pal.accent.alpha(lerp_f32(0.042, 0.052, d)));
-                }
-
-                let anti_phase_pulse = if state.rms > 1e-4 && state.correlation < -0.05 {
-                    ((-state.correlation - 0.05) / 0.95).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let mut side_wings = PathBuilder::fill();
-                push_wedge(
-                    &mut side_wings,
-                    center_x,
-                    center_y,
-                    r_max,
-                    -FRAC_PI_2,
-                    -FRAC_PI_2 * 0.5,
-                    18,
-                );
-                push_wedge(
-                    &mut side_wings,
-                    center_x,
-                    center_y,
-                    r_max,
-                    FRAC_PI_2 * 0.5,
-                    FRAC_PI_2,
-                    18,
-                );
-                if let Ok(path) = side_wings.build() {
-                    let wing_col = if anti_phase_pulse > 0.01 {
-                        lerp_color(pal.amber, pal.danger, anti_phase_pulse)
-                            .alpha(lerp_f32(0.04, 0.05, d) + anti_phase_pulse * 0.14)
+                    let two_col = w >= 680.0;
+                    let radar_zone_w = if two_col {
+                        (w * 0.42).clamp(240.0, (avail_h * 2.35).max(260.0))
                     } else {
-                        pal.amber.alpha(lerp_f32(0.025, 0.032, d))
+                        (w * 0.52).clamp(210.0, 340.0)
                     };
-                    window.paint_path(path, wing_col);
-                }
-            }
+                    let r_max = ((radar_zone_w - 32.0) * 0.46)
+                        .min(avail_h * 0.90)
+                        .max(48.0);
+                    let center_x = ox + pad_x + radar_zone_w * 0.5;
+                    let center_y = oy + pad_top + (avail_h + r_max) * 0.5;
 
-            // 2. Precision etched polar reticle (concentric rings + azimuth spokes) in 2 batched Slug calls
-            {
-                let mut minor_pb = PathBuilder::fill();
-                for &ring_f in &[0.25_f32, 0.50, 0.75] {
-                    push_arc_ribbon(
-                        &mut minor_pb,
-                        center_x,
-                        center_y,
-                        r_max * ring_f,
-                        0.45,
-                        -FRAC_PI_2,
-                        FRAC_PI_2,
-                        56,
-                    );
-                }
-                for &deg in &[-67.5_f32, -22.5, 22.5, 67.5] {
-                    let a = deg.to_radians();
-                    let (ex, ey) = polar_xy(center_x, center_y, r_max, a);
-                    push_line_ribbon(&mut minor_pb, center_x, center_y, ex, ey, 0.42);
-                }
-                if let Ok(path) = minor_pb.build() {
-                    window.paint_path(path, pal.grid);
-                }
-
-                let mut major_pb = PathBuilder::fill();
-                push_arc_ribbon(
-                    &mut major_pb,
-                    center_x,
-                    center_y,
-                    r_max,
-                    0.58,
-                    -FRAC_PI_2,
-                    FRAC_PI_2,
-                    72,
-                );
-                // Baseline (-90° .. +90°)
-                push_line_ribbon(
-                    &mut major_pb,
-                    center_x - r_max,
-                    center_y,
-                    center_x + r_max,
-                    center_y,
-                    0.58,
-                );
-                // Major spokes: -45° (L), 0° (C), +45° (R)
-                for &deg in &[-45.0_f32, 0.0, 45.0] {
-                    let a = deg.to_radians();
-                    let (ex, ey) = polar_xy(center_x, center_y, r_max, a);
-                    push_line_ribbon(&mut major_pb, center_x, center_y, ex, ey, 0.52);
-                }
-                if let Ok(path) = major_pb.build() {
-                    window.paint_path(path, pal.grid_major);
-                }
-            }
-
-            // 3. Cardinal azimuth annotations (`-S`, `L`, `C`, `R`, `+S`)
-            {
-                let lbl_pad = if compact { 11.0 } else { 13.0 };
-                let lbl_sz = if compact { 9.5 } else { 10.5 };
-                let (cx_l, cy_l) = polar_xy(center_x, center_y, r_max + lbl_pad, -FRAC_PI_2 * 0.5);
-                let (cx_r, cy_r) = polar_xy(center_x, center_y, r_max + lbl_pad, FRAC_PI_2 * 0.5);
-                let (cx_c, cy_c) = polar_xy(center_x, center_y, r_max + lbl_pad - 1.0, 0.0);
-
-                paint_text(window, cx, &font_bold, lbl_sz, pal.text.alpha(0.85), "C", cx_c, cy_c - 6.0, true);
-                paint_text(window, cx, &font_bold, lbl_sz, pal.accent, "L", cx_l, cy_l - 6.0, true);
-                paint_text(window, cx, &font_bold, lbl_sz, pal.accent, "R", cx_r, cy_r - 6.0, true);
-
-                let side_lbl_col = pal.amber.alpha(lerp_f32(0.80, 0.72, d));
-                paint_text(
-                    window,
-                    cx,
-                    &font,
-                    lbl_sz - 1.0,
-                    side_lbl_col,
-                    "-S",
-                    center_x - r_max - 10.0,
-                    center_y - 6.0,
-                    true,
-                );
-                paint_text(
-                    window,
-                    cx,
-                    &font,
-                    lbl_sz - 1.0,
-                    side_lbl_col,
-                    "+S",
-                    center_x + r_max + 10.0,
-                    center_y - 6.0,
-                    true,
-                );
-
-                // Subtle ring scale hint on the right baseline in Full mode (synced to active range)
-                if !compact && r_max >= 110.0 {
-                    let eff_floor = if state.db_floor <= -90.0 {
-                        -84.0_f32
-                    } else if state.db_floor >= -64.0 {
-                        -56.0_f32
-                    } else {
-                        -66.0_f32
-                    };
-                    let eff_ceil = -4.0_f32;
-                    let db_at = |rf: f32| -> i32 {
-                        (eff_floor + rf.powf(1.0 / 1.12) * (eff_ceil - eff_floor)).round() as i32
-                    };
-                    let lbl_50 = format!("{}", db_at(0.50));
-                    let lbl_75 = format!("{}", db_at(0.75));
-                    for (rf, txt) in [
-                        (0.50_f32, lbl_50.as_str()),
-                        (0.75_f32, lbl_75.as_str()),
-                        (1.00_f32, "-4dB"),
-                    ] {
-                        paint_text(
-                            window,
-                            cx,
-                            &font,
-                            8.5,
-                            pal.muted.alpha(0.65),
-                            txt,
-                            center_x + r_max * rf - 2.0,
-                            center_y + 3.0,
-                            true,
-                        );
-                    }
-                }
-            }
-
-            // 4. Compute smoothed display radii for Total, High, Mid, Low, and Peak contour
-            let floor = state.db_floor;
-            let mut raw_tot = [0.0_f32; STEREO_BINS];
-            let mut raw_hi = [0.0_f32; STEREO_BINS];
-            let mut raw_mid = [0.0_f32; STEREO_BINS];
-            let mut raw_lo = [0.0_f32; STEREO_BINS];
-            let mut raw_pk = [0.0_f32; STEREO_BINS];
-
-            for i in 0..STEREO_BINS {
-                raw_tot[i] = polar_db_to_radius(state.total[i], floor, 0.0);
-                // Gentle perceptual visual balance for the 3 band overlays (pink-spectrum tilt compensation)
-                raw_hi[i] = polar_db_to_radius(state.high[i], floor, 5.5);
-                raw_mid[i] = polar_db_to_radius(state.mid[i], floor, 1.5);
-                raw_lo[i] = polar_db_to_radius(state.low[i], floor, -1.0);
-                raw_pk[i] = polar_db_to_radius(state.peak[i], floor, 0.0);
-            }
-
-            let r_tot = smooth_radii(&raw_tot);
-            let r_hi = smooth_radii(&raw_hi);
-            let r_mid = smooth_radii(&raw_mid);
-            let r_lo = smooth_radii(&raw_lo);
-            let r_pk = smooth_radii(&raw_pk);
-
-            // 4a. Unified translucent total stereo energy aura
-            if let Some((fan, _)) = build_polar_fan_path(center_x, center_y, r_max, &r_tot) {
-                let grad = linear_gradient(
-                    180.0,
-                    linear_color_stop(pal.accent.alpha(lerp_f32(0.16, 0.18, d)), 0.0),
-                    linear_color_stop(pal.accent_dim.alpha(lerp_f32(0.03, 0.04, d)), 1.0),
-                );
-                window.paint_path(fan, grad);
-            }
-
-            // 4b. High-band crystal bloom (widest airy sheen, drawn beneath Mid/Low)
-            if let Some((fan, pts)) = build_polar_fan_path(center_x, center_y, r_max, &r_hi) {
-                window.paint_path(fan, high_col.alpha(lerp_f32(0.16, 0.18, d)));
-                let mut stroke = PathBuilder::fill();
-                push_polyline_ribbon(&mut stroke, &pts, 0.65);
-                if let Ok(sp) = stroke.build() {
-                    window.paint_path(sp, high_col.alpha(lerp_f32(0.62, 0.68, d)));
-                }
-            }
-
-            // 4c. Mid-band glacial frost cyan petal (primary melodic soundstage)
-            if let Some((fan, pts)) = build_polar_fan_path(center_x, center_y, r_max, &r_mid) {
-                window.paint_path(fan, mid_col.alpha(lerp_f32(0.24, 0.28, d)));
-                let mut stroke = PathBuilder::fill();
-                push_polyline_ribbon(&mut stroke, &pts, 0.80);
-                if let Ok(sp) = stroke.build() {
-                    window.paint_path(sp, mid_col.alpha(lerp_f32(0.84, 0.90, d)));
-                }
-            }
-
-            // 4d. Low-band concert amber anchor (bass & foundation)
-            if let Some((fan, pts)) = build_polar_fan_path(center_x, center_y, r_max, &r_lo) {
-                window.paint_path(fan, low_col.alpha(lerp_f32(0.24, 0.26, d)));
-                let mut stroke = PathBuilder::fill();
-                push_polyline_ribbon(&mut stroke, &pts, 0.82);
-                if let Ok(sp) = stroke.build() {
-                    window.paint_path(sp, low_col.alpha(lerp_f32(0.86, 0.90, d)));
-                }
-            }
-
-            // 4e. Crisp peak-hold outer contour (frost-white inside ±45°, amber if peaking outside ±45°)
-            if let Some((_, pk_pts)) = build_polar_fan_path(center_x, center_y, r_max, &r_pk) {
-                let mut inner_pk = PathBuilder::fill();
-                let mut outer_pk = PathBuilder::fill();
-                let mut has_inner = false;
-                let mut has_outer = false;
-                for i in 0..(STEREO_BINS - 1) {
-                    if r_pk[i] <= 0.01 && r_pk[i + 1] <= 0.01 {
-                        continue;
-                    }
-                    let is_out_zone = i < 16 || i >= 48;
-                    let (x0, y0) = pk_pts[i];
-                    let (x1, y1) = pk_pts[i + 1];
-                    if is_out_zone {
-                        push_line_ribbon(&mut outer_pk, x0, y0, x1, y1, 0.78);
-                        has_outer = true;
-                    } else {
-                        push_line_ribbon(&mut inner_pk, x0, y0, x1, y1, 0.72);
-                        has_inner = true;
-                    }
-                }
-                let pk_cool = lerp_color(pal.accent, rgb(0xeafcff).into(), lerp_f32(0.18, 0.72, d));
-                if has_inner {
-                    if let Ok(p) = inner_pk.build() {
-                        window.paint_path(p, pk_cool.alpha(lerp_f32(0.75, 0.84, d)));
-                    }
-                }
-                if has_outer {
-                    if let Ok(p) = outer_pk.build() {
-                        window.paint_path(p, pal.amber.alpha(lerp_f32(0.82, 0.88, d)));
-                    }
-                }
-            }
-
-            // 4f. Instantaneous directional centroid compass needle (shows dominant L..R pull)
-            if state.rms > 2e-4 {
-                let dir_angle = state.balance.clamp(-1.0, 1.0) * (FRAC_PI_2 * 0.5);
-                let rms_db = 20.0 * (state.rms + 1e-9).log10();
-                let needle_r = r_max * polar_db_to_radius(rms_db, floor, 4.0).clamp(0.18, 0.96);
-                let (nx, ny) = polar_xy(center_x, center_y, needle_r, dir_angle);
-                let mut needle = PathBuilder::fill();
-                push_line_ribbon(&mut needle, center_x, center_y, nx, ny, 0.75);
-                if let Ok(p) = needle.build() {
-                    let ncol = lerp_color(pal.accent, Hsla::white(), lerp_f32(0.10, 0.45, d));
-                    window.paint_path(p, ncol.alpha(lerp_f32(0.55, 0.65, d)));
-                }
-                let tip_col = lerp_color(pal.accent, Hsla::white(), lerp_f32(0.20, 0.65, d));
-                window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(point(px(nx - 2.5), px(ny - 2.5)), size(px(5.0), px(5.0))),
-                    corner_radii: Corners::all(px(2.5)),
-                    background: tip_col.into(),
-                    border_widths: Edges::default(),
-                    border_color: transparent_black(),
-                    border_style: BorderStyle::Solid,
-                });
-            }
-
-            // Center origin pivot jewel
-            window.paint_quad(PaintQuad {
-                bounds: Bounds::new(
-                    point(px(center_x - 2.5), px(center_y - 2.5)),
-                    size(px(5.0), px(5.0)),
-                ),
-                corner_radii: Corners::all(px(2.5)),
-                background: pal.accent.alpha(0.85).into(),
-                border_widths: Edges::default(),
-                border_color: transparent_black(),
-                border_style: BorderStyle::Solid,
-            });
-
-            // 5. Idle watermark when no track is loaded (Full mode only; Split has spectrum watermark)
-            if !state.has_content && !compact {
-                paint_text(
-                    window,
-                    cx,
-                    &font,
-                    11.5,
-                    pal.muted.alpha(0.65),
-                    "AWAITING STEREO SIGNAL",
-                    center_x,
-                    center_y - r_max * 0.48,
-                    true,
-                );
-            }
-
-            // 6. Interactive hover azimuth probe inside the polar semicircle
-            if let Some(hp) = hover_pos {
-                let mx: f32 = hp.x.into();
-                let my: f32 = hp.y.into();
-                let dx = mx - center_x;
-                let dy = center_y - my; // positive upward
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dy >= -6.0 && dist >= 8.0 && dist <= r_max + 14.0 {
-                    let ang = dx.atan2(dy.max(0.001)).clamp(-FRAC_PI_2, FRAC_PI_2);
-                    let bin_f = ((ang + FRAC_PI_2) / PI) * ((STEREO_BINS - 1) as f32);
-                    let bin_idx = (bin_f.round() as isize).clamp(0, (STEREO_BINS - 1) as isize) as usize;
-                    let snapped_ang = stereo_bin_angle_rad(bin_idx);
-                    let (rx, ry) = polar_xy(center_x, center_y, r_max, snapped_ang);
-
-                    let mut ray = PathBuilder::fill();
-                    push_line_ribbon(&mut ray, center_x, center_y, rx, ry, 0.55);
-                    if let Ok(p) = ray.build() {
-                        window.paint_path(p, pal.accent.alpha(lerp_f32(0.55, 0.65, d)));
-                    }
-
-                    let (px_pt, py_pt) = polar_xy(center_x, center_y, r_tot[bin_idx] * r_max, snapped_ang);
-                    window.paint_quad(PaintQuad {
-                        bounds: Bounds::new(point(px(px_pt - 2.5), px(py_pt - 2.5)), size(px(5.0), px(5.0))),
-                        corner_radii: Corners::all(px(2.5)),
-                        background: lerp_color(pal.accent, Hsla::white(), 0.45).into(),
-                        border_widths: Edges::default(),
-                        border_color: transparent_black(),
-                        border_style: BorderStyle::Solid,
-                    });
-
-                    let deg = snapped_ang.to_degrees();
-                    let az_str = format_azimuth_deg(deg);
-                    let tot_db = state.total[bin_idx];
-                    let dom_band = if state.low[bin_idx] >= state.mid[bin_idx]
-                        && state.low[bin_idx] >= state.high[bin_idx]
-                    {
-                        "LOW"
-                    } else if state.mid[bin_idx] >= state.high[bin_idx] {
-                        "MID"
-                    } else {
-                        "HIGH"
-                    };
-                    let readout = if tot_db > floor + 0.5 {
-                        format!("{az_str}  ·  {tot_db:.1} dB  ·  {dom_band}")
-                    } else {
-                        format!("{az_str}  ·  — dB")
-                    };
-
-                    let run = TextRun {
-                        len: readout.len(),
-                        font: font_bold.clone(),
-                        color: pal.text,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let shaped = window
-                        .text_system()
-                        .shape_line(readout.into(), px(10.0), &[run], None);
-                    let tw: f32 = shaped.width.into();
-                    let pill_w = tw + 14.0;
-                    let pill_h = 19.0_f32;
-                    let pill_x = (center_x - pill_w * 0.5)
-                        .clamp(radar_x + 2.0, radar_x + radar_w - pill_w - 2.0);
-                    let pill_y = oy + 2.0;
-
-                    window.paint_quad(PaintQuad {
-                        bounds: Bounds::new(
-                            point(px(pill_x), px(pill_y)),
-                            size(px(pill_w), px(pill_h)),
-                        ),
-                        corner_radii: Corners::all(px(4.5)),
-                        background: pal.panel.alpha(lerp_f32(0.95, 0.93, d)).into(),
-                        border_widths: Edges::all(px(1.0)),
-                        border_color: pal.accent.alpha(lerp_f32(0.42, 0.52, d)),
-                        border_style: BorderStyle::Solid,
-                    });
-                    let _ = shaped.paint(
-                        point(px(pill_x + 7.0), px(pill_y + 3.0)),
-                        px(13.0),
-                        TextAlign::Left,
-                        None,
+                    paint_polar_radar(
                         window,
                         cx,
+                        &state,
+                        hover_pos,
+                        center_x,
+                        center_y,
+                        r_max,
+                        (ox + pad_x, ox + pad_x + radar_zone_w),
+                        oy + 2.0,
+                        true,
+                        &font,
+                        &font_bold,
+                        pal,
                     );
-                }
-            }
 
-            // 7. Telemetry & Phase Correlation Metering
-            let sig_active = state.rms > 2e-4;
-            if show_sidebar {
-                // Dedicated Studio Telemetry Panel on the right (Full Stereo Field mode)
-                let sx = radar_x + radar_w + sidebar_gap;
-                let sw = sidebar_w - 8.0;
-                // Subtle icy vertical divider
-                window.paint_quad(fill(
-                    Bounds::new(point(px(sx - sidebar_gap * 0.5), px(oy + 6.0)), size(px(1.0), px(h - 12.0))),
-                    pal.line.alpha(lerp_f32(0.65, 0.55, d)),
-                ));
-
-                let tight = h < 270.0;
-                let sec_gap = if tight { 10.0 } else { 15.0 };
-                let mut y = oy + if tight { 6.0 } else { 10.0 };
-
-                // Section 1: PHASE CORRELATION (-1 .. 0 .. +1)
-                let corr_val = state.correlation;
-                let corr_col = if sig_active { corr_color(corr_val, pal) } else { pal.muted };
-                let corr_str = if sig_active { format!("{corr_val:+.2}") } else { "—".to_string() };
-                paint_text(window, cx, &font_bold, 9.5, pal.muted, "PHASE CORRELATION", sx, y, false);
-                paint_text_right(window, cx, &font_bold, 10.5, corr_col, &corr_str, sx + sw, y - 0.5);
-                y += 15.0;
-                paint_bipolar_bar(window, sx, y, sw, 9.0, corr_val, sig_active, corr_col, pal);
-                y += 12.0;
-                paint_text(window, cx, &font, 8.5, pal.danger.alpha(0.75), "-1", sx, y, false);
-                paint_text(window, cx, &font, 8.5, pal.muted, "0", sx + sw * 0.5, y, true);
-                paint_text_right(window, cx, &font, 8.5, pal.accent.alpha(0.85), "+1", sx + sw, y);
-                y += 11.0 + sec_gap;
-
-                // Section 2: L / R BALANCE
-                let bal_str = if sig_active { format_balance_label(state.balance) } else { "—".to_string() };
-                paint_text(window, cx, &font_bold, 9.5, pal.muted, "L / R BALANCE", sx, y, false);
-                paint_text_right(window, cx, &font_bold, 10.0, pal.accent, &bal_str, sx + sw, y - 0.5);
-                y += 15.0;
-                paint_bipolar_bar(window, sx, y, sw, 8.0, state.balance, sig_active, pal.accent, pal);
-                y += 11.0;
-                paint_text(window, cx, &font, 8.5, pal.muted, "L", sx, y, false);
-                paint_text(window, cx, &font, 8.5, pal.muted, "C", sx + sw * 0.5, y, true);
-                paint_text_right(window, cx, &font, 8.5, pal.muted, "R", sx + sw, y);
-                y += 11.0 + sec_gap;
-
-                // Section 3: STEREO WIDTH & M/S ENERGY
-                let wid_pct = (state.width * 100.0).round() as i32;
-                let wid_col = if !sig_active {
-                    pal.muted
-                } else if state.width > 1.15 {
-                    pal.amber
-                } else {
-                    pal.accent
-                };
-                let wid_tag = if !sig_active {
-                    "—".to_string()
-                } else if wid_pct <= 6 {
-                    format!("{wid_pct}% MONO")
-                } else if wid_pct > 115 {
-                    format!("{wid_pct}% WIDE")
-                } else {
-                    format!("{wid_pct}%")
-                };
-                paint_text(window, cx, &font_bold, 9.5, pal.muted, "STEREO WIDTH", sx, y, false);
-                paint_text_right(window, cx, &font_bold, 10.0, wid_col, &wid_tag, sx + sw, y - 0.5);
-                y += 15.0;
-                paint_unipolar_bar(
-                    window,
-                    sx,
-                    y,
-                    sw,
-                    8.0,
-                    if sig_active { (state.width / 1.5).clamp(0.0, 1.0) } else { 0.0 },
-                    pal.accent_dim,
-                    wid_col,
-                    pal,
-                );
-                y += if tight { 14.0 } else { 16.0 };
-
-                // Mid vs Side dB bars (flush right-aligned to `sx + sw`)
-                let m_db = 20.0 * (state.rms_m + 1e-9).log10();
-                let s_db = 20.0 * (state.rms_s + 1e-9).log10();
-                let m_frac = if sig_active { ((m_db + 54.0) / 54.0).clamp(0.0, 1.0) } else { 0.0 };
-                let s_frac = if sig_active { ((s_db + 54.0) / 54.0).clamp(0.0, 1.0) } else { 0.0 };
-                let ms_bar_w = (sw - 30.0).max(40.0);
-
-                paint_text(window, cx, &font_bold, 9.0, pal.muted, "MID", sx, y, false);
-                paint_unipolar_bar(window, sx + 30.0, y + 2.0, ms_bar_w, 7.0, m_frac, pal.accent_dim, pal.accent, pal);
-                y += if tight { 14.0 } else { 15.0 };
-                paint_text(window, cx, &font_bold, 9.0, pal.muted, "SIDE", sx, y, false);
-                paint_unipolar_bar(window, sx + 30.0, y + 2.0, ms_bar_w, 7.0, s_frac, pal.amber.alpha(0.65), pal.amber, pal);
-                // Advance past full SIDE text height (12px) + clean breathing room before divider
-                y += 12.0 + if tight { 7.0 } else { 10.0 };
-
-                // Section 4: 3-BAND PHASE COHERENCE & LEGEND (only if vertical height permits)
-                let band_row_h = if tight { 13.5 } else { 15.5 };
-                let div_pad_below = if tight { 7.0 } else { 9.0 };
-                if y + 1.0 + div_pad_below + 14.0 + band_row_h * 3.0 <= oy + h + 2.0 {
+                    // Vertical divider between radar and right telemetry deck
+                    let div_x = ox + pad_x + radar_zone_w + 8.0;
                     window.paint_quad(fill(
-                        Bounds::new(point(px(sx), px(y)), size(px(sw), px(1.0))),
-                        pal.line.alpha(0.55),
+                        Bounds::new(point(px(div_x), px(oy + 10.0)), size(px(1.0), px(h - 20.0))),
+                        pal.line.alpha(lerp_f32(0.65, 0.55, d)),
                     ));
-                    y += 1.0 + div_pad_below;
-                    paint_text(window, cx, &font_bold, 9.0, pal.muted, "BAND PHASE", sx, y, false);
-                    y += 15.0;
 
-                    for (lbl, band_col, cval) in [
-                        ("LOW   20–250 Hz", low_col, state.corr_low),
-                        ("MID  250–2.5 kHz", mid_col, state.corr_mid),
-                        ("HIGH 2.5–20 kHz", high_col, state.corr_high),
-                    ] {
-                        if y + 11.0 > oy + h {
-                            break;
+                    let tx0 = div_x + 16.0;
+                    let tw_total = (ox + w - pad_x - tx0).max(140.0);
+
+                    if two_col && tw_total >= 340.0 {
+                        let col_gap = 22.0_f32;
+                        let col_w = (tw_total - col_gap) * 0.5;
+                        let col1_x = tx0;
+                        let col2_x = tx0 + col_w + col_gap;
+
+                        // Left telemetry column (3 blocks: PHASE + BALANCE + WIDTH = ~126px)
+                        let col1_h = 38.0 + 12.0 + 37.0 + 12.0 + 27.0;
+                        let mut y1 = oy + ((h - col1_h) * 0.5).max(8.0);
+                        y1 = paint_phase_block(window, cx, &state, sig_active, col1_x, y1, col_w, &font, &font_bold, pal);
+                        y1 += 12.0;
+                        y1 = paint_balance_block(window, cx, &state, sig_active, col1_x, y1, col_w, &font, &font_bold, pal);
+                        y1 += 12.0;
+                        let _ = paint_width_block(window, cx, &state, sig_active, col1_x, y1, col_w, &font_bold, pal);
+
+                        // Right telemetry column (MID/SIDE + divider + BAND PHASE = ~108px)
+                        let col2_h = 29.0 + 16.0 + 15.0 + 16.0 * 3.0;
+                        let mut y2 = oy + ((h - col2_h) * 0.5).max(8.0);
+                        y2 = paint_ms_block(window, cx, &state, sig_active, col2_x, y2, col_w, &font_bold, pal);
+                        y2 += 8.0;
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(col2_x), px(y2)), size(px(col_w), px(1.0))),
+                            pal.line.alpha(0.55),
+                        ));
+                        y2 += 9.0;
+                        let _ = paint_band_phase_block(window, cx, &state, sig_active, col2_x, y2, col_w, 16.0, &font, &font_bold, pal);
+                    } else {
+                        // Single telemetry column on narrower square windows
+                        let stack_h = 38.0 + 10.0 + 37.0 + 10.0 + 27.0 + 10.0 + 29.0;
+                        let mut y = oy + ((h - stack_h) * 0.5).max(6.0);
+                        y = paint_phase_block(window, cx, &state, sig_active, tx0, y, tw_total, &font, &font_bold, pal);
+                        y += 10.0;
+                        y = paint_balance_block(window, cx, &state, sig_active, tx0, y, tw_total, &font, &font_bold, pal);
+                        y += 10.0;
+                        y = paint_width_block(window, cx, &state, sig_active, tx0, y, tw_total, &font_bold, pal);
+                        if y + 32.0 <= oy + h {
+                            y += 10.0;
+                            let _ = paint_ms_block(window, cx, &state, sig_active, tx0, y, tw_total, &font_bold, pal);
                         }
-                        window.paint_quad(PaintQuad {
-                            bounds: Bounds::new(point(px(sx), px(y + 2.5)), size(px(7.0), px(7.0))),
-                            corner_radii: Corners::all(px(3.5)),
-                            background: band_col.into(),
-                            border_widths: Edges::default(),
-                            border_color: transparent_black(),
-                            border_style: BorderStyle::Solid,
-                        });
-                        paint_text(window, cx, &font, 9.0, pal.muted, lbl, sx + 12.0, y, false);
-                        let c_txt = if sig_active { format!("{cval:+.2}") } else { "—".to_string() };
-                        let cc = if sig_active { corr_color(cval, pal) } else { pal.muted };
-                        paint_text_right(window, cx, &font_bold, 9.5, cc, &c_txt, sx + sw, y);
-                        y += band_row_h;
                     }
                 }
-            } else {
-                // Compact Split-mode footer: Phase Correlation bar (-1..0..+1) + concise CORR / WIDTH / BAL readouts
-                let bar_x = ox + 22.0;
-                let bar_w = (w - 44.0).max(60.0);
-                let bar_y = oy + h - 38.0;
-                let corr_val = state.correlation;
-                let corr_col = if sig_active { corr_color(corr_val, pal) } else { pal.muted };
 
-                paint_text(window, cx, &font, 8.5, pal.danger.alpha(0.8), "-1", ox + 6.0, bar_y - 1.0, false);
-                paint_bipolar_bar(window, bar_x, bar_y, bar_w, 8.5, corr_val, sig_active, corr_col, pal);
-                paint_text_right(window, cx, &font, 8.5, pal.accent.alpha(0.85), "+1", ox + w - 4.0, bar_y - 1.0);
+                StereoLayout::SideColumn => {
+                    // Side column beside spectrum: radar + attached telemetry rendered as ONE
+                    // cohesive vertically balanced studio unit (zero floating void!).
+                    let pad_x = 12.0_f32;
+                    let inner_w = (w - pad_x * 2.0).max(80.0);
+                    let r_w_cap = (inner_w * 0.445).max(36.0);
+                    let radar_head = 20.0_f32; // room for top "C" label
+                    let radar_foot = 10.0_f32; // baseline clearance
 
-                let row_y = bar_y + 15.0;
-                let c_str = if sig_active { format!("Φ {corr_val:+.2}") } else { "Φ —".to_string() };
-                let w_str = if sig_active {
-                    format!("W {}%", (state.width * 100.0).round() as i32)
-                } else {
-                    "W —".to_string()
-                };
-                let b_str = if sig_active {
-                    format!("BAL {}", format_balance_label(state.balance))
-                } else {
-                    "BAL —".to_string()
-                };
-                paint_text(window, cx, &font_bold, 9.5, corr_col, &c_str, ox + 8.0, row_y, false);
-                paint_text(
-                    window,
-                    cx,
-                    &font_bold,
-                    9.5,
-                    if sig_active && state.width > 1.15 { pal.amber } else { pal.text.alpha(0.85) },
-                    &w_str,
-                    ox + w * 0.5,
-                    row_y,
-                    true,
-                );
-                paint_text_right(window, cx, &font_bold, 9.5, pal.muted, &b_str, ox + w - 8.0, row_y);
+                    // Pick the richest telemetry tier that fits comfortably right below the radar
+                    // without shrinking the radar unnecessarily.
+                    // Tier 3 (Full 5 blocks): ~242 px
+                    // Tier 2 (Medium 3 blocks: Phase + Balance + Width/MS): ~152 px
+                    // Tier 1 (Compact correlation bar + Φ/W/BAL): ~42 px
+                    let r_full = r_w_cap.min((h - 268.0 - radar_head - radar_foot).max(0.0)).max(0.0);
+                    let r_med = r_w_cap.min((h - 172.0 - radar_head - radar_foot).max(0.0)).max(0.0);
+
+                    let tier = if r_full >= r_w_cap * 0.82 && r_full >= 88.0 {
+                        3u8
+                    } else if r_med >= r_w_cap * 0.78 && r_med >= 80.0 {
+                        2u8
+                    } else {
+                        1u8
+                    };
+
+                    let (r_max, telem_h) = match tier {
+                        3 => (r_full, 244.0_f32),
+                        2 => (r_med, 146.0_f32),
+                        _ => {
+                            let r = r_w_cap.min((h - 62.0 - radar_head - radar_foot).max(40.0));
+                            (r, 40.0_f32)
+                        }
+                    };
+
+                    let gap_below_radar = if tier == 1 { 12.0 } else { 16.0 };
+                    let unit_h = radar_head + r_max + radar_foot + gap_below_radar + telem_h;
+                    let top_y = oy + ((h - unit_h) * 0.42).max(4.0);
+
+                    let center_x = ox + w * 0.5;
+                    let center_y = top_y + radar_head + r_max;
+
+                    paint_polar_radar(
+                        window,
+                        cx,
+                        &state,
+                        hover_pos,
+                        center_x,
+                        center_y,
+                        r_max,
+                        (ox + 6.0, ox + w - 6.0),
+                        oy + 2.0,
+                        tier >= 2,
+                        &font,
+                        &font_bold,
+                        pal,
+                    );
+
+                    let tx = ox + pad_x;
+                    let ty = center_y + radar_foot + gap_below_radar;
+
+                    match tier {
+                        3 => {
+                            let mut y = ty;
+                            y = paint_phase_block(window, cx, &state, sig_active, tx, y, inner_w, &font, &font_bold, pal);
+                            y += 11.0;
+                            y = paint_balance_block(window, cx, &state, sig_active, tx, y, inner_w, &font, &font_bold, pal);
+                            y += 11.0;
+                            y = paint_width_block(window, cx, &state, sig_active, tx, y, inner_w, &font_bold, pal);
+                            y += 10.0;
+                            y = paint_ms_block(window, cx, &state, sig_active, tx, y, inner_w, &font_bold, pal);
+                            y += 8.0;
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(tx), px(y)), size(px(inner_w), px(1.0))),
+                                pal.line.alpha(0.55),
+                            ));
+                            y += 9.0;
+                            let _ = paint_band_phase_block(window, cx, &state, sig_active, tx, y, inner_w, 15.0, &font, &font_bold, pal);
+                        }
+                        2 => {
+                            let mut y = ty;
+                            y = paint_phase_block(window, cx, &state, sig_active, tx, y, inner_w, &font, &font_bold, pal);
+                            y += 11.0;
+                            y = paint_balance_block(window, cx, &state, sig_active, tx, y, inner_w, &font, &font_bold, pal);
+                            y += 11.0;
+                            y = paint_width_block(window, cx, &state, sig_active, tx, y, inner_w, &font_bold, pal);
+                            if y + 36.0 <= oy + h {
+                                y += 9.0;
+                                let _ = paint_ms_block(window, cx, &state, sig_active, tx, y, inner_w, &font_bold, pal);
+                            }
+                        }
+                        _ => {
+                            paint_compact_footer(window, cx, &state, sig_active, tx, ty, inner_w, &font, &font_bold, pal);
+                        }
+                    }
+                }
             }
         },
     )
@@ -1374,23 +1612,20 @@ mod tests {
     use super::{AnalyzerViewMode, StereoFrame, StereoState, stereo_bin_angle_rad};
 
     #[test]
-    fn analyzer_view_mode_roundtrip_and_cycle() {
+    fn analyzer_view_mode_roundtrip_legacy_fallback_and_toggle() {
         assert_eq!(AnalyzerViewMode::default(), AnalyzerViewMode::Spectrum);
         assert_eq!(AnalyzerViewMode::from_str("unknown"), AnalyzerViewMode::Spectrum);
+        assert_eq!(AnalyzerViewMode::from_str("stereo"), AnalyzerViewMode::Split);
+        assert_eq!(AnalyzerViewMode::from_str("field"), AnalyzerViewMode::Split);
         for &mode in &AnalyzerViewMode::ALL {
             assert_eq!(AnalyzerViewMode::from_str(mode.as_str()), mode);
             assert!(!mode.label().is_empty());
             assert!(!mode.short_label().is_empty());
         }
         assert_eq!(AnalyzerViewMode::Spectrum.next(), AnalyzerViewMode::Split);
-        assert_eq!(AnalyzerViewMode::Split.next(), AnalyzerViewMode::Stereo);
-        assert_eq!(AnalyzerViewMode::Stereo.next(), AnalyzerViewMode::Spectrum);
-        assert!(AnalyzerViewMode::Spectrum.shows_spectrum());
+        assert_eq!(AnalyzerViewMode::Split.next(), AnalyzerViewMode::Spectrum);
         assert!(!AnalyzerViewMode::Spectrum.shows_stereo());
-        assert!(AnalyzerViewMode::Split.shows_spectrum());
         assert!(AnalyzerViewMode::Split.shows_stereo());
-        assert!(!AnalyzerViewMode::Stereo.shows_spectrum());
-        assert!(AnalyzerViewMode::Stereo.shows_stereo());
     }
 
     #[test]
@@ -1403,7 +1638,7 @@ mod tests {
     }
 
     #[test]
-    fn stereo_state_rises_holds_peaks_and_settles_to_zero_cpu_when_stopped() {
+    fn stereo_state_snaps_instantly_and_settles_to_zero_cpu_when_stopped() {
         let mut st = StereoState::new(-72.0);
         assert!(st.settled);
 
@@ -1411,18 +1646,21 @@ mod tests {
         frame.total_db[32] = -6.0;
         frame.mid_db[32] = -6.0;
         frame.correlation = 0.95;
-        frame.balance = 0.0;
-        frame.width = 0.25;
+        frame.balance = 0.5;
+        frame.width = 0.45;
         frame.rms_m = 0.5;
-        frame.rms_s = 0.07;
+        frame.rms_s = 0.14;
 
-        for _ in 0..8 {
-            st.step(1.0 / 60.0, true, true, &frame, 0.35);
-        }
+        // Single-frame attack must already reach >95% of transient jump
+        st.step(1.0 / 60.0, true, true, &frame, 0.35);
         assert!(!st.settled);
-        assert!(st.total[32] > -12.0, "center total should rise cleanly: {}", st.total[32]);
+        assert!(
+            st.total[32] > -10.0,
+            "1-frame transient attack should snap near target -6 dB, got {}",
+            st.total[32]
+        );
+        assert!(st.balance > 0.3, "directional needle should react rapidly: {}", st.balance);
         assert!(st.peak[32] >= st.total[32]);
-        assert!(st.correlation > 0.6);
 
         // Stop playback and advance 3 seconds -> must decay completely and set settled = true
         for _ in 0..240 {

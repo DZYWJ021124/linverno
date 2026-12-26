@@ -766,9 +766,6 @@ impl LinvernoApp {
             return;
         }
         self.analyzer_view = mode;
-        if !mode.shows_spectrum() {
-            self.spec_hover_pos = None;
-        }
         if !mode.shows_stereo() {
             self.stereo_hover_pos = None;
         } else {

@@ -249,6 +249,7 @@ pub struct FftAnalyzer {
     tier_4096: FftTier,
     tier_8192: FftTier,
     tier_16384: FftTier,
+    stereo_1024: StereoFftPlan,
     stereo_2048: StereoFftPlan,
     stereo_4096: StereoFftPlan,
 
@@ -298,6 +299,7 @@ impl FftAnalyzer {
         let tier_4096 = FftTier::new(&mut planner, 4096, 8192);
         let tier_8192 = FftTier::new(&mut planner, 8192, 16384);
         let tier_16384 = FftTier::new(&mut planner, 16384, 32768);
+        let stereo_1024 = StereoFftPlan::new(&mut planner, 1024);
         let stereo_2048 = StereoFftPlan::new(&mut planner, 2048);
         let stereo_4096 = StereoFftPlan::new(&mut planner, 4096);
 
@@ -307,6 +309,7 @@ impl FftAnalyzer {
             tier_4096.fft.get_inplace_scratch_len(),
             tier_8192.fft.get_inplace_scratch_len(),
             tier_16384.fft.get_inplace_scratch_len(),
+            stereo_1024.fft.get_inplace_scratch_len(),
             stereo_2048.fft.get_inplace_scratch_len(),
             stereo_4096.fft.get_inplace_scratch_len(),
         ]
@@ -330,6 +333,7 @@ impl FftAnalyzer {
             tier_4096,
             tier_8192,
             tier_16384,
+            stereo_1024,
             stereo_2048,
             stereo_4096,
             ring: vec![0.0; RING_SIZE],
@@ -605,12 +609,12 @@ impl FftAnalyzer {
         }
     }
 
-    /// Computes zero-phase multi-band polar stereo direction, Mid/Side width, L/R balance, and
-    /// broadband/per-band phase correlation from `lr_ring` centered at `total_written - lag_from_newest`.
+    /// Computes zero-phase 2-tier multi-band polar stereo direction, Mid/Side width, L/R balance,
+    /// and broadband/per-band phase correlation from `lr_ring` centered at `total_written - lag_from_newest`.
     ///
-    /// Uses a single dual-real complex FFT (`z[n] = L[n] + j*R[n]`) to recover exact complex
-    /// `L[k]` and `R[k]` for every frequency bin, then applies exact 2×2 Stokes polarization
-    /// decomposition (`P_dir` at principal azimuth `θ₀`, `P_diff` as diffuse envelopment).
+    /// - Low band (`20–250 Hz`): `2048` (`4096` @ >64 kHz) dual-real Hann FFT for crisp bass resolution.
+    /// - Mid & High (`250 Hz–20 kHz`): `1024` (`2048` @ >64 kHz) dual-real Hann FFT for 2× faster
+    ///   transient snap (`±5.3 ms` FWHM @ 48 kHz) with zero smear.
     pub fn compute_stereo(&mut self, sample_rate: u32, lag_from_newest: isize) {
         if sample_rate == 0 || self.total_written == 0 {
             self.stereo = StereoFrame::default();
@@ -622,8 +626,8 @@ impl FftAnalyzer {
         let newest_excl = self.total_written as i64;
         let center = (self.total_written as i64 - lag_from_newest as i64).clamp(oldest, newest_excl);
 
-        // 1. Tight ~28 ms time-domain L/R & M/S RMS + broadband phase correlation
-        let win_len = ((sample_rate as usize) / 36).clamp(512, 4096);
+        // 1. Snappy ~16.7 ms (1-frame @ 60 Hz) time-domain L/R & M/S RMS + broadband phase correlation
+        let win_len = ((sample_rate as usize) / 60).clamp(384, 3072);
         let win_start = center - (win_len as i64) / 2;
         let step = if win_len > 1536 { 2 } else { 1 };
         let mut sum_l2 = 0.0_f64;
@@ -673,35 +677,10 @@ impl FftAnalyzer {
         let balance = ((rms_r - rms_l) / (rms_r + rms_l + 1e-12)).clamp(-1.0, 1.0) as f32;
         let width = (2.0 * rms_s / (rms_m + rms_s + 1e-12)).clamp(0.0, 2.0) as f32;
 
-        // 2. Dual-real complex Hann FFT (`z[n] = L[n]*w[n] + j * R[n]*w[n]`)
-        let plan = if sample_rate > 64_000 {
-            &self.stereo_4096
-        } else {
-            &self.stereo_2048
-        };
-        let n = plan.size;
-        let start = center - (n as i64) / 2;
-        for j in 0..n {
-            let idx = start + j as i64;
-            let (l, r) = if idx >= oldest && idx < newest_excl {
-                let [vl, vr] = self.lr_ring[(idx as usize) & mask];
-                (vl, vr)
-            } else {
-                (0.0, 0.0)
-            };
-            let w = plan.window[j];
-            self.buf[j] = Complex::new(l * w, r * w);
-        }
-
-        let sc_len = plan.fft.get_inplace_scratch_len();
-        plan.fft
-            .process_with_scratch(&mut self.buf[..n], &mut self.scratch[..sc_len]);
-
-        let mut acc_tot = [0.0_f64; STEREO_BINS];
+        // 2. Two-tier dual-real complex Hann FFT (Low: long window, Mid/High: short snappy window)
         let mut acc_lo = [0.0_f64; STEREO_BINS];
         let mut acc_mid = [0.0_f64; STEREO_BINS];
         let mut acc_hi = [0.0_f64; STEREO_BINS];
-        let mut diff_tot = 0.0_f64;
         let mut diff_lo = 0.0_f64;
         let mut diff_mid = 0.0_f64;
         let mut diff_hi = 0.0_f64;
@@ -716,10 +695,6 @@ impl FftAnalyzer {
         let mut hi_rr = 0.0_f64;
         let mut hi_lr = 0.0_f64;
 
-        let bin_hz = (sample_rate as f32) / (n as f32);
-        let half = n / 2;
-        let max_bin_f = (STEREO_BINS - 1) as f64;
-
         #[inline]
         fn deposit(arr: &mut [f64; STEREO_BINS], pos: f64, val: f64) {
             let p = pos.clamp(0.0, (STEREO_BINS - 1) as f64);
@@ -731,95 +706,170 @@ impl FftAnalyzer {
             }
         }
 
-        for k in 1..half {
-            let freq = k as f32 * bin_hz;
-            if !(18.0..=22_000.0).contains(&freq) {
-                continue;
-            }
-            let z1 = self.buf[k];
-            let z2 = self.buf[n - k];
-            let l_re = 0.5 * (z1.re + z2.re) as f64;
-            let l_im = 0.5 * (z1.im - z2.im) as f64;
-            let r_re = 0.5 * (z1.im + z2.im) as f64;
-            let r_im = 0.5 * (z2.re - z1.re) as f64;
+        let max_bin_f = (STEREO_BINS - 1) as f64;
+        let hi_res = sample_rate > 64_000;
 
-            let pl = l_re * l_re + l_im * l_im;
-            let pr = r_re * r_re + r_im * r_im;
-            let ptot = pl + pr;
-            if ptot < 1e-24 {
-                continue;
+        // Pass A: Low band (18 Hz .. STEREO_LO_HZ) using high-resolution long window
+        {
+            let plan = if hi_res { &self.stereo_4096 } else { &self.stereo_2048 };
+            let n = plan.size;
+            let start = center - (n as i64) / 2;
+            for j in 0..n {
+                let idx = start + j as i64;
+                let (l, r) = if idx >= oldest && idx < newest_excl {
+                    let [vl, vr] = self.lr_ring[(idx as usize) & mask];
+                    (vl, vr)
+                } else {
+                    (0.0, 0.0)
+                };
+                let w = plan.window[j];
+                self.buf[j] = Complex::new(l * w, r * w);
             }
-            let re_lr = l_re * r_re + l_im * r_im;
+            let sc_len = plan.fft.get_inplace_scratch_len();
+            plan.fft
+                .process_with_scratch(&mut self.buf[..n], &mut self.scratch[..sc_len]);
 
-            let band = if freq < STEREO_LO_HZ {
+            let bin_hz = (sample_rate as f32) / (n as f32);
+            let half = n / 2;
+            let pwr_scale = plan.pwr_scale;
+            for k in 1..half {
+                let freq = k as f32 * bin_hz;
+                if freq < 18.0 {
+                    continue;
+                }
+                if freq >= STEREO_LO_HZ {
+                    break;
+                }
+                let z1 = self.buf[k];
+                let z2 = self.buf[n - k];
+                let l_re = 0.5 * (z1.re + z2.re) as f64;
+                let l_im = 0.5 * (z1.im - z2.im) as f64;
+                let r_re = 0.5 * (z1.im + z2.im) as f64;
+                let r_im = 0.5 * (z2.re - z1.re) as f64;
+
+                let pl = l_re * l_re + l_im * l_im;
+                let pr = r_re * r_re + r_im * r_im;
+                let ptot = pl + pr;
+                if ptot < 1e-24 {
+                    continue;
+                }
+                let re_lr = l_re * r_re + l_im * r_im;
                 lo_ll += pl;
                 lo_rr += pr;
                 lo_lr += re_lr;
-                0u8
-            } else if freq < STEREO_HI_HZ {
-                mid_ll += pl;
-                mid_rr += pr;
-                mid_lr += re_lr;
-                1u8
-            } else {
-                hi_ll += pl;
-                hi_rr += pr;
-                hi_lr += re_lr;
-                2u8
-            };
 
-            // Exact 2×2 Stokes polarization decomposition in (Side, Mid) plane
-            let x = 2.0 * re_lr; // P_M - P_S
-            let y = pr - pl; // 2 * Re(S * M*)
-            let p_dir = (x * x + y * y).sqrt().min(ptot);
-            let p_diff = (ptot - p_dir).max(0.0);
+                let x = 2.0 * re_lr;
+                let y = pr - pl;
+                let p_dir = (x * x + y * y).sqrt().min(ptot) * pwr_scale;
+                let p_diff = (ptot - (x * x + y * y).sqrt().min(ptot)).max(0.0) * pwr_scale;
 
-            if p_dir > 1e-24 {
-                let theta = 0.5 * y.atan2(x); // [-π/2, +π/2]
-                let pos = ((theta + FRAC_PI_2) / PI) * max_bin_f;
-                // Continuous symmetric split near ±90° anti-phase axis (`L = -R` has no L/R bias)
-                let sym = if x < 0.0 {
-                    ((-x) / (x.abs() + y.abs() * 4.0 + 1e-24)).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let w_mir = 0.5 * sym;
-                let w_pri = 1.0 - w_mir;
-                let p_pri = p_dir * w_pri;
-                let p_mir = p_dir * w_mir;
-                let pos_mir = max_bin_f - pos;
-
-                deposit(&mut acc_tot, pos, p_pri);
-                if p_mir > 1e-24 {
-                    deposit(&mut acc_tot, pos_mir, p_mir);
+                if p_dir > 1e-24 {
+                    let theta = 0.5 * y.atan2(x);
+                    let pos = ((theta + FRAC_PI_2) / PI) * max_bin_f;
+                    let sym = if x < 0.0 {
+                        ((-x) / (x.abs() + y.abs() * 4.0 + 1e-24)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let w_mir = 0.5 * sym;
+                    deposit(&mut acc_lo, pos, p_dir * (1.0 - w_mir));
+                    if w_mir > 1e-6 {
+                        deposit(&mut acc_lo, max_bin_f - pos, p_dir * w_mir);
+                    }
                 }
-                let band_arr = match band {
-                    0 => &mut acc_lo,
-                    1 => &mut acc_mid,
-                    _ => &mut acc_hi,
-                };
-                deposit(band_arr, pos, p_pri);
-                if p_mir > 1e-24 {
-                    deposit(band_arr, pos_mir, p_mir);
-                }
+                diff_lo += p_diff;
             }
+        }
 
-            if p_diff > 1e-24 {
-                diff_tot += p_diff;
-                match band {
-                    0 => diff_lo += p_diff,
-                    1 => diff_mid += p_diff,
-                    _ => diff_hi += p_diff,
+        // Pass B: Mid & High bands (STEREO_LO_HZ .. 22 kHz) using 2× shorter ultra-snappy window
+        {
+            let plan = if hi_res { &self.stereo_2048 } else { &self.stereo_1024 };
+            let n = plan.size;
+            let start = center - (n as i64) / 2;
+            for j in 0..n {
+                let idx = start + j as i64;
+                let (l, r) = if idx >= oldest && idx < newest_excl {
+                    let [vl, vr] = self.lr_ring[(idx as usize) & mask];
+                    (vl, vr)
+                } else {
+                    (0.0, 0.0)
+                };
+                let w = plan.window[j];
+                self.buf[j] = Complex::new(l * w, r * w);
+            }
+            let sc_len = plan.fft.get_inplace_scratch_len();
+            plan.fft
+                .process_with_scratch(&mut self.buf[..n], &mut self.scratch[..sc_len]);
+
+            let bin_hz = (sample_rate as f32) / (n as f32);
+            let half = n / 2;
+            let pwr_scale = plan.pwr_scale;
+            for k in 1..half {
+                let freq = k as f32 * bin_hz;
+                if freq < STEREO_LO_HZ {
+                    continue;
+                }
+                if freq > 22_000.0 {
+                    break;
+                }
+                let z1 = self.buf[k];
+                let z2 = self.buf[n - k];
+                let l_re = 0.5 * (z1.re + z2.re) as f64;
+                let l_im = 0.5 * (z1.im - z2.im) as f64;
+                let r_re = 0.5 * (z1.im + z2.im) as f64;
+                let r_im = 0.5 * (z2.re - z1.re) as f64;
+
+                let pl = l_re * l_re + l_im * l_im;
+                let pr = r_re * r_re + r_im * r_im;
+                let ptot = pl + pr;
+                if ptot < 1e-24 {
+                    continue;
+                }
+                let re_lr = l_re * r_re + l_im * r_im;
+                let is_mid = freq < STEREO_HI_HZ;
+                if is_mid {
+                    mid_ll += pl;
+                    mid_rr += pr;
+                    mid_lr += re_lr;
+                } else {
+                    hi_ll += pl;
+                    hi_rr += pr;
+                    hi_lr += re_lr;
+                }
+
+                let x = 2.0 * re_lr;
+                let y = pr - pl;
+                let p_dir_raw = (x * x + y * y).sqrt().min(ptot);
+                let p_dir = p_dir_raw * pwr_scale;
+                let p_diff = (ptot - p_dir_raw).max(0.0) * pwr_scale;
+
+                if p_dir > 1e-24 {
+                    let theta = 0.5 * y.atan2(x);
+                    let pos = ((theta + FRAC_PI_2) / PI) * max_bin_f;
+                    let sym = if x < 0.0 {
+                        ((-x) / (x.abs() + y.abs() * 4.0 + 1e-24)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let w_mir = 0.5 * sym;
+                    let band_arr = if is_mid { &mut acc_mid } else { &mut acc_hi };
+                    deposit(band_arr, pos, p_dir * (1.0 - w_mir));
+                    if w_mir > 1e-6 {
+                        deposit(band_arr, max_bin_f - pos, p_dir * w_mir);
+                    }
+                }
+                if is_mid {
+                    diff_mid += p_diff;
+                } else {
+                    diff_hi += p_diff;
                 }
             }
         }
 
         let inv_bins = 1.0 / (STEREO_BINS as f64);
-        let d_tot = diff_tot * inv_bins;
         let d_lo = diff_lo * inv_bins;
         let d_mid = diff_mid * inv_bins;
         let d_hi = diff_hi * inv_bins;
-        let pwr_scale = plan.pwr_scale;
 
         let mut frame = StereoFrame {
             total_db: [-120.0; STEREO_BINS],
@@ -837,10 +887,13 @@ impl FftAnalyzer {
         };
 
         for idx in 0..STEREO_BINS {
-            frame.total_db[idx] = pow_to_db((acc_tot[idx] + d_tot) * pwr_scale);
-            frame.low_db[idx] = pow_to_db((acc_lo[idx] + d_lo) * pwr_scale);
-            frame.mid_db[idx] = pow_to_db((acc_mid[idx] + d_mid) * pwr_scale);
-            frame.high_db[idx] = pow_to_db((acc_hi[idx] + d_hi) * pwr_scale);
+            let p_lo = acc_lo[idx] + d_lo;
+            let p_mid = acc_mid[idx] + d_mid;
+            let p_hi = acc_hi[idx] + d_hi;
+            frame.low_db[idx] = pow_to_db(p_lo);
+            frame.mid_db[idx] = pow_to_db(p_mid);
+            frame.high_db[idx] = pow_to_db(p_hi);
+            frame.total_db[idx] = pow_to_db(p_lo + p_mid + p_hi);
         }
 
         self.stereo = frame;

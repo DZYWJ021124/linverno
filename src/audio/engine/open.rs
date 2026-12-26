@@ -4,6 +4,7 @@ use wasapi::{
 };
 
 use crate::audio::dsd::{DsdMode, DsdWire};
+use crate::tags::format_rate_khz;
 
 use super::stream::ActiveStream;
 use super::wasapi_io::{
@@ -461,11 +462,7 @@ impl ActiveStream {
         let (client, render_client, event, is_excl_events, block_align) =
             Self::init_exclusive_client(device, &wf)?;
 
-        let rate_str = if out_rate % 1000 == 0 {
-            format!("{} kHz", out_rate / 1000)
-        } else {
-            format!("{:.1} kHz", out_rate as f64 / 1000.0)
-        };
+        let rate_str = format_rate_khz(out_rate);
         let tag = if is_dsd_pcm {
             format!("EXCL · DSD→PCM · {rate_str} · {dev_name}")
         } else if out_rate == src_rate {
@@ -533,82 +530,42 @@ impl ActiveStream {
             buffer_duration_hns: buf_hns,
         };
 
-        if let Err(_e) = client.initialize_client(&wf, Direction::Render, mode, None) {
-            let mut client2 = device
-                .get_iaudioclient()
-                .map_err(|e| format!("get_iaudioclient fallback: {e}"))?;
-            let fb_ch = mix
-                .as_ref()
-                .map(|m| (m.get_nchannels() as usize).clamp(1, 2))
-                .unwrap_or(2);
-            let wf2 = WaveFormat::new(32, 32, SampleType::Float, mix_rate as usize, fb_ch, None);
-            client2
-                .initialize_client(
-                    &wf2,
-                    Direction::Render,
-                    StreamMode::EventsShared {
-                        autoconvert: true,
-                        buffer_duration_hns: buf_hns,
-                    },
-                    None,
-                )
-                .map_err(|e2| format!("initialize shared: {e2}"))?;
-
-            let event = client2
-                .set_get_eventhandle()
-                .map_err(|e| format!("event handle: {e}"))?;
-            let render_client = client2
-                .get_audiorenderclient()
-                .map_err(|e| format!("render client: {e}"))?;
-            let block_align = wf2.get_blockalign() as usize;
-
-            let rate_str = if mix_rate % 1000 == 0 {
-                format!("{} kHz", mix_rate / 1000)
+        let (active_client, active_wf, active_ch) =
+            if client.initialize_client(&wf, Direction::Render, mode, None).is_ok() {
+                (client, wf, ch)
             } else {
-                format!("{:.1} kHz", mix_rate as f64 / 1000.0)
-            };
-            let label = if is_dsd_pcm {
-                format!("SHARED · DSD→PCM · {rate_str} · {dev_name}")
-            } else if mix_rate == src_rate {
-                format!("SHARED · FULL SPEC · {dev_name}")
-            } else {
-                format!("SHARED · SINC {rate_str} · {dev_name}")
+                let mut client2 = device
+                    .get_iaudioclient()
+                    .map_err(|e| format!("get_iaudioclient fallback: {e}"))?;
+                let fb_ch = mix
+                    .as_ref()
+                    .map(|m| (m.get_nchannels() as usize).clamp(1, 2))
+                    .unwrap_or(2);
+                let wf2 =
+                    WaveFormat::new(32, 32, SampleType::Float, mix_rate as usize, fb_ch, None);
+                client2
+                    .initialize_client(
+                        &wf2,
+                        Direction::Render,
+                        StreamMode::EventsShared {
+                            autoconvert: true,
+                            buffer_duration_hns: buf_hns,
+                        },
+                        None,
+                    )
+                    .map_err(|e2| format!("initialize shared: {e2}"))?;
+                (client2, wf2, fb_ch)
             };
 
-            return Ok(Self::make_base(
-                client2,
-                render_client,
-                Some(event),
-                false,
-                mix_rate,
-                mix_rate,
-                fb_ch,
-                32,
-                32,
-                true,
-                block_align,
-                label,
-                dev_id.to_string(),
-                dev_name.to_string(),
-                "WASAPI Shared (Event)",
-                None,
-                0,
-            ));
-        }
-
-        let event = client
+        let event = active_client
             .set_get_eventhandle()
             .map_err(|e| format!("event handle: {e}"))?;
-        let render_client = client
+        let render_client = active_client
             .get_audiorenderclient()
             .map_err(|e| format!("render client: {e}"))?;
-        let block_align = wf.get_blockalign() as usize;
+        let block_align = active_wf.get_blockalign() as usize;
 
-        let rate_str = if out_rate % 1000 == 0 {
-            format!("{} kHz", out_rate / 1000)
-        } else {
-            format!("{:.1} kHz", out_rate as f64 / 1000.0)
-        };
+        let rate_str = format_rate_khz(out_rate);
         let chain_label = if is_dsd_pcm {
             format!("SHARED · DSD→PCM · {rate_str} · {dev_name}")
         } else if out_rate == src_rate {
@@ -618,13 +575,13 @@ impl ActiveStream {
         };
 
         Ok(Self::make_base(
-            client,
+            active_client,
             render_client,
             Some(event),
             false,
             out_rate,
             out_rate,
-            ch,
+            active_ch,
             32,
             32,
             true,

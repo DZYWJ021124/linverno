@@ -678,198 +678,175 @@ impl FftAnalyzer {
         let width = (2.0 * rms_s / (rms_m + rms_s + 1e-12)).clamp(0.0, 2.0) as f32;
 
         // 2. Two-tier dual-real complex Hann FFT (Low: long window, Mid/High: short snappy window)
-        let mut acc_lo = [0.0_f64; STEREO_BINS];
-        let mut acc_mid = [0.0_f64; STEREO_BINS];
-        let mut acc_hi = [0.0_f64; STEREO_BINS];
-        let mut diff_lo = 0.0_f64;
-        let mut diff_mid = 0.0_f64;
-        let mut diff_hi = 0.0_f64;
-
-        let mut lo_ll = 0.0_f64;
-        let mut lo_rr = 0.0_f64;
-        let mut lo_lr = 0.0_f64;
-        let mut mid_ll = 0.0_f64;
-        let mut mid_rr = 0.0_f64;
-        let mut mid_lr = 0.0_f64;
-        let mut hi_ll = 0.0_f64;
-        let mut hi_rr = 0.0_f64;
-        let mut hi_lr = 0.0_f64;
-
-        #[inline]
-        fn deposit(arr: &mut [f64; STEREO_BINS], pos: f64, val: f64) {
-            let p = pos.clamp(0.0, (STEREO_BINS - 1) as f64);
-            let i0 = p.floor() as usize;
-            let frac = p - i0 as f64;
-            arr[i0] += val * (1.0 - frac);
-            if i0 + 1 < STEREO_BINS {
-                arr[i0 + 1] += val * frac;
-            }
+        struct BandAccum {
+            bins: [f64; STEREO_BINS],
+            diff: f64,
+            ll: f64,
+            rr: f64,
+            lr: f64,
         }
-
-        let max_bin_f = (STEREO_BINS - 1) as f64;
-        let hi_res = sample_rate > 64_000;
-
-        // Pass A: Low band (18 Hz .. STEREO_LO_HZ) using high-resolution long window
-        {
-            let plan = if hi_res { &self.stereo_4096 } else { &self.stereo_2048 };
-            let n = plan.size;
-            let start = center - (n as i64) / 2;
-            for j in 0..n {
-                let idx = start + j as i64;
-                let (l, r) = if idx >= oldest && idx < newest_excl {
-                    let [vl, vr] = self.lr_ring[(idx as usize) & mask];
-                    (vl, vr)
-                } else {
-                    (0.0, 0.0)
-                };
-                let w = plan.window[j];
-                self.buf[j] = Complex::new(l * w, r * w);
+        impl BandAccum {
+            #[inline]
+            fn new() -> Self {
+                Self {
+                    bins: [0.0; STEREO_BINS],
+                    diff: 0.0,
+                    ll: 0.0,
+                    rr: 0.0,
+                    lr: 0.0,
+                }
             }
-            let sc_len = plan.fft.get_inplace_scratch_len();
-            plan.fft
-                .process_with_scratch(&mut self.buf[..n], &mut self.scratch[..sc_len]);
-
-            let bin_hz = (sample_rate as f32) / (n as f32);
-            let half = n / 2;
-            let pwr_scale = plan.pwr_scale;
-            for k in 1..half {
-                let freq = k as f32 * bin_hz;
-                if freq < 18.0 {
-                    continue;
+            #[inline]
+            fn deposit(&mut self, pos: f64, val: f64) {
+                let p = pos.clamp(0.0, (STEREO_BINS - 1) as f64);
+                let i0 = p.floor() as usize;
+                let frac = p - i0 as f64;
+                self.bins[i0] += val * (1.0 - frac);
+                if i0 + 1 < STEREO_BINS {
+                    self.bins[i0 + 1] += val * frac;
                 }
-                if freq >= STEREO_LO_HZ {
-                    break;
-                }
-                let z1 = self.buf[k];
-                let z2 = self.buf[n - k];
-                let l_re = 0.5 * (z1.re + z2.re) as f64;
-                let l_im = 0.5 * (z1.im - z2.im) as f64;
-                let r_re = 0.5 * (z1.im + z2.im) as f64;
-                let r_im = 0.5 * (z2.re - z1.re) as f64;
-
-                let pl = l_re * l_re + l_im * l_im;
-                let pr = r_re * r_re + r_im * r_im;
+            }
+            #[inline]
+            fn add_stokes(&mut self, pl: f64, pr: f64, re_lr: f64, pwr_scale: f64) {
+                const MAX_BIN_F: f64 = (STEREO_BINS - 1) as f64;
                 let ptot = pl + pr;
-                if ptot < 1e-24 {
-                    continue;
-                }
-                let re_lr = l_re * r_re + l_im * r_im;
-                lo_ll += pl;
-                lo_rr += pr;
-                lo_lr += re_lr;
-
-                let x = 2.0 * re_lr;
-                let y = pr - pl;
-                let p_dir = (x * x + y * y).sqrt().min(ptot) * pwr_scale;
-                let p_diff = (ptot - (x * x + y * y).sqrt().min(ptot)).max(0.0) * pwr_scale;
-
-                if p_dir > 1e-24 {
-                    let theta = 0.5 * y.atan2(x);
-                    let pos = ((theta + FRAC_PI_2) / PI) * max_bin_f;
-                    let sym = if x < 0.0 {
-                        ((-x) / (x.abs() + y.abs() * 4.0 + 1e-24)).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let w_mir = 0.5 * sym;
-                    deposit(&mut acc_lo, pos, p_dir * (1.0 - w_mir));
-                    if w_mir > 1e-6 {
-                        deposit(&mut acc_lo, max_bin_f - pos, p_dir * w_mir);
-                    }
-                }
-                diff_lo += p_diff;
-            }
-        }
-
-        // Pass B: Mid & High bands (STEREO_LO_HZ .. 22 kHz) using 2× shorter ultra-snappy window
-        {
-            let plan = if hi_res { &self.stereo_2048 } else { &self.stereo_1024 };
-            let n = plan.size;
-            let start = center - (n as i64) / 2;
-            for j in 0..n {
-                let idx = start + j as i64;
-                let (l, r) = if idx >= oldest && idx < newest_excl {
-                    let [vl, vr] = self.lr_ring[(idx as usize) & mask];
-                    (vl, vr)
-                } else {
-                    (0.0, 0.0)
-                };
-                let w = plan.window[j];
-                self.buf[j] = Complex::new(l * w, r * w);
-            }
-            let sc_len = plan.fft.get_inplace_scratch_len();
-            plan.fft
-                .process_with_scratch(&mut self.buf[..n], &mut self.scratch[..sc_len]);
-
-            let bin_hz = (sample_rate as f32) / (n as f32);
-            let half = n / 2;
-            let pwr_scale = plan.pwr_scale;
-            for k in 1..half {
-                let freq = k as f32 * bin_hz;
-                if freq < STEREO_LO_HZ {
-                    continue;
-                }
-                if freq > 22_000.0 {
-                    break;
-                }
-                let z1 = self.buf[k];
-                let z2 = self.buf[n - k];
-                let l_re = 0.5 * (z1.re + z2.re) as f64;
-                let l_im = 0.5 * (z1.im - z2.im) as f64;
-                let r_re = 0.5 * (z1.im + z2.im) as f64;
-                let r_im = 0.5 * (z2.re - z1.re) as f64;
-
-                let pl = l_re * l_re + l_im * l_im;
-                let pr = r_re * r_re + r_im * r_im;
-                let ptot = pl + pr;
-                if ptot < 1e-24 {
-                    continue;
-                }
-                let re_lr = l_re * r_re + l_im * r_im;
-                let is_mid = freq < STEREO_HI_HZ;
-                if is_mid {
-                    mid_ll += pl;
-                    mid_rr += pr;
-                    mid_lr += re_lr;
-                } else {
-                    hi_ll += pl;
-                    hi_rr += pr;
-                    hi_lr += re_lr;
-                }
-
+                self.ll += pl;
+                self.rr += pr;
+                self.lr += re_lr;
                 let x = 2.0 * re_lr;
                 let y = pr - pl;
                 let p_dir_raw = (x * x + y * y).sqrt().min(ptot);
                 let p_dir = p_dir_raw * pwr_scale;
                 let p_diff = (ptot - p_dir_raw).max(0.0) * pwr_scale;
-
                 if p_dir > 1e-24 {
                     let theta = 0.5 * y.atan2(x);
-                    let pos = ((theta + FRAC_PI_2) / PI) * max_bin_f;
+                    let pos = ((theta + FRAC_PI_2) / PI) * MAX_BIN_F;
                     let sym = if x < 0.0 {
                         ((-x) / (x.abs() + y.abs() * 4.0 + 1e-24)).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
                     let w_mir = 0.5 * sym;
-                    let band_arr = if is_mid { &mut acc_mid } else { &mut acc_hi };
-                    deposit(band_arr, pos, p_dir * (1.0 - w_mir));
+                    self.deposit(pos, p_dir * (1.0 - w_mir));
                     if w_mir > 1e-6 {
-                        deposit(band_arr, max_bin_f - pos, p_dir * w_mir);
+                        self.deposit(MAX_BIN_F - pos, p_dir * w_mir);
                     }
                 }
-                if is_mid {
-                    diff_mid += p_diff;
-                } else {
-                    diff_hi += p_diff;
+                self.diff += p_diff;
+            }
+        }
+
+        struct StereoRingView<'a> {
+            lr_ring: &'a [[f32; 2]],
+            mask: usize,
+            center: i64,
+            oldest: i64,
+            newest_excl: i64,
+            sample_rate: u32,
+        }
+        impl<'a> StereoRingView<'a> {
+            fn run_pass<F>(
+                &self,
+                plan: &StereoFftPlan,
+                buf: &mut [Complex<f32>],
+                scratch: &mut [Complex<f32>],
+                f_min: f32,
+                f_max: f32,
+                mut route: F,
+            ) where
+                F: FnMut(f32, f64, f64, f64, f64),
+            {
+                let n = plan.size;
+                let start = self.center - (n as i64) / 2;
+                for j in 0..n {
+                    let idx = start + j as i64;
+                    let (l, r) = if idx >= self.oldest && idx < self.newest_excl {
+                        let [vl, vr] = self.lr_ring[(idx as usize) & self.mask];
+                        (vl, vr)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let w = plan.window[j];
+                    buf[j] = Complex::new(l * w, r * w);
+                }
+                let sc_len = plan.fft.get_inplace_scratch_len();
+                plan.fft
+                    .process_with_scratch(&mut buf[..n], &mut scratch[..sc_len]);
+
+                let bin_hz = (self.sample_rate as f32) / (n as f32);
+                let half = n / 2;
+                let pwr_scale = plan.pwr_scale;
+                for k in 1..half {
+                    let freq = k as f32 * bin_hz;
+                    if freq < f_min {
+                        continue;
+                    }
+                    if freq >= f_max {
+                        break;
+                    }
+                    let z1 = buf[k];
+                    let z2 = buf[n - k];
+                    let l_re = 0.5 * (z1.re + z2.re) as f64;
+                    let l_im = 0.5 * (z1.im - z2.im) as f64;
+                    let r_re = 0.5 * (z1.im + z2.im) as f64;
+                    let r_im = 0.5 * (z2.re - z1.re) as f64;
+
+                    let pl = l_re * l_re + l_im * l_im;
+                    let pr = r_re * r_re + r_im * r_im;
+                    if pl + pr < 1e-24 {
+                        continue;
+                    }
+                    let re_lr = l_re * r_re + l_im * r_im;
+                    route(freq, pl, pr, re_lr, pwr_scale);
                 }
             }
         }
 
+        let ring_view = StereoRingView {
+            lr_ring: &self.lr_ring,
+            mask,
+            center,
+            oldest,
+            newest_excl,
+            sample_rate,
+        };
+        let mut lo_acc = BandAccum::new();
+        let mut mid_acc = BandAccum::new();
+        let mut hi_acc = BandAccum::new();
+        let hi_res = sample_rate > 64_000;
+
+        // Pass A: Low band (18 Hz .. STEREO_LO_HZ) using high-resolution long window
+        let plan_lo = if hi_res { &self.stereo_4096 } else { &self.stereo_2048 };
+        ring_view.run_pass(
+            plan_lo,
+            &mut self.buf,
+            &mut self.scratch,
+            18.0,
+            STEREO_LO_HZ,
+            |_, pl, pr, re_lr, scale| lo_acc.add_stokes(pl, pr, re_lr, scale),
+        );
+
+        // Pass B: Mid & High bands (STEREO_LO_HZ .. 22 kHz) using 2× shorter ultra-snappy window
+        let plan_mh = if hi_res { &self.stereo_2048 } else { &self.stereo_1024 };
+        ring_view.run_pass(
+            plan_mh,
+            &mut self.buf,
+            &mut self.scratch,
+            STEREO_LO_HZ,
+            22_000.01,
+            |freq, pl, pr, re_lr, scale| {
+                if freq < STEREO_HI_HZ {
+                    mid_acc.add_stokes(pl, pr, re_lr, scale);
+                } else {
+                    hi_acc.add_stokes(pl, pr, re_lr, scale);
+                }
+            },
+        );
+
         let inv_bins = 1.0 / (STEREO_BINS as f64);
-        let d_lo = diff_lo * inv_bins;
-        let d_mid = diff_mid * inv_bins;
-        let d_hi = diff_hi * inv_bins;
+        let d_lo = lo_acc.diff * inv_bins;
+        let d_mid = mid_acc.diff * inv_bins;
+        let d_hi = hi_acc.diff * inv_bins;
 
         let mut frame = StereoFrame {
             total_db: [-120.0; STEREO_BINS],
@@ -877,9 +854,9 @@ impl FftAnalyzer {
             mid_db: [-120.0; STEREO_BINS],
             high_db: [-120.0; STEREO_BINS],
             correlation,
-            corr_low: band_corr(lo_ll, lo_rr, lo_lr),
-            corr_mid: band_corr(mid_ll, mid_rr, mid_lr),
-            corr_high: band_corr(hi_ll, hi_rr, hi_lr),
+            corr_low: band_corr(lo_acc.ll, lo_acc.rr, lo_acc.lr),
+            corr_mid: band_corr(mid_acc.ll, mid_acc.rr, mid_acc.lr),
+            corr_high: band_corr(hi_acc.ll, hi_acc.rr, hi_acc.lr),
             balance,
             width,
             rms_m: rms_m as f32,
@@ -887,9 +864,9 @@ impl FftAnalyzer {
         };
 
         for idx in 0..STEREO_BINS {
-            let p_lo = acc_lo[idx] + d_lo;
-            let p_mid = acc_mid[idx] + d_mid;
-            let p_hi = acc_hi[idx] + d_hi;
+            let p_lo = lo_acc.bins[idx] + d_lo;
+            let p_mid = mid_acc.bins[idx] + d_mid;
+            let p_hi = hi_acc.bins[idx] + d_hi;
             frame.low_db[idx] = pow_to_db(p_lo);
             frame.mid_db[idx] = pow_to_db(p_mid);
             frame.high_db[idx] = pow_to_db(p_hi);

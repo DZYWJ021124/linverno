@@ -6,7 +6,6 @@ use gpui_kit::{App, Hsla, Rgba, Window, px, rgb, rgba};
 /// - Light: Glacier Mist (冰川雾蓝) — soft frosted blue-gray surfaces, zero harsh white glare
 #[derive(Clone, Copy)]
 pub struct Palette {
-    pub dark: bool,
     pub bg: Hsla,
     pub title_bar: Hsla,
     pub panel: Hsla,
@@ -50,7 +49,6 @@ impl Palette {
     /// Dark: 冬夜深蓝 (Midnight Winter Deep Blue)
     pub fn dark() -> Self {
         Self {
-            dark: true,
             bg: rgb(0x0d1826).into(),
             title_bar: rgb(0x0a1320).into(),
             panel: rgb(0x132236).into(),
@@ -79,7 +77,6 @@ impl Palette {
     /// Light: 冰川雾蓝 (Glacier Mist)
     pub fn light() -> Self {
         Self {
-            dark: false,
             bg: rgb(0xe6eef5).into(),
             title_bar: rgb(0xdce6f0).into(),
             panel: rgb(0xf3f7fb).into(),
@@ -113,7 +110,6 @@ impl Palette {
     pub fn lerp(a: Self, b: Self, t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
         Self {
-            dark: if t >= 0.5 { b.dark } else { a.dark },
             bg: lerp_color(a.bg, b.bg, t),
             title_bar: lerp_color(a.title_bar, b.title_bar, t),
             panel: lerp_color(a.panel, b.panel, t),

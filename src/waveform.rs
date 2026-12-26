@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -56,6 +56,7 @@ struct WaveCacheState {
 }
 
 static WAVE_CACHE: OnceLock<Mutex<WaveCacheState>> = OnceLock::new();
+static WAVE_CACHE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn wave_cache_lock() -> &'static Mutex<WaveCacheState> {
     WAVE_CACHE.get_or_init(|| {
@@ -220,8 +221,20 @@ pub fn cache_put(backing_path: &Path, cache_key: &str, data: &WaveformData) {
             },
         );
         prune_wave_cache(&mut g.map, MAX_WAVE_CACHE_ENTRIES);
-        let p = wave_cache_path();
-        if let Some(bytes) = serialize_wave_cache(&g.map) {
+    } else {
+        return;
+    }
+
+    // Deflate-compress & persist outside the main `WAVE_CACHE` lock so track-switch `cache_get`
+    // lookups never stall behind background disk I/O or Windows Defender rename retries.
+    let wlock = WAVE_CACHE_WRITE_LOCK.get_or_init(|| Mutex::new(()));
+    if let Ok(_wg) = wlock.lock() {
+        let bytes_opt = wave_cache_lock()
+            .lock()
+            .ok()
+            .and_then(|g| serialize_wave_cache(&g.map));
+        if let Some(bytes) = bytes_opt {
+            let p = wave_cache_path();
             let _ = atomic_write(&p, &bytes);
         }
     }
@@ -279,6 +292,22 @@ fn build_half_wave_path(
     pb.build().ok()
 }
 
+/// Cached per-column downsampled waveform heights + prefix maxima for O(1) playback frames.
+struct WaveColumnsCache {
+    version: u64,
+    valid_bins: usize,
+    cols: usize,
+    max_half_bits: u32,
+    pk_heights: Vec<f32>,
+    rm_heights: Vec<f32>,
+    prefix_max_pk: Vec<f32>,
+    prefix_max_rm: Vec<f32>,
+}
+
+thread_local! {
+    static WAVE_COLS_CACHE: RefCell<Option<WaveColumnsCache>> = const { RefCell::new(None) };
+}
+
 /// High-density 1px-stride symmetric dual-layer waveform scrub bar rendered via batched GPU
 /// `PathBuilder::fill()` + `paint_path()` (at most 6 GPU draw calls instead of ~3,000 quads/frame):
 /// - Smooth vertical gradient (frost cyan center → warm amber tips on high peaks > 0.72)
@@ -287,6 +316,7 @@ fn build_half_wave_path(
 #[allow(clippy::too_many_arguments)]
 pub fn render_waveform_canvas(
     data: Arc<WaveformData>,
+    waveform_version: u64,
     progress: f32,
     duration_secs: f32,
     hover_ratio: Option<f32>,
@@ -329,109 +359,160 @@ pub fn render_waveform_canvas(
             if total_bins > 0 && valid > 0 {
                 let cols = (w.floor() as usize).max(1);
                 let play_col = ((progress * cols as f32).round() as usize).min(cols);
+                let max_half_bits = max_half.to_bits();
 
-                let mut pk_heights = Vec::with_capacity(cols);
-                let mut rm_heights = Vec::with_capacity(cols);
-                let mut max_played_pk = 0.0_f32;
-                let mut max_played_rm = 0.0_f32;
+                WAVE_COLS_CACHE.with(|cell| {
+                    let mut cache_opt = cell.borrow_mut();
+                    let need_rebuild = cache_opt.as_ref().is_none_or(|c| {
+                        c.version != waveform_version
+                            || c.valid_bins != valid
+                            || c.cols != cols
+                            || c.max_half_bits != max_half_bits
+                    });
+                    if need_rebuild {
+                        let mut pk_heights = Vec::with_capacity(cols);
+                        let mut rm_heights = Vec::with_capacity(cols);
+                        let mut prefix_max_pk = Vec::with_capacity(cols);
+                        let mut prefix_max_rm = Vec::with_capacity(cols);
+                        let mut run_pk = 0.0_f32;
+                        let mut run_rm = 0.0_f32;
 
-                for k in 0..cols {
-                    let b0 = (k * total_bins) / cols;
-                    let mut b1 = ((k + 1) * total_bins) / cols;
-                    if b1 <= b0 {
-                        b1 = (b0 + 1).min(total_bins);
-                    }
-                    if b0 >= valid {
-                        break;
-                    }
-                    let b_end = b1.min(valid);
-                    let mut pk = 0.0_f32;
-                    let mut sum_sq = 0.0_f64;
-                    for b in b0..b_end {
-                        let bp = data.peak[b];
-                        let br = data.rms[b];
-                        if bp > pk {
-                            pk = bp;
+                        for k in 0..cols {
+                            let b0 = (k * total_bins) / cols;
+                            let mut b1 = ((k + 1) * total_bins) / cols;
+                            if b1 <= b0 {
+                                b1 = (b0 + 1).min(total_bins);
+                            }
+                            if b0 >= valid {
+                                break;
+                            }
+                            let b_end = b1.min(valid);
+                            let mut pk = 0.0_f32;
+                            let mut sum_sq = 0.0_f64;
+                            for b in b0..b_end {
+                                let bp = data.peak[b];
+                                let br = data.rms[b];
+                                if bp > pk {
+                                    pk = bp;
+                                }
+                                sum_sq += (br as f64) * (br as f64);
+                            }
+                            let rm = (sum_sq / (b_end - b0).max(1) as f64).sqrt() as f32;
+                            let pk_h = (pk * max_half).max(1.0);
+                            let rm_ratio = (rm * 1.15).min(pk);
+                            let rm_h = (rm_ratio * max_half).max(0.75);
+                            if pk > run_pk {
+                                run_pk = pk;
+                            }
+                            if rm_ratio > run_rm {
+                                run_rm = rm_ratio;
+                            }
+                            pk_heights.push(pk_h);
+                            rm_heights.push(rm_h);
+                            prefix_max_pk.push(run_pk);
+                            prefix_max_rm.push(run_rm);
                         }
-                        sum_sq += (br as f64) * (br as f64);
+                        *cache_opt = Some(WaveColumnsCache {
+                            version: waveform_version,
+                            valid_bins: valid,
+                            cols,
+                            max_half_bits,
+                            pk_heights,
+                            rm_heights,
+                            prefix_max_pk,
+                            prefix_max_rm,
+                        });
                     }
-                    let rm = (sum_sq / (b_end - b0).max(1) as f64).sqrt() as f32;
-                    let pk_h = (pk * max_half).max(1.0);
-                    let rm_ratio = (rm * 1.15).min(pk);
-                    let rm_h = (rm_ratio * max_half).max(0.75);
-                    if k < play_col {
-                        if pk > max_played_pk {
-                            max_played_pk = pk;
-                        }
-                        if rm_ratio > max_played_rm {
-                            max_played_rm = rm_ratio;
-                        }
-                    }
-                    pk_heights.push(pk_h);
-                    rm_heights.push(rm_h);
-                }
 
-                let valid_cols = pk_heights.len();
-                let played_cols = play_col.min(valid_cols);
-
-                let outer_alpha = lerp_f32(0.44, 0.46, d);
-                let core_alpha = lerp_f32(0.92, 0.94, d);
-                let un_outer = pal.wave_unplayed.alpha(lerp_f32(0.42, 0.45, d));
-                let un_core = pal.wave_unplayed_rms.alpha(lerp_f32(0.80, 0.84, d));
-
-                let played_fill = |max_ratio: f32, alpha: f32, is_top: bool| -> Background {
-                    if max_ratio <= 0.72 {
-                        pal.accent.alpha(alpha).into()
+                    let cached = cache_opt.as_ref().unwrap();
+                    let pk_heights = &cached.pk_heights;
+                    let rm_heights = &cached.rm_heights;
+                    let valid_cols = pk_heights.len();
+                    let played_cols = play_col.min(valid_cols);
+                    let (max_played_pk, max_played_rm) = if played_cols > 0 {
+                        (
+                            cached.prefix_max_pk[played_cols - 1],
+                            cached.prefix_max_rm[played_cols - 1],
+                        )
                     } else {
-                        let t = ((max_ratio - 0.72) / 0.28).clamp(0.0, 1.0);
-                        let tip = lerp_color(pal.accent, pal.amber, t * 0.85).alpha(alpha);
-                        let base = pal.accent.alpha(alpha);
-                        let knee = ((max_ratio - 0.72) / max_ratio).clamp(0.08, 0.48);
-                        if is_top {
-                            linear_gradient(
-                                180.0,
-                                linear_color_stop(tip, 0.0),
-                                linear_color_stop(base, knee),
-                            )
+                        (0.0, 0.0)
+                    };
+
+                    let outer_alpha = lerp_f32(0.44, 0.46, d);
+                    let core_alpha = lerp_f32(0.92, 0.94, d);
+                    let un_outer = pal.wave_unplayed.alpha(lerp_f32(0.42, 0.45, d));
+                    let un_core = pal.wave_unplayed_rms.alpha(lerp_f32(0.80, 0.84, d));
+
+                    let played_fill = |max_ratio: f32, alpha: f32, is_top: bool| -> Background {
+                        if max_ratio <= 0.72 {
+                            pal.accent.alpha(alpha).into()
                         } else {
-                            linear_gradient(
-                                180.0,
-                                linear_color_stop(base, 1.0 - knee),
-                                linear_color_stop(tip, 1.0),
-                            )
+                            let t = ((max_ratio - 0.72) / 0.28).clamp(0.0, 1.0);
+                            let tip = lerp_color(pal.accent, pal.amber, t * 0.85).alpha(alpha);
+                            let base = pal.accent.alpha(alpha);
+                            let knee = ((max_ratio - 0.72) / max_ratio).clamp(0.08, 0.48);
+                            if is_top {
+                                linear_gradient(
+                                    180.0,
+                                    linear_color_stop(tip, 0.0),
+                                    linear_color_stop(base, knee),
+                                )
+                            } else {
+                                linear_gradient(
+                                    180.0,
+                                    linear_color_stop(base, 1.0 - knee),
+                                    linear_color_stop(tip, 1.0),
+                                )
+                            }
+                        }
+                    };
+
+                    // 1. Played envelope (up to 4 batched GPU paths: outer/core × top/bottom)
+                    if played_cols > 0 {
+                        if let Some(p) =
+                            build_half_wave_path(ox_snap, mid_y, pk_heights, played_cols, -1.0)
+                        {
+                            window.paint_path(p, played_fill(max_played_pk, outer_alpha, true));
+                        }
+                        if let Some(p) =
+                            build_half_wave_path(ox_snap, mid_y, pk_heights, played_cols, 1.0)
+                        {
+                            window.paint_path(p, played_fill(max_played_pk, outer_alpha, false));
+                        }
+                        if let Some(p) =
+                            build_half_wave_path(ox_snap, mid_y, rm_heights, played_cols, -1.0)
+                        {
+                            window.paint_path(p, played_fill(max_played_rm, core_alpha, true));
+                        }
+                        if let Some(p) =
+                            build_half_wave_path(ox_snap, mid_y, rm_heights, played_cols, 1.0)
+                        {
+                            window.paint_path(p, played_fill(max_played_rm, core_alpha, false));
                         }
                     }
-                };
 
-                // 1. Played envelope (up to 4 batched GPU paths: outer/core × top/bottom)
-                if played_cols > 0 {
-                    if let Some(p) = build_half_wave_path(ox_snap, mid_y, &pk_heights, played_cols, -1.0) {
-                        window.paint_path(p, played_fill(max_played_pk, outer_alpha, true));
+                    // 2. Unplayed envelope (2 batched symmetric GPU paths)
+                    if valid_cols > played_cols {
+                        if let Some(p) = build_symmetric_wave_path(
+                            ox_snap,
+                            mid_y,
+                            pk_heights,
+                            played_cols,
+                            valid_cols,
+                        ) {
+                            window.paint_path(p, un_outer);
+                        }
+                        if let Some(p) = build_symmetric_wave_path(
+                            ox_snap,
+                            mid_y,
+                            rm_heights,
+                            played_cols,
+                            valid_cols,
+                        ) {
+                            window.paint_path(p, un_core);
+                        }
                     }
-                    if let Some(p) = build_half_wave_path(ox_snap, mid_y, &pk_heights, played_cols, 1.0) {
-                        window.paint_path(p, played_fill(max_played_pk, outer_alpha, false));
-                    }
-                    if let Some(p) = build_half_wave_path(ox_snap, mid_y, &rm_heights, played_cols, -1.0) {
-                        window.paint_path(p, played_fill(max_played_rm, core_alpha, true));
-                    }
-                    if let Some(p) = build_half_wave_path(ox_snap, mid_y, &rm_heights, played_cols, 1.0) {
-                        window.paint_path(p, played_fill(max_played_rm, core_alpha, false));
-                    }
-                }
-
-                // 2. Unplayed envelope (2 batched symmetric GPU paths)
-                if valid_cols > played_cols {
-                    if let Some(p) =
-                        build_symmetric_wave_path(ox_snap, mid_y, &pk_heights, played_cols, valid_cols)
-                    {
-                        window.paint_path(p, un_outer);
-                    }
-                    if let Some(p) =
-                        build_symmetric_wave_path(ox_snap, mid_y, &rm_heights, played_cols, valid_cols)
-                    {
-                        window.paint_path(p, un_core);
-                    }
-                }
+                });
 
                 // Crisp 2px playhead needle
                 let play_x = (ox_snap + play_col as f32).clamp(ox_snap, ox_snap + w - 2.0);

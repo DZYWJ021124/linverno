@@ -59,6 +59,15 @@ pub struct TrackMeta {
     pub cue_end_secs: Option<f64>,
 }
 
+/// Formats an audio sample rate in Hz cleanly as `"48 kHz"` or `"44.1 kHz"`.
+pub fn format_rate_khz(rate: u32) -> String {
+    if rate % 1000 == 0 {
+        format!("{} kHz", rate / 1000)
+    } else {
+        format!("{:.1} kHz", rate as f64 / 1000.0)
+    }
+}
+
 impl TrackMeta {
     pub fn spec_label(&self) -> String {
         if self.is_dsd {
@@ -70,11 +79,7 @@ impl TrackMeta {
             };
             format!("{} · {:.1} MHz · 1-bit", mult, self.sample_rate as f64 / 1_000_000.0)
         } else if self.sample_rate > 0 {
-            let khz = if self.sample_rate % 1000 == 0 {
-                format!("{} kHz", self.sample_rate / 1000)
-            } else {
-                format!("{:.1} kHz", self.sample_rate as f64 / 1000.0)
-            };
+            let khz = format_rate_khz(self.sample_rate);
             if self.bit_depth > 0 {
                 format!("{} · {} · {}-bit", self.format, khz, self.bit_depth)
             } else {
@@ -495,36 +500,7 @@ pub fn probe_dsd_header(path: &Path, is_dsf: bool) -> Option<(u32, u32, f32)> {
     }
 }
 
-fn read_dsf_id3_meta(path: &Path, meta: &mut TrackMeta) {
-    let Ok(mut f) = File::open(path) else { return };
-    let mut hdr = [0u8; 28];
-    if f.read_exact(&mut hdr).is_err() || &hdr[0..4] != b"DSD " {
-        return;
-    }
-    let meta_ptr = u64::from_le_bytes(hdr[20..28].try_into().unwrap_or([0; 8]));
-    if meta_ptr == 0 || f.seek(SeekFrom::Start(meta_ptr)).is_err() {
-        return;
-    }
-    let mut id3_bytes = Vec::new();
-    if f.read_to_end(&mut id3_bytes).is_err() || id3_bytes.len() < 10 || &id3_bytes[0..3] != b"ID3"
-    {
-        return;
-    }
-    if let Ok(tagged) = Probe::with_file_type(Cursor::new(id3_bytes), lofty::file::FileType::Mpeg)
-        .options(ParseOptions::new().read_cover_art(false).read_properties(false))
-        .read()
-    {
-        let fallback_title = TrackMeta::fallback_title(path);
-        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-            apply_tag_to_meta(tag, meta, &fallback_title);
-        }
-        for tag in tagged.tags() {
-            apply_tag_to_meta(tag, meta, &fallback_title);
-        }
-    }
-}
-
-fn extract_dsf_cover_bytes(path: &Path) -> Option<Vec<u8>> {
+fn read_dsf_id3_tagged(path: &Path, read_cover_art: bool) -> Option<lofty::file::TaggedFile> {
     let mut f = File::open(path).ok()?;
     let mut hdr = [0u8; 28];
     f.read_exact(&mut hdr).ok()?;
@@ -541,10 +517,31 @@ fn extract_dsf_cover_bytes(path: &Path) -> Option<Vec<u8>> {
     if id3_bytes.len() < 10 || &id3_bytes[0..3] != b"ID3" {
         return None;
     }
-    let tagged = Probe::with_file_type(Cursor::new(id3_bytes), lofty::file::FileType::Mpeg)
-        .options(ParseOptions::new().read_cover_art(true).read_properties(false))
+    Probe::with_file_type(Cursor::new(id3_bytes), lofty::file::FileType::Mpeg)
+        .options(
+            ParseOptions::new()
+                .read_cover_art(read_cover_art)
+                .read_properties(false),
+        )
         .read()
-        .ok()?;
+        .ok()
+}
+
+fn read_dsf_id3_meta(path: &Path, meta: &mut TrackMeta) {
+    let Some(tagged) = read_dsf_id3_tagged(path, false) else {
+        return;
+    };
+    let fallback_title = TrackMeta::fallback_title(path);
+    if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+        apply_tag_to_meta(tag, meta, &fallback_title);
+    }
+    for tag in tagged.tags() {
+        apply_tag_to_meta(tag, meta, &fallback_title);
+    }
+}
+
+fn extract_dsf_cover_bytes(path: &Path) -> Option<Vec<u8>> {
+    let tagged = read_dsf_id3_tagged(path, true)?;
     tagged
         .primary_tag()
         .and_then(|t| t.pictures().first())

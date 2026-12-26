@@ -13,13 +13,15 @@ use gpui_kit::*;
 use crate::audio::{NormSource, SignalPathInfo, format_gain_db};
 use crate::fonts::{FONT_MONO, FONT_TITLE, title_font_fallbacks};
 use crate::library::fmt_time;
-use crate::spectrum::render_spectrum_canvas;
+use crate::spectrum::{SpectrumState, render_spectrum_canvas};
 use crate::stereo::{AnalyzerViewMode, StereoLayout, high_band_color, render_stereo_canvas};
+use crate::tags::format_rate_khz;
 use crate::theme::Palette;
 use crate::ui::{
-    StudioKeyTone, StudioPopoverTrigger, cool_shadow_base, glacial_card_bg, glacial_card_border,
-    glacial_card_shadows, glacial_card_top_color, glacial_popover_shadows, lerp_f32, mix_col,
-    pal_darkness, recessed_bay_bg, recessed_bay_shadows, sliding_tab_thumb_style, studio_key,
+    SegmentedToggleSpec, StudioKeyTone, StudioPopoverTrigger, cool_shadow_base, glacial_card_bg,
+    glacial_card_border, glacial_card_shadows, glacial_card_top_color, glacial_popover_shadows,
+    lerp_f32, mix_col, pal_darkness, recessed_bay_bg, recessed_bay_shadows,
+    sliding_segmented_toggle, studio_key,
 };
 use crate::waveform::{render_level_meter, render_waveform_canvas};
 use crate::{CoverLightbox, LinvernoApp, PlayOrder};
@@ -42,11 +44,7 @@ fn format_signal_path_source(sp_src_codec: &str, info: Option<&SignalPathInfo>) 
             info.source_rate as f64 / 1_000_000.0
         );
     }
-    let sr_s = if info.source_rate % 1000 == 0 {
-        format!("{} kHz", info.source_rate / 1000)
-    } else {
-        format!("{:.1} kHz", info.source_rate as f64 / 1000.0)
-    };
+    let sr_s = format_rate_khz(info.source_rate);
     let spec = sp_src_codec.trim();
     if spec.is_empty() {
         format!("{sr_s} · {ch_lbl}")
@@ -180,6 +178,7 @@ fn render_title_marquee(
 impl LinvernoApp {
     pub(crate) fn render_analyzer_page(
         &self,
+        spec_snapshot: Arc<SpectrumState>,
         pal: Palette,
         window: &Window,
         cx: &mut Context<Self>,
@@ -205,11 +204,7 @@ impl LinvernoApp {
             })
             .unwrap_or_else(|| "L'inverno  ·  DROP AUDIO FILES OR CLICK ADD FILES".to_string());
 
-        let dur = if self.snap.duration_secs > 0.0 {
-            self.snap.duration_secs
-        } else {
-            cur.map(|t| t.meta.duration_secs).unwrap_or(0.0)
-        };
+        let dur = self.effective_duration_secs();
         let pos = if self.wave_scrubbing {
             self.wave_hover_ratio
                 .map(|r| dur * r)
@@ -223,46 +218,18 @@ impl LinvernoApp {
             0.0
         };
 
-        let spec_snapshot = Arc::new(self.spectrum.clone());
-        let stereo_snapshot = Arc::new(self.stereo.clone());
         let view_mode = self.analyzer_view;
-
-        let mut chain_text = self.snap.chain_label.clone();
-        if let Some(ref err) = self.snap.error {
-            chain_text = format!("{chain_text}  ·  {err}");
-        }
-
-        let sp_info: Option<SignalPathInfo> = self.snap.signal_path.clone();
-        let sp_src_codec = cur
-            .map(|t| t.spec.clone())
-            .unwrap_or_else(|| "No active source".to_string());
-        let sp_norm_text = if !self.norm_on {
-            "Off".to_string()
-        } else if self.snap.is_bit_perfect {
-            "Bypass (DSD Bitstream)".to_string()
-        } else if self.snap.norm_source.has_gain() {
-            let mode_lbl = if self.norm_album_mode { "Album" } else { "Track" };
-            format!(
-                "{} ({} · {} · {} LUFS)",
-                format_gain_db(self.snap.norm_gain_db),
-                self.snap.norm_source.short_label(),
-                mode_lbl,
-                self.norm_target_lufs as i32
-            )
-        } else if self.snap.norm_source == NormSource::Scanning {
-            "Scanning EBU R128…".to_string()
-        } else {
-            format!("On ({} LUFS)", self.norm_target_lufs as i32)
+        let chain_text = match self.snap.error.as_deref() {
+            Some(err) => format!("{}  ·  {err}", self.snap.chain_label),
+            None => self.snap.chain_label.to_string(),
         };
-        let sp_vol_text = if self.snap.is_bit_perfect {
-            "Direct (Hardware DAC)".to_string()
-        } else {
-            format!("{} ({:.0}%)", self.volume_db_text(), self.volume_pct)
-        };
-        let sp_src_clips = self.snap.source_clip_events;
-        let sp_out_clips = self.snap.output_clip_events;
-        let sp_err_fallback = self.snap.error.clone();
         let chain_has_warn = self.snap.error.is_some();
+        let chain_is_exclusive = self
+            .snap
+            .signal_path
+            .as_deref()
+            .is_some_and(|p| p.wasapi_mode.contains("Exclusive"));
+        let e_sp = cx.entity().clone();
 
         let signal_path_trigger = Button::new("signal-path-trigger")
             .ghost()
@@ -281,10 +248,7 @@ impl LinvernoApp {
                             .rounded_full()
                             .bg(if chain_has_warn {
                                 pal.amber
-                            } else if sp_info
-                                .as_ref()
-                                .is_some_and(|p| p.wasapi_mode.contains("Exclusive"))
-                            {
+                            } else if chain_is_exclusive {
                                 pal.accent
                             } else {
                                 pal.muted.alpha(0.6)
@@ -301,11 +265,59 @@ impl LinvernoApp {
                     ),
             );
 
+        // Read all Signal Path diagnostics lazily inside `.content` so closed frames cost 0 allocations!
         let signal_path_popover = Popover::new("signal-path-pop")
             .anchor(Anchor::BottomRight)
             .appearance(false)
             .trigger(signal_path_trigger)
-            .content(move |_, _, _| {
+            .content(move |_, _, pop_cx| {
+                let (
+                    sp_info,
+                    sp_src_codec,
+                    sp_norm_text,
+                    sp_vol_text,
+                    sp_src_clips,
+                    sp_out_clips,
+                    sp_err_fallback,
+                ) = {
+                    let app = e_sp.read(pop_cx);
+                    let src_codec = app
+                        .current_track()
+                        .map(|t| t.spec.clone())
+                        .unwrap_or_else(|| "No active source".to_string());
+                    let norm_txt = if !app.norm_on {
+                        "Off".to_string()
+                    } else if app.snap.is_bit_perfect {
+                        "Bypass (DSD Bitstream)".to_string()
+                    } else if app.snap.norm_source.has_gain() {
+                        let mode_lbl = if app.norm_album_mode { "Album" } else { "Track" };
+                        format!(
+                            "{} ({} · {} · {} LUFS)",
+                            format_gain_db(app.snap.norm_gain_db),
+                            app.snap.norm_source.short_label(),
+                            mode_lbl,
+                            app.norm_target_lufs as i32
+                        )
+                    } else if app.snap.norm_source == NormSource::Scanning {
+                        "Scanning EBU R128…".to_string()
+                    } else {
+                        format!("On ({} LUFS)", app.norm_target_lufs as i32)
+                    };
+                    let vol_txt = if app.snap.is_bit_perfect {
+                        "Direct (Hardware DAC)".to_string()
+                    } else {
+                        format!("{} ({:.0}%)", app.volume_db_text(), app.volume_pct)
+                    };
+                    (
+                        app.snap.signal_path.clone(),
+                        src_codec,
+                        norm_txt,
+                        vol_txt,
+                        app.snap.source_clip_events,
+                        app.snap.output_clip_events,
+                        app.snap.error.clone(),
+                    )
+                };
                 let row_line_col = |k: &'static str, v: String, col: Hsla, bold: bool| {
                     h_flex()
                         .w_full()
@@ -340,7 +352,7 @@ impl LinvernoApp {
                     row_line_col(k, v, if accent { pal.accent } else { pal.text }, accent)
                 };
 
-                let src_line = format_signal_path_source(&sp_src_codec, sp_info.as_ref());
+                let src_line = format_signal_path_source(&sp_src_codec, sp_info.as_deref());
 
                 let mut body = v_flex()
                     .w(px(412.0))
@@ -373,10 +385,10 @@ impl LinvernoApp {
                                     .text_size(px(10.0))
                                     .text_color(pal.muted)
                                     .child(
-                                        if sp_info.as_ref().is_some_and(|p| p.bit_perfect_dsd) {
+                                        if sp_info.as_deref().is_some_and(|p| p.bit_perfect_dsd) {
                                             "BIT-PERFECT DSD"
                                         } else if sp_info
-                                            .as_ref()
+                                            .as_deref()
                                             .is_some_and(|p| p.wasapi_mode.contains("Exclusive"))
                                         {
                                             "EXCLUSIVE"
@@ -389,11 +401,7 @@ impl LinvernoApp {
                     .child(row_line("Source", src_line, false));
 
                 if let Some(ref info) = sp_info {
-                    let out_rate_s = if info.output_rate % 1000 == 0 {
-                        format!("{} kHz", info.output_rate / 1000)
-                    } else {
-                        format!("{:.1} kHz", info.output_rate as f64 / 1000.0)
-                    };
+                    let out_rate_s = format_rate_khz(info.output_rate);
                     let buf_s = if info.buffer_frames > 0 {
                         format!("{} frames · {:.2} ms", info.buffer_frames, info.period_ms)
                     } else {
@@ -428,8 +436,8 @@ impl LinvernoApp {
                         ))
                         .child(row_line("Buffer / Period", buf_s, false))
                         .child(row_line("Resampler", rs_s, !info.resampler_active))
-                        .child(row_line("Loudness Norm", sp_norm_text.clone(), false))
-                        .child(row_line("Software Vol", sp_vol_text.clone(), false))
+                        .child(row_line("Loudness Norm", sp_norm_text, false))
+                        .child(row_line("Software Vol", sp_vol_text, false))
                         .child(row_line_col(
                             "Clipping",
                             clip_txt,
@@ -475,7 +483,7 @@ impl LinvernoApp {
                                 .bg(pal.amber_soft)
                                 .text_xs()
                                 .text_color(pal.amber)
-                                .child(err.clone()),
+                                .child(err.to_string()),
                         );
                     }
                 }
@@ -483,16 +491,6 @@ impl LinvernoApp {
             });
 
         let up_next_count = self.up_next.len();
-        let up_next_titles: Vec<(usize, String)> = self
-            .up_next
-            .iter()
-            .filter_map(|&seq| {
-                self.tracks
-                    .iter()
-                    .find(|t| t.seq == seq)
-                    .map(|t| (seq, t.meta.title.clone()))
-            })
-            .collect();
         let e_q = cx.entity().clone();
         let cur_ctx = cur.map(|t| (t.seq, t.meta.path.clone()));
         let e_hdr_ctx = cx.entity().clone();
@@ -707,7 +705,6 @@ impl LinvernoApp {
                                         )
                                     })
                                     .when(up_next_count > 0, |row| {
-                                        let q_list = up_next_titles.clone();
                                         let e_q_clr = e_q.clone();
                                         row.child(
                                             Popover::new("up-next-pop")
@@ -733,6 +730,20 @@ impl LinvernoApp {
                                                         ),
                                                 )
                                                 .content(move |_, _, pop_cx| {
+                                                    // Resolve queued titles lazily only while popover is open (0 cost when closed!)
+                                                    let q_list: Vec<(usize, String)> = {
+                                                        let app = e_q_clr.read(pop_cx);
+                                                        app.up_next
+                                                            .iter()
+                                                            .filter_map(|&seq| {
+                                                                app.tracks
+                                                                    .iter()
+                                                                    .find(|t| t.seq == seq)
+                                                                    .map(|t| (seq, t.meta.title.clone()))
+                                                            })
+                                                            .collect()
+                                                    };
+                                                    let q_live_count = q_list.len();
                                                     let e_clr = e_q_clr.clone();
                                                     let hover_q = mix_col(
                                                         pal.panel,
@@ -761,7 +772,7 @@ impl LinvernoApp {
                                                                         .text_xs()
                                                                         .font_weight(FontWeight::BOLD)
                                                                         .text_color(pal.accent)
-                                                                        .child(format!("UP NEXT ({up_next_count})")),
+                                                                        .child(format!("UP NEXT ({q_live_count})")),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -920,18 +931,12 @@ impl LinvernoApp {
                                 if !this.snap.is_loaded {
                                     return;
                                 }
-                                if let Some(b) = this.wave_bounds.get() {
-                                    let w: f32 = b.size.width.into();
-                                    if w > 4.0 {
-                                        let ox: f32 = b.origin.x.into();
-                                        let mx: f32 = ev.position.x.into();
-                                        let r = ((mx - ox) / w).clamp(0.0, 1.0);
-                                        if this.wave_scrubbing && !ev.dragging() {
-                                            this.wave_scrubbing = false;
-                                        }
-                                        this.wave_hover_ratio = Some(r);
-                                        cx.notify();
+                                if let Some(r) = this.wave_x_to_ratio(ev.position.x) {
+                                    if this.wave_scrubbing && !ev.dragging() {
+                                        this.wave_scrubbing = false;
                                     }
+                                    this.wave_hover_ratio = Some(r);
+                                    cx.notify();
                                 }
                             }))
                             .on_mouse_down(
@@ -940,16 +945,10 @@ impl LinvernoApp {
                                     if !this.snap.is_loaded {
                                         return;
                                     }
-                                    if let Some(b) = this.wave_bounds.get() {
-                                        let w: f32 = b.size.width.into();
-                                        if w > 4.0 {
-                                            let ox: f32 = b.origin.x.into();
-                                            let mx: f32 = ev.position.x.into();
-                                            let r = ((mx - ox) / w).clamp(0.0, 1.0);
-                                            this.wave_scrubbing = true;
-                                            this.wave_hover_ratio = Some(r);
-                                            cx.notify();
-                                        }
+                                    if let Some(r) = this.wave_x_to_ratio(ev.position.x) {
+                                        this.wave_scrubbing = true;
+                                        this.wave_hover_ratio = Some(r);
+                                        cx.notify();
                                     }
                                 }),
                             )
@@ -967,6 +966,7 @@ impl LinvernoApp {
                             )
                             .child(render_waveform_canvas(
                                 self.snap.waveform.clone(),
+                                self.snap.waveform_version,
                                 progress,
                                 dur,
                                 self.wave_hover_ratio,
@@ -1049,44 +1049,50 @@ impl LinvernoApp {
                                 .child(lbl),
                         )
                 };
-                const VIEW_W: f32 = 56.0;
-                const VIEW_H: f32 = 21.0;
-                const VIEW_GAP: f32 = 3.0;
-                const VIEW_PAD: f32 = 3.0;
                 // 0.0 = SPLIT (left, stereo field open), 1.0 = SPEC (right, stereo field stowed)
-                let view_slide = self.view_slide_pos.clamp(0.0, 1.0);
+                let view_slide = self.view_anim.pos();
                 let stereo_reveal = (1.0 - view_slide).clamp(0.0, 1.0);
                 let show_stereo_layer = stereo_reveal > 0.002;
-                let stereo_hover = if self.view_anim_active {
+                let stereo_hover = if self.view_anim.is_active() {
                     None
                 } else {
                     self.stereo_hover_pos
                 };
-                let (view_thumb_bg, view_thumb_shadows) = sliding_tab_thumb_style(pal);
-                let view_thumb_left = VIEW_PAD + view_slide * (VIEW_W + VIEW_GAP);
-
-                let view_tab_label = |id: &'static str, mode: AnalyzerViewMode, weight: f32| {
-                    let fg = mix_col(pal.muted, pal.accent, weight);
-                    let hover_fg = mix_col(pal.text, pal.accent, weight);
-                    div()
-                        .id(id)
-                        .w(px(VIEW_W))
-                        .h(px(VIEW_H))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .rounded(px(4.5))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fg)
-                        .hover(move |s| s.text_color(hover_fg))
-                        .on_click(cx.listener(move |this, _, win, cx| {
-                            win.focus(&this.focus_handle, cx);
-                            this.set_analyzer_view(mode, win, cx);
-                        }))
-                        .child(mode.short_label())
-                };
+                let e_view_split = cx.entity().clone();
+                let e_view_spec = cx.entity().clone();
+                let view_switcher = sliding_segmented_toggle(
+                    SegmentedToggleSpec {
+                        item_w: 56.0,
+                        item_h: 21.0,
+                        gap: 3.0,
+                        pad: 3.0,
+                        outer_r: 7.0,
+                        thumb_r: 4.5,
+                        font_size: 10.5,
+                    },
+                    view_slide,
+                    pal,
+                    (
+                        "view-mode-split",
+                        AnalyzerViewMode::Split.short_label(),
+                        move |win, app| {
+                            e_view_split.update(app, |this, cx| {
+                                win.focus(&this.focus_handle, cx);
+                                this.set_analyzer_view(AnalyzerViewMode::Split, win, cx);
+                            });
+                        },
+                    ),
+                    (
+                        "view-mode-spec",
+                        AnalyzerViewMode::Spectrum.short_label(),
+                        move |win, app| {
+                            e_view_spec.update(app, |this, cx| {
+                                win.focus(&this.focus_handle, cx);
+                                this.set_analyzer_view(AnalyzerViewMode::Spectrum, win, cx);
+                            });
+                        },
+                    ),
+                );
 
                 let spec_pane = div()
                     .id("spectrum-pane")
@@ -1110,54 +1116,122 @@ impl LinvernoApp {
                         pal,
                     ));
 
-                let stereo_pane_side = div()
-                    .id("stereo-pane-side")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .w(px(right_col_w))
-                    .h_full()
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        if !*hovered && this.stereo_hover_pos.is_some() {
-                            this.stereo_hover_pos = None;
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                        this.stereo_hover_pos = Some(ev.position);
-                        cx.notify();
-                    }))
-                    .child(render_stereo_canvas(
-                        stereo_snapshot.clone(),
-                        stereo_hover,
-                        StereoLayout::SideColumn,
-                        pal,
-                    ));
+                // Build ONLY the active stereo orientation & clone StereoState ONLY when visible
+                // (strictly 0 StereoState clone and 0 unused canvas subtrees in default SPEC mode!).
+                let main_vis_body: AnyElement = if !show_stereo_layer {
+                    spec_pane.into_any_element()
+                } else {
+                    let stereo_snapshot = Arc::new(self.stereo.clone());
+                    let build_stereo_pane = |id: &'static str, layout: StereoLayout| {
+                        div()
+                            .id(id)
+                            .absolute()
+                            .top_0()
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if !*hovered && this.stereo_hover_pos.is_some() {
+                                    this.stereo_hover_pos = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                this.stereo_hover_pos = Some(ev.position);
+                                cx.notify();
+                            }))
+                            .child(render_stereo_canvas(
+                                stereo_snapshot,
+                                stereo_hover,
+                                layout,
+                                pal,
+                            ))
+                    };
 
-                let bottom_slide_x = card_w * (1.0 - stereo_reveal);
-                let stereo_pane_bottom = div()
-                    .id("stereo-pane-bottom")
-                    .absolute()
-                    .top_0()
-                    .left(px(bottom_slide_x))
-                    .w_full()
-                    .h(px(bottom_strip_h))
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        if !*hovered && this.stereo_hover_pos.is_some() {
-                            this.stereo_hover_pos = None;
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                        this.stereo_hover_pos = Some(ev.position);
-                        cx.notify();
-                    }))
-                    .child(render_stereo_canvas(
-                        stereo_snapshot,
-                        stereo_hover,
-                        StereoLayout::BottomStrip,
-                        pal,
-                    ));
+                    if split_stacked {
+                        let vis_h = (bottom_strip_h * stereo_reveal).max(0.0);
+                        let div_h = if stereo_reveal >= 0.999 {
+                            1.0
+                        } else {
+                            stereo_reveal
+                        };
+                        let bottom_slide_x = card_w * (1.0 - stereo_reveal);
+                        let stereo_pane_bottom =
+                            build_stereo_pane("stereo-pane-bottom", StereoLayout::BottomStrip)
+                                .left(px(bottom_slide_x))
+                                .w_full()
+                                .h(px(bottom_strip_h));
+                        v_flex()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .overflow_hidden()
+                            .child(spec_pane)
+                            .child(
+                                div()
+                                    .h(px(div_h))
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .opacity(stereo_reveal)
+                                    .child(
+                                        div()
+                                            .size_full()
+                                            .bg(pal.line.alpha(lerp_f32(0.70, 0.55, d))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(vis_h))
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .opacity(stereo_reveal.powf(0.55))
+                                    .child(stereo_pane_bottom),
+                            )
+                            .into_any_element()
+                    } else {
+                        let vis_w = (right_col_w * stereo_reveal).max(0.0);
+                        let div_w = if stereo_reveal >= 0.999 {
+                            1.0
+                        } else {
+                            stereo_reveal
+                        };
+                        let stereo_pane_side =
+                            build_stereo_pane("stereo-pane-side", StereoLayout::SideColumn)
+                                .left_0()
+                                .w(px(right_col_w))
+                                .h_full();
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .overflow_hidden()
+                            .child(spec_pane)
+                            .child(
+                                div()
+                                    .w(px(div_w))
+                                    .flex_shrink_0()
+                                    .h_full()
+                                    .py(px(8.0))
+                                    .opacity(stereo_reveal)
+                                    .child(
+                                        div()
+                                            .size_full()
+                                            .bg(pal.line.alpha(lerp_f32(0.70, 0.55, d))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(px(vis_w))
+                                    .flex_shrink_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .opacity(stereo_reveal.powf(0.55))
+                                    .child(stereo_pane_side),
+                            )
+                            .into_any_element()
+                    }
+                };
 
                 v_flex()
                     .id("spectrum-card")
@@ -1206,43 +1280,7 @@ impl LinvernoApp {
                                         )
                                     }),
                             )
-                            .child(
-                                div()
-                                    .relative()
-                                    .p(px(VIEW_PAD))
-                                    .rounded(px(7.0))
-                                    .bg(recessed_bay_bg(pal))
-                                    .shadow(recessed_bay_shadows(pal))
-                                    // Smoothly sliding raised frost-cyan 3D thumb (matching ANALYZER / LIBRARY)
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .top(px(VIEW_PAD))
-                                            .left(px(view_thumb_left))
-                                            .w(px(VIEW_W))
-                                            .h(px(VIEW_H))
-                                            .rounded(px(4.5))
-                                            .bg(view_thumb_bg)
-                                            .shadow(view_thumb_shadows),
-                                    )
-                                    // SPLIT (left) pushes field in from right; SPEC (right) sweeps field out right
-                                    .child(
-                                        h_flex()
-                                            .relative()
-                                            .items_center()
-                                            .gap(px(VIEW_GAP))
-                                            .child(view_tab_label(
-                                                "view-mode-split",
-                                                AnalyzerViewMode::Split,
-                                                1.0 - view_slide,
-                                            ))
-                                            .child(view_tab_label(
-                                                "view-mode-spec",
-                                                AnalyzerViewMode::Spectrum,
-                                                view_slide,
-                                            )),
-                                    ),
-                            ),
+                            .child(view_switcher),
                     )
                     // Main visualization body with right-edge slide-in / slide-out spatial field drawer
                     .child(
@@ -1252,83 +1290,7 @@ impl LinvernoApp {
                             .w_full()
                             .overflow_hidden()
                             .flex()
-                            .child(if !show_stereo_layer {
-                                spec_pane.into_any_element()
-                            } else if split_stacked {
-                                let vis_h = (bottom_strip_h * stereo_reveal).max(0.0);
-                                let div_h = if stereo_reveal >= 0.999 {
-                                    1.0
-                                } else {
-                                    stereo_reveal
-                                };
-                                v_flex()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .w_full()
-                                    .overflow_hidden()
-                                    .child(spec_pane)
-                                    .child(
-                                        div()
-                                            .h(px(div_h))
-                                            .flex_shrink_0()
-                                            .w_full()
-                                            .px(px(8.0))
-                                            .opacity(stereo_reveal)
-                                            .child(
-                                                div()
-                                                    .size_full()
-                                                    .bg(pal.line.alpha(lerp_f32(0.70, 0.55, d))),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .w_full()
-                                            .h(px(vis_h))
-                                            .flex_shrink_0()
-                                            .overflow_hidden()
-                                            .opacity(stereo_reveal.powf(0.55))
-                                            .child(stereo_pane_bottom),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                let vis_w = (right_col_w * stereo_reveal).max(0.0);
-                                let div_w = if stereo_reveal >= 0.999 {
-                                    1.0
-                                } else {
-                                    stereo_reveal
-                                };
-                                h_flex()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .h_full()
-                                    .overflow_hidden()
-                                    .child(spec_pane)
-                                    .child(
-                                        div()
-                                            .w(px(div_w))
-                                            .flex_shrink_0()
-                                            .h_full()
-                                            .py(px(8.0))
-                                            .opacity(stereo_reveal)
-                                            .child(
-                                                div()
-                                                    .size_full()
-                                                    .bg(pal.line.alpha(lerp_f32(0.70, 0.55, d))),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .w(px(vis_w))
-                                            .flex_shrink_0()
-                                            .h_full()
-                                            .overflow_hidden()
-                                            .opacity(stereo_reveal.powf(0.55))
-                                            .child(stereo_pane_side),
-                                    )
-                                    .into_any_element()
-                            }),
+                            .child(main_vis_body),
                     )
                     .when(self.snap.device_lost, |card| {
                         card.child(

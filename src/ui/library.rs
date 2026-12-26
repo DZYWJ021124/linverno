@@ -241,7 +241,7 @@ impl LinvernoApp {
             let queued_seqs: Rc<HashSet<usize>> = Rc::new(self.up_next.iter().copied().collect());
             let show_track_num = matches!(sort_mode, SortMode::AlbumAsc | SortMode::AlbumDesc);
             let is_playing = self.snap.is_playing;
-            let offline_count_menu = self.tracks.iter().filter(|t| t.offline).count();
+            let offline_count_menu = self.offline_count;
             let rows_data = sorted.clone();
 
             // O(1) virtualized uniform_list: renders ONLY visible viewport rows (~15) even with 10,000+ tracks!
@@ -324,9 +324,10 @@ impl LinvernoApp {
                                         return;
                                     }
                                     if shift {
+                                        this.ensure_visible_cache();
                                         let visible: Vec<usize> = this
-                                            .filtered_sorted_tracks()
-                                            .into_iter()
+                                            .visible_entries_cache
+                                            .iter()
                                             .map(|t| t.seq)
                                             .collect();
                                         let target_idx = visible
@@ -371,6 +372,18 @@ impl LinvernoApp {
                                 } else {
                                     "Add to Up Next Queue".to_string()
                                 };
+                                fn collect_batch_targets(t: &mut LinvernoApp, seq: usize) -> Vec<usize> {
+                                    if t.selected_seqs.contains(&seq) && t.selected_seqs.len() > 1 {
+                                        t.ensure_visible_cache();
+                                        t.visible_entries_cache
+                                            .iter()
+                                            .filter(|e| t.selected_seqs.contains(&e.seq))
+                                            .map(|e| e.seq)
+                                            .collect()
+                                    } else {
+                                        vec![seq]
+                                    }
+                                }
                                 let mut m = menu.min_w(px(210.0))
                                     .item(PopupMenuItem::new("Play Now").on_click(
                                         move |_, win, app| {
@@ -380,20 +393,7 @@ impl LinvernoApp {
                                     .item(PopupMenuItem::new(next_lbl).on_click(
                                         move |_, _, app| {
                                             e_next.update(app, |t, cx| {
-                                                let targets: Vec<usize> = if t
-                                                    .selected_seqs
-                                                    .contains(&seq)
-                                                    && t.selected_seqs.len() > 1
-                                                {
-                                                    t.ensure_visible_cache();
-                                                    t.visible_entries_cache
-                                                        .iter()
-                                                        .filter(|e| t.selected_seqs.contains(&e.seq))
-                                                        .map(|e| e.seq)
-                                                        .collect()
-                                                } else {
-                                                    vec![seq]
-                                                };
+                                                let targets = collect_batch_targets(t, seq);
                                                 t.queue_play_next_many(&targets, cx);
                                             });
                                         },
@@ -401,20 +401,7 @@ impl LinvernoApp {
                                     .item(PopupMenuItem::new(add_lbl).on_click(
                                         move |_, _, app| {
                                             e_add.update(app, |t, cx| {
-                                                let targets: Vec<usize> = if t
-                                                    .selected_seqs
-                                                    .contains(&seq)
-                                                    && t.selected_seqs.len() > 1
-                                                {
-                                                    t.ensure_visible_cache();
-                                                    t.visible_entries_cache
-                                                        .iter()
-                                                        .filter(|e| t.selected_seqs.contains(&e.seq))
-                                                        .map(|e| e.seq)
-                                                        .collect()
-                                                } else {
-                                                    vec![seq]
-                                                };
+                                                let targets = collect_batch_targets(t, seq);
                                                 t.queue_add_back_many(&targets, cx);
                                             });
                                         },
@@ -619,7 +606,7 @@ impl LinvernoApp {
             "Remove".to_string()
         };
         let clear_confirm = self.is_clear_confirm_active();
-        let offline_count = self.tracks.iter().filter(|t| t.offline).count();
+        let offline_count = self.offline_count;
         let q_count = self.up_next.len();
         let track_noun = if self.tracks.len() == 1 {
             "TRACK"
@@ -627,7 +614,7 @@ impl LinvernoApp {
             "TRACKS"
         };
         let is_filtered = !self.search_query.trim().is_empty();
-        let vis_dur_secs: f64 = sorted.iter().map(|t| t.meta.duration_secs.max(0.0) as f64).sum();
+        let vis_dur_secs = self.visible_dur_secs;
         let base_count = if is_filtered {
             format!("{} / {} {}", sorted.len(), self.tracks.len(), track_noun)
         } else {
@@ -923,12 +910,8 @@ impl LinvernoApp {
                     ),
             )
             // Compact frosted-glass Mini Transport Strip while browsing Library
-            .when_some(self.current_track().cloned(), |page_v, cur| {
-                let dur = if self.snap.duration_secs > 0.0 {
-                    self.snap.duration_secs
-                } else {
-                    cur.meta.duration_secs
-                };
+            .when_some(self.current_track(), |page_v, cur| {
+                let dur = self.effective_duration_secs();
                 let pos = self.snap.position_secs.clamp(0.0, dur.max(0.0));
                 let ratio = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
                 let playing = self.snap.is_playing;

@@ -10,15 +10,14 @@ use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::audio::engine::slider_to_db;
 use crate::audio::{DsdMode, NormSource, format_gain_db};
 use crate::fonts::{FONT_BRAND, FONT_MONO};
 use crate::spectrum::ClipLevel;
 use crate::stereo::AnalyzerViewMode;
 use crate::theme::{Palette, lerp_color};
 use crate::ui::{
-    cool_shadow_base, glacial_popover_shadows, lerp_f32, mix_col, pal_darkness, recessed_bay_bg,
-    recessed_bay_shadows, sliding_tab_thumb_style,
+    SegmentedToggleSpec, cool_shadow_base, format_volume_db, glacial_popover_shadows, lerp_f32,
+    mix_col, pal_darkness, sliding_segmented_toggle,
 };
 use crate::{LinvernoApp, Page};
 
@@ -357,43 +356,62 @@ impl LinvernoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let fps_cap = self.fps_cap;
-        let db_floor = self.spectrum.db_floor;
-        let analyzer_view = self.analyzer_view;
-        let exclusive = self.exclusive;
-        let dsd_mode = self.dsd_mode;
-        let norm_on = self.norm_on;
-        let norm_album_mode = self.norm_album_mode;
-        let norm_target_lufs = self.norm_target_lufs;
-        let av_sync_offset_ms = self.av_sync_offset_ms;
-        let norm_menu_val = if !norm_on {
-            "OFF".to_string()
-        } else if self.snap.norm_source.has_gain() {
-            format_gain_db(self.snap.norm_gain_db)
-        } else if self.snap.norm_source == NormSource::Scanning {
-            "SCAN…".to_string()
-        } else if self.snap.norm_source == NormSource::BitstreamNa {
-            "N/A".to_string()
-        } else {
-            format!("{} LUFS", norm_target_lufs as i32)
-        };
-        let av_sync_summary = if av_sync_offset_ms == 0 {
-            "0 ms".to_string()
-        } else {
-            format!("{av_sync_offset_ms:+} ms")
-        };
-        let selected_dev_id = self.selected_device_id.clone();
-        let entity = cx.entity().clone();
+        let e_menu = cx.entity().clone();
         let is_max = window.is_maximized();
 
-        let e_menu = entity.clone();
+        // Read all Settings menu state lazily inside `.dropdown_menu` so every closed frame costs 0 allocations!
         let settings_menu = Button::new("btn-settings")
             .ghost()
             .xsmall()
             .icon(Icon::new(IconName::SlidersHorizontal))
             .label("Settings")
             .dropdown_menu(move |menu, window, cx| {
-                let live_devices = e_menu.read(cx).engine.devices();
+                let (
+                    live_devices,
+                    selected_dev_id,
+                    fps_cap,
+                    db_floor,
+                    analyzer_view,
+                    exclusive,
+                    dsd_mode,
+                    norm_on,
+                    norm_album_mode,
+                    norm_target_lufs,
+                    av_sync_offset_ms,
+                    norm_menu_val,
+                ) = {
+                    let s = e_menu.read(cx);
+                    let norm_val = if !s.norm_on {
+                        "OFF".to_string()
+                    } else if s.snap.norm_source.has_gain() {
+                        format_gain_db(s.snap.norm_gain_db)
+                    } else if s.snap.norm_source == NormSource::Scanning {
+                        "SCAN…".to_string()
+                    } else if s.snap.norm_source == NormSource::BitstreamNa {
+                        "N/A".to_string()
+                    } else {
+                        format!("{} LUFS", s.norm_target_lufs as i32)
+                    };
+                    (
+                        s.engine.devices(),
+                        s.selected_device_id.clone(),
+                        s.fps_cap,
+                        s.spectrum.db_floor,
+                        s.analyzer_view,
+                        s.exclusive,
+                        s.dsd_mode,
+                        s.norm_on,
+                        s.norm_album_mode,
+                        s.norm_target_lufs,
+                        s.av_sync_offset_ms,
+                        norm_val,
+                    )
+                };
+                let av_sync_summary = if av_sync_offset_ms == 0 {
+                    "0 ms".to_string()
+                } else {
+                    format!("{av_sync_offset_ms:+} ms")
+                };
                 let cur_dev_label = selected_dev_id
                     .as_deref()
                     .and_then(|id| live_devices.iter().find(|d| d.id == id))
@@ -465,7 +483,6 @@ impl LinvernoApp {
                                 PopupMenuItem::new("Refresh Devices").on_click(move |_, _, app| {
                                     e_ref.update(app, |t, cx| {
                                         t.engine.refresh_devices();
-                                        t.devices = t.engine.devices();
                                         cx.notify();
                                     });
                                 }),
@@ -879,24 +896,13 @@ impl LinvernoApp {
             } else {
                 IconName::Volume2
             }))
-            .label(vol_text.clone())
+            .label(vol_text)
             .dropdown_caret(true);
 
         let vol_pop = div()
             .id("vol-wheel-region")
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, win, cx| {
-                if this.snap.is_bit_perfect {
-                    return;
-                }
-                let dy: f32 = ev.delta.pixel_delta(px(20.0)).y.into();
-                if dy.abs() < 0.1 {
-                    return;
-                }
-                let step = if dy > 0.0 { 2.0_f32 } else { -2.0_f32 };
-                let next = (this.volume_pct + step).clamp(0.0, 100.0);
-                if (next - this.volume_pct).abs() > 0.01 {
-                    this.set_volume_with_slider(next, win, cx);
-                }
+                this.adjust_volume_by_scroll(ev, win, cx);
             }))
             .child(
                 Popover::new("vol-pop")
@@ -907,14 +913,7 @@ impl LinvernoApp {
                         let live_vol_text = if is_bit_perfect {
                             "DIRECT".to_string()
                         } else {
-                            let db = slider_to_db(vol_slider.read(pop_cx).value().end());
-                            if !db.is_finite() {
-                                "-∞ dB".to_string()
-                            } else if db.abs() < 0.05 {
-                                "0.0 dB".to_string()
-                            } else {
-                                format!("{db:.1} dB")
-                            }
+                            format_volume_db(vol_slider.read(pop_cx).value().end())
                         };
                         let e_wheel = e_vol_pop.clone();
                         v_flex()
@@ -926,19 +925,8 @@ impl LinvernoApp {
                             .rounded(px(9.0))
                             .shadow(glacial_popover_shadows(pal))
                             .on_scroll(move |ev: &ScrollEvent, win, app| {
-                                let dy: f32 = ev.delta.pixel_delta(px(20.0)).y.into();
-                                if dy.abs() < 0.1 {
-                                    return;
-                                }
-                                let step = if dy > 0.0 { 2.0_f32 } else { -2.0_f32 };
                                 e_wheel.update(app, |this, cx| {
-                                    if this.snap.is_bit_perfect {
-                                        return;
-                                    }
-                                    let next = (this.volume_pct + step).clamp(0.0, 100.0);
-                                    if (next - this.volume_pct).abs() > 0.01 {
-                                        this.set_volume_with_slider(next, win, cx);
-                                    }
+                                    this.adjust_volume_by_scroll(ev, win, cx);
                                 });
                             })
                             .child(
@@ -971,36 +959,33 @@ impl LinvernoApp {
                     }),
             );
 
-        const TAB_W: f32 = 86.0;
-        const TAB_H: f32 = 25.0;
-        const TAB_GAP: f32 = 3.0;
-        const TAB_PAD: f32 = 3.0;
-        let slide_pos = self.tab_slide_pos.clamp(0.0, 1.0);
-        let (thumb_bg, thumb_shadows) = sliding_tab_thumb_style(pal);
-        let thumb_left = TAB_PAD + slide_pos * (TAB_W + TAB_GAP);
-
-        let tab_label = |id: &'static str, lbl: &'static str, target: Page, weight: f32| {
-            let fg = mix_col(pal.muted, pal.accent, weight);
-            let hover_fg = mix_col(pal.text, pal.accent, weight);
-            div()
-                .id(id)
-                .w(px(TAB_W))
-                .h(px(TAB_H))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .rounded(px(5.0))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(fg)
-                .hover(move |s| s.text_color(hover_fg))
-                .on_click(cx.listener(move |this, _, win, cx| {
+        let e_tab_a = cx.entity().clone();
+        let e_tab_l = cx.entity().clone();
+        let page_switcher = sliding_segmented_toggle(
+            SegmentedToggleSpec {
+                item_w: 86.0,
+                item_h: 25.0,
+                gap: 3.0,
+                pad: 3.0,
+                outer_r: 7.5,
+                thumb_r: 5.0,
+                font_size: 12.0,
+            },
+            self.tab_anim.pos(),
+            pal,
+            ("tab-analyzer", "ANALYZER", move |win, app| {
+                e_tab_a.update(app, |this, cx| {
                     win.focus(&this.focus_handle, cx);
-                    this.switch_page(target, win, cx);
-                }))
-                .child(lbl)
-        };
+                    this.switch_page(Page::Analyzer, win, cx);
+                });
+            }),
+            ("tab-library", "LIBRARY", move |win, app| {
+                e_tab_l.update(app, |this, cx| {
+                    win.focus(&this.focus_handle, cx);
+                    this.switch_page(Page::Library, win, cx);
+                });
+            }),
+        );
 
         h_flex()
             .w_full()
@@ -1080,45 +1065,7 @@ impl LinvernoApp {
                                     .child("CLIP"),
                             ),
                     )
-                    .child(
-                        div()
-                            .relative()
-                            .p(px(TAB_PAD))
-                            .rounded(px(7.5))
-                            .bg(recessed_bay_bg(pal))
-                            .shadow(recessed_bay_shadows(pal))
-                            // Smoothly sliding raised frost-cyan thumb
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(TAB_PAD))
-                                    .left(px(thumb_left))
-                                    .w(px(TAB_W))
-                                    .h(px(TAB_H))
-                                    .rounded(px(5.0))
-                                    .bg(thumb_bg)
-                                    .shadow(thumb_shadows),
-                            )
-                            // Interactive equal-width labels with crossfading colors
-                            .child(
-                                h_flex()
-                                    .relative()
-                                    .items_center()
-                                    .gap(px(TAB_GAP))
-                                    .child(tab_label(
-                                        "tab-analyzer",
-                                        "ANALYZER",
-                                        Page::Analyzer,
-                                        1.0 - slide_pos,
-                                    ))
-                                    .child(tab_label(
-                                        "tab-library",
-                                        "LIBRARY",
-                                        Page::Library,
-                                        slide_pos,
-                                    )),
-                            ),
-                    ),
+                    .child(page_switcher),
             )
     }
 }

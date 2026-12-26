@@ -17,7 +17,7 @@ use crate::audio::loudness::{
 use super::scan::{loudness_cache_key, preload_scan_loudness, spawn_waveform_scan};
 use super::stream::ActiveStream;
 use super::wasapi_io::{MmcssGuard, enumerate_devices, should_write_after_wait};
-use super::{AudioDeviceInfo, AudioSnapshot, Cmd, PendingGapless, PreloadedTrack};
+use super::{AudioDeviceInfo, AudioSnapshot, Cmd, PendingGapless, PreloadedTrack, SignalPathInfo};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FadeOutAction {
@@ -76,8 +76,9 @@ struct PlaybackWorker {
     norm_gain_cur: f32,
     norm_gain_target: f32,
     fade_in_rem: usize,
-    last_error: Option<String>,
-    last_chain: String,
+    last_error: Option<Arc<str>>,
+    last_chain: Arc<str>,
+    cached_signal_path: Option<Arc<SignalPathInfo>>,
     last_bit_perfect: bool,
 
     fft: FftAnalyzer,
@@ -153,7 +154,8 @@ impl PlaybackWorker {
             norm_gain_target: 1.0,
             fade_in_rem: 0,
             last_error: None,
-            last_chain: "SHARED · DEFAULT".to_string(),
+            last_chain: Arc::from("SHARED · DEFAULT"),
+            cached_signal_path: None,
             last_bit_perfect: false,
             fft: FftAnalyzer::new(),
             last_fft_t: Instant::now(),
@@ -216,6 +218,16 @@ impl PlaybackWorker {
         }
     }
 
+    /// Rebuilds the cached `Arc<SignalPathInfo>` strictly when stream/source/error changes so
+    /// 166 Hz `publish()` and 60–144 FPS UI `snapshot()` perform zero heap allocations.
+    fn refresh_signal_path(&mut self) {
+        let fallback_opt = self.last_error.as_deref().map(str::to_string);
+        self.cached_signal_path = match (self.stream.as_ref(), self.source.as_ref()) {
+            (Some(s), Some(src)) => Some(Arc::new(s.signal_path_info(src, &fallback_opt))),
+            _ => None,
+        };
+    }
+
     fn publish(&self, inc_ended: bool, gapless_seq_committed: Option<usize>) {
         let reported_playing = self.playing && self.fade_out.is_none();
         self.playing_flag.store(reported_playing, Ordering::Relaxed);
@@ -260,7 +272,6 @@ impl PlaybackWorker {
                         g.duration_secs = dur as f32;
                     }
                 }
-                g.sample_rate = src.sample_rate();
             } else {
                 g.position_secs = 0.0;
                 g.duration_secs = 0.0;
@@ -278,11 +289,8 @@ impl PlaybackWorker {
                 g.bands_db.fill(-120.0);
                 g.stereo = crate::stereo::StereoFrame::default();
             }
-            g.chain_label = self.last_chain.clone();
-            g.signal_path = match (self.stream.as_ref(), self.source.as_ref()) {
-                (Some(s), Some(src)) => Some(s.signal_path_info(src, &self.last_error)),
-                _ => None,
-            };
+            g.chain_label = Arc::clone(&self.last_chain);
+            g.signal_path = self.cached_signal_path.clone();
             g.is_bit_perfect = self.last_bit_perfect;
             g.norm_gain_db = self.norm_gain_db;
             g.norm_source = self.norm_source;
@@ -312,14 +320,14 @@ impl PlaybackWorker {
     fn open_stream_into_state(&mut self) -> bool {
         let Some(src) = &self.source else {
             self.stream = None;
-            self.last_chain = if self.exclusive {
+            self.last_chain = Arc::from(if self.exclusive {
                 "EXCL · IDLE"
             } else {
                 "SHARED · IDLE"
-            }
-            .into();
+            });
             self.last_bit_perfect = false;
             self.last_error = None;
+            self.cached_signal_path = None;
             return false;
         };
         match ActiveStream::open(
@@ -331,17 +339,19 @@ impl PlaybackWorker {
             src.dsd_info(),
         ) {
             Ok((s, warn)) => {
-                self.last_chain = s.chain_label.clone();
+                self.last_chain = Arc::from(s.chain_label.as_str());
                 self.last_bit_perfect = s.dsd_wire.is_some();
-                self.last_error = warn;
+                self.last_error = warn.map(Arc::from);
                 self.stream = Some(s);
+                self.refresh_signal_path();
                 true
             }
             Err(e) => {
                 self.stream = None;
-                self.last_chain = "OUTPUT ERROR".into();
+                self.last_chain = Arc::from("OUTPUT ERROR");
                 self.last_bit_perfect = false;
-                self.last_error = Some(e);
+                self.last_error = Some(Arc::from(e));
+                self.cached_signal_path = None;
                 false
             }
         }
@@ -393,6 +403,7 @@ impl PlaybackWorker {
         self.cur_rg_peak = pg.rg_peak;
         self.cur_scanned_lufs = pg.scanned_lufs;
         self.fft.reset_clip_counts();
+        self.refresh_signal_path();
         // Gain has already transitioned sample-accurately inside `fill_and_write`;
         // keep any subsequent refinement slewing smoothly.
         self.refresh_norm(false);
@@ -449,6 +460,7 @@ impl PlaybackWorker {
                 if let Some(s) = self.stream.take() {
                     let _ = s.audio_client.stop_stream();
                 }
+                self.cached_signal_path = None;
                 if let Some(ref mut src) = self.source {
                     src.seek(self.cur_start_secs);
                 }
@@ -488,11 +500,12 @@ impl PlaybackWorker {
             }
         } else {
             self.last_bit_perfect = false;
-            self.last_chain = if self.exclusive {
-                "EXCL · DEFAULT".into()
+            self.last_chain = Arc::from(if self.exclusive {
+                "EXCL · DEFAULT"
             } else {
-                "SHARED · DEFAULT".into()
-            };
+                "SHARED · DEFAULT"
+            });
+            self.cached_signal_path = None;
         }
     }
 
@@ -729,6 +742,7 @@ impl PlaybackWorker {
                 if let Some(s) = self.stream.take() {
                     let _ = s.audio_client.stop_stream();
                 }
+                self.cached_signal_path = None;
                 self.preload_gen.fetch_add(1, Ordering::AcqRel);
                 self.preloaded = None;
                 self.pending_gapless = None;
@@ -785,7 +799,8 @@ impl PlaybackWorker {
                         self.norm_source = NormSource::Off;
                         self.norm_gain_target = 1.0;
                         self.norm_gain_cur = 1.0;
-                        self.last_error = Some(e);
+                        self.last_error = Some(Arc::from(e));
+                        self.cached_signal_path = None;
                     }
                 }
                 self.publish(false, None);
@@ -821,7 +836,8 @@ impl PlaybackWorker {
                             self.device_lost = true;
                             self.was_playing_before_loss = true;
                             self.last_error =
-                                Some("Audio device disconnected · reconnecting…".into());
+                                Some(Arc::from("Audio device disconnected · reconnecting…"));
+                            self.cached_signal_path = None;
                         }
                     }
                 }
@@ -888,6 +904,7 @@ impl PlaybackWorker {
                 if let Some(s) = self.stream.take() {
                     let _ = s.audio_client.stop_stream();
                 }
+                self.cached_signal_path = None;
                 if let Some(ref mut src) = self.source {
                     src.seek(self.cur_start_secs);
                 }
@@ -1113,6 +1130,7 @@ impl PlaybackWorker {
                 if let Some(s) = self.stream.take() {
                     let _ = s.audio_client.stop_stream();
                 }
+                self.cached_signal_path = None;
                 self.fft.clear();
                 self.publish(false, None);
                 return;
@@ -1126,8 +1144,9 @@ impl PlaybackWorker {
             self.was_playing_before_loss = true;
             self.pending_gapless = None;
             self.fft.clear();
-            self.last_error = Some("Audio device disconnected · waiting for reconnect…".into());
-            self.last_chain = "DEVICE DISCONNECTED".into();
+            self.last_error = Some(Arc::from("Audio device disconnected · waiting for reconnect…"));
+            self.last_chain = Arc::from("DEVICE DISCONNECTED");
+            self.cached_signal_path = None;
             self.last_bit_perfect = false;
             if let Ok(mut d) = self.devices.lock() {
                 *d = enumerate_devices();
@@ -1138,6 +1157,7 @@ impl PlaybackWorker {
             if let Some(s) = self.stream.take() {
                 let _ = s.audio_client.stop_stream();
             }
+            self.cached_signal_path = None;
             self.pending_gapless = None;
             self.fft.clear();
             self.publish(true, None);

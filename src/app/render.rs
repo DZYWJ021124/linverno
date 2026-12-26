@@ -8,11 +8,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::audio::NormSource;
-use crate::capture;
 use crate::fonts::FONT_UI;
 use crate::spectrum::render_window_bg_bars;
 use crate::theme::{Palette, apply_gpui_palette, apply_gpui_theme};
 use crate::transition::{ThemeTransition, render_theme_transition_overlay};
+use crate::win_integration::sync_dwm_dark_mode;
 
 use super::{LinvernoApp, Page};
 
@@ -34,8 +34,8 @@ impl LinvernoApp {
             && self.title_overflow.get()
             && (self.snap.is_playing || self.title_hovered);
         self.theme_anim.is_some()
-            || self.tab_anim_active
-            || self.view_anim_active
+            || self.tab_anim.is_active()
+            || self.view_anim.is_active()
             || self.snap.applied_gen < self.engine.pending_gen()
             || self.snap.is_playing
             || self.snap.rms > 1e-6
@@ -53,15 +53,7 @@ impl LinvernoApp {
             Page::Library => 1.0_f32,
         };
         self.page = target;
-        if (self.tab_slide_pos - target_pos).abs() > 1e-4 {
-            self.tab_anim_from = self.tab_slide_pos;
-            self.tab_anim_to = target_pos;
-            self.tab_anim_elapsed = 0.0;
-            self.tab_anim_active = true;
-        } else {
-            self.tab_slide_pos = target_pos;
-            self.tab_anim_active = false;
-        }
+        self.tab_anim.animate_to(target_pos);
         if target == Page::Analyzer {
             self.spectrum.settled = false;
             if self.analyzer_view.shows_stereo() {
@@ -109,7 +101,6 @@ impl LinvernoApp {
 
         let mut outcome = PlaybackSyncOutcome::default();
         if prev_lost != self.snap.device_lost {
-            self.devices = self.engine.devices();
             outcome.state_changed = true;
         }
 
@@ -223,11 +214,10 @@ impl LinvernoApp {
                 self.snap.rms_r,
                 self.snap.clipped,
             );
-            if self.analyzer_view.shows_stereo() || self.view_anim_active {
+            if self.analyzer_view.shows_stereo() || self.view_anim.is_active() {
                 self.stereo.step(
                     dt,
                     self.snap.is_playing,
-                    has_content,
                     &self.snap.stereo,
                     self.snap.rms,
                 );
@@ -244,52 +234,30 @@ impl LinvernoApp {
                 self.theme_anim = None;
                 false
             } else {
-                mid_pal = Some((anim.current_palette(), anim.progress >= 0.5));
+                mid_pal = Some((anim.current_palette(), anim.take_midpoint_dwm_sync()));
                 true
             }
         } else {
             false
         };
-        if let Some((cur_pal, past_half)) = mid_pal {
+        if let Some((cur_pal, sync_dwm_now)) = mid_pal {
             apply_gpui_palette(cur_pal, cx);
-            if past_half {
-                capture::sync_dwm_dark_mode(self.dark);
+            if sync_dwm_now {
+                sync_dwm_dark_mode(self.dark);
             }
         }
         if let Some(final_dark) = finished_dark {
             self.dark = final_dark;
             apply_gpui_theme(self.dark, Some(window), cx);
-            capture::sync_dwm_dark_mode(self.dark);
+            sync_dwm_dark_mode(self.dark);
         }
 
-        let mut tab_anim_stepped = false;
-        if self.tab_anim_active {
-            const TAB_SLIDE_SECS: f32 = 0.24;
-            tab_anim_stepped = true;
-            self.tab_anim_elapsed += dt;
-            let raw = (self.tab_anim_elapsed / TAB_SLIDE_SECS).clamp(0.0, 1.0);
-            let eased = ease_out_quart(raw);
-            self.tab_slide_pos =
-                self.tab_anim_from + (self.tab_anim_to - self.tab_anim_from) * eased;
-            if raw >= 1.0 {
-                self.tab_slide_pos = self.tab_anim_to;
-                self.tab_anim_active = false;
-            }
+        let (tab_stepped, _) = self.tab_anim.step(dt);
+        let (view_stepped, view_finished) = self.view_anim.step(dt);
+        if view_finished {
+            self.sync_stereo_active();
         }
-        if self.view_anim_active {
-            const VIEW_SLIDE_SECS: f32 = 0.26;
-            tab_anim_stepped = true;
-            self.view_anim_elapsed += dt;
-            let raw = (self.view_anim_elapsed / VIEW_SLIDE_SECS).clamp(0.0, 1.0);
-            let eased = ease_out_quart(raw);
-            self.view_slide_pos =
-                self.view_anim_from + (self.view_anim_to - self.view_anim_from) * eased;
-            if raw >= 1.0 {
-                self.view_slide_pos = self.view_anim_to;
-                self.view_anim_active = false;
-                self.sync_stereo_active();
-            }
-        }
+        let tab_anim_stepped = tab_stepped || view_stepped;
 
         let should_paint = if self.fps_cap == 0 || wave_updated || anim_active || tab_anim_stepped {
             true
@@ -365,7 +333,7 @@ impl Render for LinvernoApp {
             (Palette::for_mode(self.dark), None)
         };
 
-        let bg_spec = Arc::new(self.spectrum.clone());
+        let spec_arc = Arc::new(self.spectrum.clone());
 
         div()
             .relative()
@@ -376,7 +344,7 @@ impl Render for LinvernoApp {
                 div()
                     .absolute()
                     .inset_0()
-                    .child(render_window_bg_bars(bg_spec, pal)),
+                    .child(render_window_bg_bars(Arc::clone(&spec_arc), pal)),
             )
             .child(
                 v_flex()
@@ -416,16 +384,16 @@ impl Render for LinvernoApp {
                             .w_full()
                             .flex()
                             .flex_col()
-                            .opacity(if self.tab_anim_active {
-                                let t = (self.tab_anim_elapsed / 0.18).clamp(0.0, 1.0);
+                            .opacity(if self.tab_anim.is_active() {
+                                let t = (self.tab_anim.elapsed() / 0.18).clamp(0.0, 1.0);
                                 0.22 + 0.78 * ease_out_quart(t)
                             } else {
                                 1.0
                             })
                             .child(match self.page {
-                                Page::Analyzer => {
-                                    self.render_analyzer_page(pal, window, cx).into_any_element()
-                                }
+                                Page::Analyzer => self
+                                    .render_analyzer_page(spec_arc, pal, window, cx)
+                                    .into_any_element(),
                                 Page::Library => {
                                     self.render_library_page(pal, window, cx).into_any_element()
                                 }
@@ -552,7 +520,7 @@ impl Render for LinvernoApp {
                                 }
                             } else if self.spectrum.settled
                                 && (!self.analyzer_view.shows_stereo() || self.stereo.settled)
-                                && !self.view_anim_active
+                                && !self.view_anim.is_active()
                             {
                                 "IDLE · 0 FPS".to_string()
                             } else {

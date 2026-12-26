@@ -2,7 +2,6 @@
 
 mod app;
 mod audio;
-mod capture;
 mod fonts;
 mod library;
 mod shuffle;
@@ -88,16 +87,24 @@ fn main() {
         }
     };
 
-    let init_settings = if no_save {
+    let mut init_settings = if no_save {
         AppSettings::default()
     } else {
         load_settings()
     };
-    let init_dark = if cli_light {
-        false
-    } else {
-        init_settings.dark
-    };
+    if cli_light {
+        init_settings.dark = false;
+    }
+    if cli_norm {
+        init_settings.norm_on = true;
+    }
+    if let Some(f) = cli_fps {
+        init_settings.fps_cap = f;
+    }
+    if let Some(v) = cli_vol {
+        init_settings.volume_pct = v.clamp(0.0, 100.0);
+    }
+    let init_dark = init_settings.dark;
 
     let saved_bounds = if !no_save {
         match (
@@ -121,6 +128,7 @@ fn main() {
     };
 
     let mut ipc_slot = Some(ipc_guard);
+    let mut settings_slot = Some(init_settings);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -136,11 +144,11 @@ fn main() {
             options.window_min_size = Some(size(px(900.0), px(620.0)));
 
             let guard = ipc_slot.take().flatten();
+            let initial_settings = settings_slot.take().unwrap_or_default();
             gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
                     LinvernoApp::new(
-                        cli_add, cli_play, cli_light, cli_norm, cli_fps, cli_vol, no_save, guard,
-                        window, cx,
+                        initial_settings, cli_add, cli_play, no_save, guard, window, cx,
                     )
                 })
             })

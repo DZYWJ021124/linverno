@@ -71,8 +71,26 @@ impl LinvernoApp {
             .into_iter()
             .cloned()
             .collect();
+        self.visible_dur_secs = rows
+            .iter()
+            .map(|t| t.meta.duration_secs.max(0.0) as f64)
+            .sum();
+        self.offline_count = self.tracks.iter().filter(|t| t.offline).count();
         self.visible_entries_cache = Rc::new(rows);
         self.visible_cache_dirty = false;
+    }
+
+    /// Stops playback and clears all active-track UI state (including cover lightbox & in-flight
+    /// artwork loads) whenever the playing track is removed or the library is cleared.
+    fn clear_current_track_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop(window, cx);
+        self.current_seq = None;
+        self.cover_gen = self.cover_gen.wrapping_add(1);
+        self.cover_lightbox_gen = self.cover_lightbox_gen.wrapping_add(1);
+        self.cover_image = None;
+        self.cover_png = None;
+        self.cover_lightbox = None;
+        self.sync_smtc();
     }
 
     pub(crate) fn filtered_sorted_tracks(&self) -> Vec<&TrackEntry> {
@@ -310,11 +328,8 @@ impl LinvernoApp {
         jump_edge: Option<bool>,
         cx: &mut Context<Self>,
     ) {
-        let visible: Vec<usize> = self
-            .filtered_sorted_tracks()
-            .into_iter()
-            .map(|t| t.seq)
-            .collect();
+        self.ensure_visible_cache();
+        let visible: Vec<usize> = self.visible_entries_cache.iter().map(|t| t.seq).collect();
         if visible.is_empty() {
             return;
         }
@@ -363,11 +378,8 @@ impl LinvernoApp {
             return;
         }
 
-        let visible_before: Vec<usize> = self
-            .filtered_sorted_tracks()
-            .into_iter()
-            .map(|t| t.seq)
-            .collect();
+        self.ensure_visible_cache();
+        let visible_before: Vec<usize> = self.visible_entries_cache.iter().map(|t| t.seq).collect();
         let first_idx = visible_before
             .iter()
             .position(|s| to_remove.contains(s))
@@ -375,11 +387,7 @@ impl LinvernoApp {
 
         if let Some(cur) = self.current_seq {
             if to_remove.contains(&cur) {
-                self.stop(window, cx);
-                self.current_seq = None;
-                self.cover_image = None;
-                self.cover_png = None;
-                self.sync_smtc();
+                self.clear_current_track_state(window, cx);
             }
         }
 
@@ -392,11 +400,8 @@ impl LinvernoApp {
         }
         let removed_count = before_len.saturating_sub(self.tracks.len());
 
-        let visible_after: Vec<usize> = self
-            .filtered_sorted_tracks()
-            .into_iter()
-            .map(|t| t.seq)
-            .collect();
+        self.ensure_visible_cache();
+        let visible_after: Vec<usize> = self.visible_entries_cache.iter().map(|t| t.seq).collect();
         self.selected_seqs.clear();
         if !visible_after.is_empty() {
             let next_idx = first_idx.min(visible_after.len() - 1);
@@ -431,12 +436,7 @@ impl LinvernoApp {
         }
         if let Some(cur) = self.current_seq {
             if to_remove.contains(&cur) {
-                self.stop(window, cx);
-                self.current_seq = None;
-                self.cover_image = None;
-                self.cover_png = None;
-                self.cover_lightbox = None;
-                self.sync_smtc();
+                self.clear_current_track_state(window, cx);
             }
         }
         let count = to_remove.len();
@@ -493,20 +493,16 @@ impl LinvernoApp {
     }
 
     pub(crate) fn clear_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop(window, cx);
+        self.clear_current_track_state(window, cx);
         self.tracks.clear();
         self.mark_library_dirty();
         self.up_next.clear();
         self.clear_confirm_until = None;
         self.track_info_seq = None;
-        self.current_seq = None;
         self.selected_seq = None;
         self.selected_seqs.clear();
         self.selection_anchor = None;
-        self.cover_image = None;
-        self.cover_png = None;
         self.status_hint = None;
-        self.sync_smtc();
         self.persist_library();
         window.focus(&self.focus_handle, cx);
         cx.notify();

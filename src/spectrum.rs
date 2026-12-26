@@ -61,6 +61,38 @@ pub enum ClipLevel {
     Clip,
 }
 
+/// Normalizes user/persisted analyzer floor dB to one of the three supported scale presets.
+#[inline]
+pub fn normalize_db_floor(db_floor: f32) -> f32 {
+    if (db_floor - (-60.0)).abs() < 1.0 {
+        -60.0
+    } else if (db_floor - (-96.0)).abs() < 1.0 {
+        -96.0
+    } else {
+        -72.0
+    }
+}
+
+/// Zero-allocation static label lookup for standard spectrum dB axis ticks.
+#[inline]
+fn static_db_tick_label(db: i32) -> Option<&'static str> {
+    match db {
+        0 => Some("-00dB"),
+        -10 => Some("-10dB"),
+        -20 => Some("-20dB"),
+        -30 => Some("-30dB"),
+        -40 => Some("-40dB"),
+        -50 => Some("-50dB"),
+        -60 => Some("-60dB"),
+        -70 => Some("-70dB"),
+        -72 => Some("-72dB"),
+        -80 => Some("-80dB"),
+        -90 => Some("-90dB"),
+        -96 => Some("-96dB"),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub struct SpectrumState {
     pub disp: [f32; BAND_N],
@@ -68,8 +100,6 @@ pub struct SpectrumState {
     pub peak_hold: [f32; BAND_N],
     pub peak_vel: [f32; BAND_N],
     pub db_floor: f32,
-    pub level: f32,
-    pub meter_db: f32,
     pub level_l: f32,
     pub level_r: f32,
     pub meter_db_l: f32,
@@ -79,7 +109,6 @@ pub struct SpectrumState {
     pub meter_peak_hold_l: f32,
     pub meter_peak_hold_r: f32,
     pub rms: f32,
-    pub clipped: bool,
     pub clip_level: ClipLevel,
     pub clip_hold: f32,
     pub has_content: bool,
@@ -88,21 +117,13 @@ pub struct SpectrumState {
 
 impl SpectrumState {
     pub fn new(db_floor: f32) -> Self {
-        let floor = if (db_floor - (-60.0)).abs() < 1.0 {
-            -60.0
-        } else if (db_floor - (-96.0)).abs() < 1.0 {
-            -96.0
-        } else {
-            -72.0
-        };
+        let floor = normalize_db_floor(db_floor);
         Self {
             disp: [floor; BAND_N],
             peak: [floor; BAND_N],
             peak_hold: [0.0; BAND_N],
             peak_vel: [0.0; BAND_N],
             db_floor: floor,
-            level: 0.0,
-            meter_db: floor,
             level_l: 0.0,
             level_r: 0.0,
             meter_db_l: floor,
@@ -112,7 +133,6 @@ impl SpectrumState {
             meter_peak_hold_l: 0.0,
             meter_peak_hold_r: 0.0,
             rms: 0.0,
-            clipped: false,
             clip_level: ClipLevel::Off,
             clip_hold: 0.0,
             has_content: false,
@@ -121,6 +141,7 @@ impl SpectrumState {
     }
 
     pub fn set_db_floor(&mut self, floor: f32) {
+        let floor = normalize_db_floor(floor);
         self.db_floor = floor;
         for i in 0..BAND_N {
             if self.disp[i] < floor {
@@ -166,7 +187,7 @@ impl SpectrumState {
         } else if self.clip_hold > 0.0 {
             self.clip_hold = (self.clip_hold - dt).max(0.0);
         }
-        self.clipped = playing && self.clip_hold > 0.0;
+        let clipped_now = playing && self.clip_hold > 0.0;
 
         // Instant transient attack (explosive snap on kicks/snares) + brisk release to open clear
         // separation beneath the frozen peak-hold nodes.
@@ -180,7 +201,7 @@ impl SpectrumState {
             self.settled = false;
         }
 
-        // Real-time mono + stereo L/R RMS level meter smoothing with peak-hold ticks
+        // Real-time stereo L/R RMS level meter smoothing with peak-hold ticks
         let step_meter = |cur_db: &mut f32,
                           cur_lvl: &mut f32,
                           cur_pk: &mut f32,
@@ -202,13 +223,6 @@ impl SpectrumState {
             }
         };
 
-        let km = if rms_db > self.meter_db { k_ma } else { k_mr };
-        self.meter_db += (rms_db - self.meter_db) * km;
-        if !has_signal && self.meter_db < -60.0 {
-            self.meter_db = floor;
-        }
-        self.level = ((self.meter_db + 54.0) / 54.0).clamp(0.0, 1.0);
-
         step_meter(
             &mut self.meter_db_l,
             &mut self.level_l,
@@ -225,7 +239,6 @@ impl SpectrumState {
         );
 
         let mut all_at_floor = !has_signal
-            && self.level <= 0.001
             && self.level_l <= 0.001
             && self.level_r <= 0.001
             && self.meter_peak_l <= 0.001
@@ -272,7 +285,7 @@ impl SpectrumState {
 
         // Instantaneous >= -10 dB Amber warning (lights immediately above -10 dB, clears immediately below)
         let warn_now = playing && (rms_db >= -10.0 || any_disp_above_warn);
-        self.clip_level = if self.clipped {
+        self.clip_level = if clipped_now {
             ClipLevel::Clip
         } else if warn_now {
             ClipLevel::Warn
@@ -281,7 +294,6 @@ impl SpectrumState {
         };
 
         if all_at_floor {
-            self.level = 0.0;
             self.level_l = 0.0;
             self.level_r = 0.0;
             self.meter_peak_l = 0.0;
@@ -514,10 +526,9 @@ pub fn render_spectrum_canvas(
                     Bounds::new(point(px(x0), px(gy)), size(px(area_w + 4.0), px(1.0))),
                     if db == 0 { pal.grid_major } else { pal.grid },
                 ));
-                let txt = if db == 0 {
-                    "-00dB".to_string()
-                } else {
-                    format!("{db}dB")
+                let txt: SharedString = match static_db_tick_label(db) {
+                    Some(s) => s.into(),
+                    None => format!("{db}dB").into(),
                 };
                 let run = TextRun {
                     len: txt.len(),
@@ -530,7 +541,7 @@ pub fn render_spectrum_canvas(
                 let shaped =
                     window
                         .text_system()
-                        .shape_line(txt.into(), axis_font_size, &[run], None);
+                        .shape_line(txt, axis_font_size, &[run], None);
                 let _ = shaped.paint(
                     point(px(x0 + area_w + 10.0), px(gy - 6.0)),
                     px(12.0),
@@ -547,7 +558,11 @@ pub fn render_spectrum_canvas(
                 Bounds::new(point(px(x0), px(gy)), size(px(area_w + 4.0), px(1.0))),
                 pal.grid_major,
             ));
-            let floor_txt = format!("{}dB", db_floor as i32);
+            let floor_db_i = db_floor as i32;
+            let floor_txt: SharedString = match static_db_tick_label(floor_db_i) {
+                Some(s) => s.into(),
+                None => format!("{floor_db_i}dB").into(),
+            };
             let run = TextRun {
                 len: floor_txt.len(),
                 font: font.clone(),
@@ -559,7 +574,7 @@ pub fn render_spectrum_canvas(
             let shaped =
                 window
                     .text_system()
-                    .shape_line(floor_txt.into(), axis_font_size, &[run], None);
+                    .shape_line(floor_txt, axis_font_size, &[run], None);
             let _ = shaped.paint(
                 point(px(x0 + area_w + 10.0), px(gy - 6.0)),
                 px(12.0),
@@ -869,30 +884,28 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
             }
 
             // 1. Soft frosted diffusion aura behind the bars so translucent cards read as frosted ice
-            //    glass rather than sharp stripes (1 low-vertex GPU polygon, zero blur pass overhead).
-            let mut smooth_h = [0.0_f32; BAND_N];
-            for i in 0..BAND_N {
+            //    glass rather than sharp stripes (computes 9-tap smoothing ONLY at sampled vertices).
+            let smooth_at = |i: usize| -> f32 {
                 let mut sum = 0.0_f32;
                 let mut wsum = 0.0_f32;
                 let lo = i.saturating_sub(4);
                 let hi = (i + 4).min(BAND_N - 1);
-                for j in lo..=hi {
-                    let dist = (j as f32 - i as f32).abs();
-                    let wt = (5.0 - dist).max(0.0);
-                    sum += heights[j] * wt;
+                for (j, &hj) in heights.iter().enumerate().take(hi + 1).skip(lo) {
+                    let wt = 5.0 - (j as f32 - i as f32).abs();
+                    sum += hj * wt;
                     wsum += wt;
                 }
-                smooth_h[i] = if wsum > 0.0 { sum / wsum } else { 0.0 };
-            }
+                if wsum > 0.0 { sum / wsum } else { 0.0 }
+            };
             let mut halo = PathBuilder::fill();
             halo.move_to(point(px(ox), px(base_y)));
-            halo.line_to(point(px(ox), px((base_y - smooth_h[0] * 1.12).max(oy))));
+            halo.line_to(point(px(ox), px((base_y - smooth_at(0) * 1.12).max(oy))));
             for i in (0..BAND_N).step_by(2) {
                 let cx_i = grid.x0 + i as f32 * grid.step + grid.bw * 0.5;
-                let hy = (base_y - smooth_h[i] * 1.12).max(oy);
+                let hy = (base_y - smooth_at(i) * 1.12).max(oy);
                 halo.line_to(point(px(cx_i), px(hy)));
             }
-            let last_hy = (base_y - smooth_h[BAND_N - 1] * 1.12).max(oy);
+            let last_hy = (base_y - smooth_at(BAND_N - 1) * 1.12).max(oy);
             halo.line_to(point(px(ox + w), px(last_hy)));
             halo.line_to(point(px(ox + w), px(base_y)));
             halo.close();

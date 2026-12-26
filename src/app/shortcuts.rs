@@ -101,11 +101,8 @@ impl LinvernoApp {
 
         if self.page == Page::Library {
             if ctrl && !alt && key == "a" {
-                let visible: Vec<usize> = self
-                    .filtered_sorted_tracks()
-                    .into_iter()
-                    .map(|t| t.seq)
-                    .collect();
+                self.ensure_visible_cache();
+                let visible: Vec<usize> = self.visible_entries_cache.iter().map(|t| t.seq).collect();
                 self.selected_seqs.clear();
                 for &s in &visible {
                     self.selected_seqs.insert(s);
@@ -196,25 +193,12 @@ impl LinvernoApp {
             }
             "left" => {
                 if self.snap.is_loaded {
-                    let target = (self.snap.position_secs - 5.0).max(0.0) as f64;
-                    self.engine.seek(target);
-                    self.snap.position_secs = target as f32;
-                    self.preloaded_for_seq = None;
-                    self.sync_smtc_timeline(true);
-                    self.sync_taskbar_progress(true);
-                    cx.notify();
+                    self.seek_to((self.snap.position_secs - 5.0) as f64, cx);
                 }
             }
             "right" => {
                 if self.snap.is_loaded {
-                    let target = (self.snap.position_secs + 5.0)
-                        .min(self.snap.duration_secs.max(0.0)) as f64;
-                    self.engine.seek(target);
-                    self.snap.position_secs = target as f32;
-                    self.preloaded_for_seq = None;
-                    self.sync_smtc_timeline(true);
-                    self.sync_taskbar_progress(true);
-                    cx.notify();
+                    self.seek_to((self.snap.position_secs + 5.0) as f64, cx);
                 }
             }
             "1" => {

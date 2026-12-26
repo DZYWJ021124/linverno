@@ -45,9 +45,8 @@ pub(crate) fn glacial_card_top_color(pal: Palette, base_alpha: f32) -> Hsla {
 
 /// Translucent glacial frosted-glass card fill with subtle top-to-bottom frost sheen.
 pub(crate) fn glacial_card_bg(pal: Palette, base_alpha: f32) -> Background {
-    let d = pal_darkness(pal);
     let top = glacial_card_top_color(pal, base_alpha);
-    let bot = mix_col(pal.panel, pal.bg, lerp_f32(0.14, 0.14, d)).alpha(base_alpha);
+    let bot = mix_col(pal.panel, pal.bg, 0.14).alpha(base_alpha);
     linear_gradient(
         180.0,
         linear_color_stop(top, 0.0),
@@ -204,6 +203,94 @@ pub(crate) fn sliding_tab_thumb_style(pal: Palette) -> (Background, Vec<BoxShado
             .inset(),
     ];
     (bg, shadows)
+}
+
+/// Formats a 0..100 software volume slider percentage into a clean dB readout (`"0.0 dB"`, `"-12.4 dB"`, `"-∞ dB"`).
+pub(crate) fn format_volume_db(pct: f32) -> String {
+    let db = crate::audio::engine::slider_to_db(pct);
+    if !db.is_finite() {
+        "-∞ dB".to_string()
+    } else if db.abs() < 0.05 {
+        "0.0 dB".to_string()
+    } else {
+        format!("{db:.1} dB")
+    }
+}
+
+/// Geometry specification for a 2-option 3D recessed sliding segmented toggle
+/// (shared by `ANALYZER | LIBRARY` in the header and `SPLIT | SPEC` in the analyzer card).
+#[derive(Clone, Copy)]
+pub(crate) struct SegmentedToggleSpec {
+    pub item_w: f32,
+    pub item_h: f32,
+    pub gap: f32,
+    pub pad: f32,
+    pub outer_r: f32,
+    pub thumb_r: f32,
+    pub font_size: f32,
+}
+
+/// Builds a 2-option recessed bay with a borderless, raised 3D frost-cyan sliding thumb and
+/// equal-width color-crossfading labels (`slide_pos`: `0.0` = left active, `1.0` = right active).
+pub(crate) fn sliding_segmented_toggle(
+    spec: SegmentedToggleSpec,
+    slide_pos: f32,
+    pal: Palette,
+    left: (&'static str, &'static str, impl Fn(&mut Window, &mut App) + 'static),
+    right: (&'static str, &'static str, impl Fn(&mut Window, &mut App) + 'static),
+) -> impl IntoElement {
+    let slide = slide_pos.clamp(0.0, 1.0);
+    let (thumb_bg, thumb_shadows) = sliding_tab_thumb_style(pal);
+    let thumb_left = spec.pad + slide * (spec.item_w + spec.gap);
+
+    let make_label = |id: &'static str,
+                      lbl: &'static str,
+                      weight: f32,
+                      on_click: Box<dyn Fn(&mut Window, &mut App)>| {
+        let fg = mix_col(pal.muted, pal.accent, weight);
+        let hover_fg = mix_col(pal.text, pal.accent, weight);
+        div()
+            .id(id)
+            .w(px(spec.item_w))
+            .h(px(spec.item_h))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .rounded(px(spec.thumb_r))
+            .text_size(px(spec.font_size))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .hover(move |s| s.text_color(hover_fg))
+            .on_click(move |_, win, app| on_click(win, app))
+            .child(lbl)
+    };
+
+    div()
+        .relative()
+        .p(px(spec.pad))
+        .rounded(px(spec.outer_r))
+        .bg(recessed_bay_bg(pal))
+        .shadow(recessed_bay_shadows(pal))
+        .child(
+            div()
+                .absolute()
+                .top(px(spec.pad))
+                .left(px(thumb_left))
+                .w(px(spec.item_w))
+                .h(px(spec.item_h))
+                .rounded(px(spec.thumb_r))
+                .bg(thumb_bg)
+                .shadow(thumb_shadows),
+        )
+        .child(
+            gpui_kit::component::h_flex()
+                .relative()
+                .items_center()
+                .gap(px(spec.gap))
+                .child(make_label(left.0, left.1, 1.0 - slide, Box::new(left.2)))
+                .child(make_label(right.0, right.1, slide, Box::new(right.2))),
+        )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

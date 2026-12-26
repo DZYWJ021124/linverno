@@ -15,23 +15,93 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
 
-use crate::audio::{AudioDeviceInfo, AudioEngine, AudioSnapshot, DsdMode};
-use crate::capture;
+use crate::audio::{AudioEngine, AudioSnapshot, DsdMode};
 use crate::library::{SortMode, TrackEntry, collect_track_metas, track_key};
 use crate::shuffle::ShuffleRng;
 use crate::spectrum::SpectrumState;
 use crate::stereo::{AnalyzerViewMode, StereoState};
 use crate::storage::{
-    AppSettings, flush_library_saves, load_library, load_settings, save_library_async,
-    save_settings, save_settings_async,
+    AppSettings, flush_library_saves, load_library, save_library_async, save_settings,
+    save_settings_async,
 };
 use crate::tags::TrackMeta;
 use crate::theme::apply_gpui_theme;
 use crate::transition::ThemeTransition;
 use crate::win_integration::{
     IpcEvent, MediaKeyCommand, SingleInstanceGuard, SmtcBridge, TaskbarProgress,
-    restore_and_focus_window,
+    post_swapchain_sync, restore_and_focus_window, sync_dwm_dark_mode,
 };
+
+/// Reusable eased 0.0..1.0 sliding animation state (shared by `ANALYZER/LIBRARY` & `SPLIT/SPEC`).
+#[derive(Clone, Copy)]
+pub(crate) struct SlideAnim {
+    pos: f32,
+    from: f32,
+    to: f32,
+    elapsed: f32,
+    duration: f32,
+    active: bool,
+}
+
+impl SlideAnim {
+    pub(crate) fn new(initial: f32, duration: f32) -> Self {
+        let p = initial.clamp(0.0, 1.0);
+        Self {
+            pos: p,
+            from: p,
+            to: p,
+            elapsed: 0.0,
+            duration: duration.max(0.01),
+            active: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pos(&self) -> f32 {
+        self.pos
+    }
+
+    #[inline]
+    pub(crate) fn elapsed(&self) -> f32 {
+        self.elapsed
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn animate_to(&mut self, target: f32) {
+        let target = target.clamp(0.0, 1.0);
+        if (self.pos - target).abs() > 1e-4 {
+            self.from = self.pos;
+            self.to = target;
+            self.elapsed = 0.0;
+            self.active = true;
+        } else {
+            self.pos = target;
+            self.active = false;
+        }
+    }
+
+    /// Advances the animation by `dt`. Returns `(stepped, just_finished)`.
+    pub(crate) fn step(&mut self, dt: f32) -> (bool, bool) {
+        if !self.active {
+            return (false, false);
+        }
+        self.elapsed += dt;
+        let raw = (self.elapsed / self.duration).clamp(0.0, 1.0);
+        let eased = render::ease_out_quart(raw);
+        self.pos = self.from + (self.to - self.from) * eased;
+        if raw >= 1.0 {
+            self.pos = self.to;
+            self.active = false;
+            (true, true)
+        } else {
+            (true, false)
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct CoverLightbox {
@@ -120,7 +190,6 @@ pub(crate) struct LinvernoApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) engine: AudioEngine,
     pub(crate) snap: AudioSnapshot,
-    pub(crate) devices: Vec<AudioDeviceInfo>,
     pub(crate) selected_device_id: Option<String>,
     last_ended_gen: u64,
     last_gapless_gen: u64,
@@ -159,6 +228,8 @@ pub(crate) struct LinvernoApp {
     // Library & playback state
     pub(crate) tracks: Vec<TrackEntry>,
     pub(crate) visible_entries_cache: Rc<Vec<TrackEntry>>,
+    pub(crate) visible_dur_secs: f64,
+    pub(crate) offline_count: usize,
     visible_cache_dirty: bool,
     pub(crate) next_seq: usize,
     pub(crate) sort_mode: SortMode,
@@ -190,16 +261,8 @@ pub(crate) struct LinvernoApp {
     pub(crate) stereo: StereoState,
     pub(crate) wave_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     theme_anim: Option<ThemeTransition>,
-    pub(crate) tab_slide_pos: f32, // 0.0 = Analyzer, 1.0 = Library
-    tab_anim_from: f32,
-    tab_anim_to: f32,
-    tab_anim_elapsed: f32,
-    tab_anim_active: bool,
-    pub(crate) view_slide_pos: f32, // 0.0 = Split (left), 1.0 = Spec (right)
-    view_anim_from: f32,
-    view_anim_to: f32,
-    view_anim_elapsed: f32,
-    pub(crate) view_anim_active: bool,
+    pub(crate) tab_anim: SlideAnim,  // 0.0 = Analyzer, 1.0 = Library
+    pub(crate) view_anim: SlideAnim, // 0.0 = Split (left), 1.0 = Spec (right)
     raf_running: bool,
     last_frame: Instant,
     pub(crate) fps_budget_ms: f32,
@@ -224,37 +287,15 @@ pub(crate) struct LinvernoApp {
 }
 
 impl LinvernoApp {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        settings: AppSettings,
         cli_add: Vec<PathBuf>,
         cli_play: bool,
-        cli_light: bool,
-        cli_norm: bool,
-        cli_fps: Option<u32>,
-        cli_vol: Option<f32>,
         no_save: bool,
         ipc_guard: Option<SingleInstanceGuard>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut settings = if no_save {
-            AppSettings::default()
-        } else {
-            load_settings()
-        };
-        if cli_light {
-            settings.dark = false;
-        }
-        if cli_norm {
-            settings.norm_on = true;
-        }
-        if let Some(f) = cli_fps {
-            settings.fps_cap = f;
-        }
-        if let Some(v) = cli_vol {
-            settings.volume_pct = v.clamp(0.0, 100.0);
-        }
-
         let dsd_mode = DsdMode::from_str(&settings.dsd_mode);
         let analyzer_view = AnalyzerViewMode::from_str(&settings.analyzer_view);
         let engine = AudioEngine::new(
@@ -268,7 +309,6 @@ impl LinvernoApp {
             no_save,
         );
         engine.set_stereo_active(analyzer_view.shows_stereo());
-        let devices = engine.devices();
 
         let vol_slider = cx.new(|_| {
             SliderState::new()
@@ -306,7 +346,7 @@ impl LinvernoApp {
                 this.synthetic_size_pending -= 1;
                 return;
             }
-            let posted = capture::post_swapchain_sync(this.dark, false);
+            let posted = post_swapchain_sync(this.dark, false);
             this.synthetic_size_pending = this.synthetic_size_pending.saturating_add(posted);
         });
 
@@ -358,7 +398,7 @@ impl LinvernoApp {
                 } else {
                     this.sync_stereo_active();
                 }
-                let posted = capture::post_swapchain_sync(this.dark, false);
+                let posted = post_swapchain_sync(this.dark, false);
                 this.synthetic_size_pending = this.synthetic_size_pending.saturating_add(posted);
             }
         });
@@ -403,7 +443,6 @@ impl LinvernoApp {
             focus_handle: cx.focus_handle(),
             engine,
             snap: AudioSnapshot::default(),
-            devices,
             selected_device_id: settings.device_id,
             last_ended_gen: 0,
             last_gapless_gen: 0,
@@ -434,6 +473,8 @@ impl LinvernoApp {
             lib_scroll: UniformListScrollHandle::new(),
             tracks,
             visible_entries_cache: Rc::new(Vec::new()),
+            visible_dur_secs: 0.0,
+            offline_count: 0,
             visible_cache_dirty: true,
             next_seq,
             sort_mode: SortMode::from_idx(settings.sort_idx),
@@ -461,16 +502,8 @@ impl LinvernoApp {
             stereo: StereoState::new(settings.db_floor),
             wave_bounds: Rc::new(Cell::new(None)),
             theme_anim: None,
-            tab_slide_pos: 0.0,
-            tab_anim_from: 0.0,
-            tab_anim_to: 0.0,
-            tab_anim_elapsed: 0.0,
-            tab_anim_active: false,
-            view_slide_pos: initial_view_pos,
-            view_anim_from: initial_view_pos,
-            view_anim_to: initial_view_pos,
-            view_anim_elapsed: 0.0,
-            view_anim_active: false,
+            tab_anim: SlideAnim::new(0.0, 0.24),
+            view_anim: SlideAnim::new(initial_view_pos, 0.26),
             raf_running: false,
             last_frame: now,
             fps_budget_ms: 0.0,
@@ -500,7 +533,7 @@ impl LinvernoApp {
             ],
         };
 
-        capture::sync_dwm_dark_mode(app.dark);
+        sync_dwm_dark_mode(app.dark);
 
         // Persist exact final window bounds + playback position synchronously right when window closes
         let weak_close = cx.entity().downgrade();
@@ -658,14 +691,7 @@ impl LinvernoApp {
                 MediaKeyCommand::Previous => self.step_track(-1, window, cx),
                 MediaKeyCommand::Seek(secs) => {
                     if self.snap.is_loaded {
-                        let dur = self.snap.duration_secs.max(0.0) as f64;
-                        let target = secs.clamp(0.0, dur);
-                        self.engine.seek(target);
-                        self.snap.position_secs = target as f32;
-                        self.preloaded_for_seq = None;
-                        self.sync_smtc_timeline(true);
-                        self.sync_taskbar_progress(true);
-                        cx.notify();
+                        self.seek_to(secs, cx);
                     }
                 }
             }
@@ -712,13 +738,7 @@ impl LinvernoApp {
             return;
         }
         self.last_smtc_timeline = Instant::now();
-        let dur = if self.snap.duration_secs > 0.0 {
-            self.snap.duration_secs
-        } else {
-            self.current_track()
-                .map(|t| t.meta.duration_secs)
-                .unwrap_or(0.0)
-        };
+        let dur = self.effective_duration_secs();
         if self.snap.is_loaded && dur > 0.1 {
             self.smtc.update_timeline(self.snap.position_secs, dur);
         } else {
@@ -731,13 +751,7 @@ impl LinvernoApp {
             return;
         }
         self.last_taskbar_push = Instant::now();
-        let dur = if self.snap.duration_secs > 0.0 {
-            self.snap.duration_secs
-        } else {
-            self.current_track()
-                .map(|t| t.meta.duration_secs)
-                .unwrap_or(0.0)
-        };
+        let dur = self.effective_duration_secs();
         self.taskbar
             .update(self.snap.is_loaded, self.snap.is_playing, self.snap.position_secs, dur);
     }
@@ -755,7 +769,7 @@ impl LinvernoApp {
                 .await;
             let _ = weak.update_in(cx, |this, win, cx| {
                 apply_gpui_theme(this.dark, Some(win), cx);
-                let posted = capture::post_swapchain_sync(this.dark, force_recreate);
+                let posted = post_swapchain_sync(this.dark, force_recreate);
                 this.synthetic_size_pending = this.synthetic_size_pending.saturating_add(posted);
                 win.refresh();
                 cx.notify();
@@ -768,7 +782,7 @@ impl LinvernoApp {
         self.engine.set_stereo_active(
             !self.was_hidden
                 && self.page == Page::Analyzer
-                && (self.analyzer_view.shows_stereo() || self.view_anim_active),
+                && (self.analyzer_view.shows_stereo() || self.view_anim.is_active()),
         );
     }
 
@@ -786,15 +800,7 @@ impl LinvernoApp {
             AnalyzerViewMode::Spectrum => 1.0_f32,
         };
         self.analyzer_view = mode;
-        if (self.view_slide_pos - target_pos).abs() > 1e-4 {
-            self.view_anim_from = self.view_slide_pos;
-            self.view_anim_to = target_pos;
-            self.view_anim_elapsed = 0.0;
-            self.view_anim_active = true;
-        } else {
-            self.view_slide_pos = target_pos;
-            self.view_anim_active = false;
-        }
+        self.view_anim.animate_to(target_pos);
         if !mode.shows_stereo() {
             self.stereo_hover_pos = None;
         } else {

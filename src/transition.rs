@@ -13,6 +13,7 @@ pub struct ThemeTransition {
     pub origin: Point<Pixels>,
     pub progress: f32,
     pub duration_secs: f32,
+    dwm_synced: bool,
 }
 
 impl ThemeTransition {
@@ -24,6 +25,18 @@ impl ThemeTransition {
             origin,
             progress: 0.0,
             duration_secs: 0.44,
+            dwm_synced: false,
+        }
+    }
+
+    /// Returns `true` strictly once when the theme sweep crosses the midpoint (`progress >= 0.5`),
+    /// avoiding repeated Win32 `DwmSetWindowAttribute` + `EnumWindows` calls every animation frame.
+    pub fn take_midpoint_dwm_sync(&mut self) -> bool {
+        if !self.dwm_synced && self.progress >= 0.5 {
+            self.dwm_synced = true;
+            true
+        } else {
+            false
         }
     }
 

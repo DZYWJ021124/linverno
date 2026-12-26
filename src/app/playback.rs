@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use gpui_kit::*;
 
-use crate::audio::engine::slider_to_db;
 use crate::library::TrackEntry;
 use crate::tags::{TrackMeta, read_cover_art, read_cover_art_hires};
+use crate::ui::format_volume_db;
 
 use super::{CoverLightbox, LinvernoApp, Page, PlayOrder};
 
@@ -62,14 +62,61 @@ impl LinvernoApp {
     }
 
     pub(crate) fn volume_db_text(&self) -> String {
-        let db = slider_to_db(self.volume_pct);
-        if !db.is_finite() {
-            "-∞ dB".to_string()
-        } else if db.abs() < 0.05 {
-            "0.0 dB".to_string()
-        } else {
-            format!("{db:.1} dB")
+        format_volume_db(self.volume_pct)
+    }
+
+    pub(crate) fn adjust_volume_by_scroll(
+        &mut self,
+        ev: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.snap.is_bit_perfect {
+            return;
         }
+        let dy: f32 = ev.delta.pixel_delta(px(20.0)).y.into();
+        if dy.abs() < 0.1 {
+            return;
+        }
+        let step = if dy > 0.0 { 2.0_f32 } else { -2.0_f32 };
+        let next = (self.volume_pct + step).clamp(0.0, 100.0);
+        if (next - self.volume_pct).abs() > 0.01 {
+            self.set_volume_with_slider(next, window, cx);
+        }
+    }
+
+    pub(crate) fn effective_duration_secs(&self) -> f32 {
+        if self.snap.duration_secs > 0.0 {
+            self.snap.duration_secs
+        } else {
+            self.current_track()
+                .map(|t| t.meta.duration_secs)
+                .unwrap_or(0.0)
+        }
+    }
+
+    /// Seeks the active track and immediately synchronizes SMTC timeline & Taskbar progress.
+    pub(crate) fn seek_to(&mut self, secs: f64, cx: &mut Context<Self>) {
+        let dur = self.snap.duration_secs.max(0.0) as f64;
+        let target = secs.clamp(0.0, dur);
+        self.engine.seek(target);
+        self.snap.position_secs = target as f32;
+        self.preloaded_for_seq = None;
+        self.sync_smtc_timeline(true);
+        self.sync_taskbar_progress(true);
+        cx.notify();
+    }
+
+    #[inline]
+    pub(crate) fn wave_x_to_ratio(&self, mouse_x: Pixels) -> Option<f32> {
+        let b = self.wave_bounds.get()?;
+        let w: f32 = b.size.width.into();
+        if w <= 4.0 {
+            return None;
+        }
+        let ox: f32 = b.origin.x.into();
+        let mx: f32 = mouse_x.into();
+        Some(((mx - ox) / w).clamp(0.0, 1.0))
     }
 
     pub(crate) fn commit_waveform_scrub(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
@@ -78,41 +125,20 @@ impl LinvernoApp {
         }
         self.wave_scrubbing = false;
         let ratio = self
-            .wave_bounds
-            .get()
-            .and_then(|b| {
-                let w: f32 = b.size.width.into();
-                if w > 4.0 {
-                    let ox: f32 = b.origin.x.into();
-                    let mx: f32 = mouse_x.into();
-                    Some(((mx - ox) / w).clamp(0.0, 1.0))
-                } else {
-                    None
-                }
-            })
+            .wave_x_to_ratio(mouse_x)
             .or(self.wave_hover_ratio)
             .unwrap_or(0.0);
-        let target = self.snap.duration_secs.max(0.0) * ratio;
-        self.engine.seek(target as f64);
-        self.snap.position_secs = target;
-        self.preloaded_for_seq = None;
-        self.sync_smtc_timeline(true);
-        self.sync_taskbar_progress(true);
-        cx.notify();
+        let target = (self.snap.duration_secs.max(0.0) * ratio) as f64;
+        self.seek_to(target, cx);
     }
 
     pub(crate) fn update_waveform_scrub_hover(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
         if !self.wave_scrubbing {
             return;
         }
-        if let Some(b) = self.wave_bounds.get() {
-            let w: f32 = b.size.width.into();
-            if w > 4.0 {
-                let ox: f32 = b.origin.x.into();
-                let mx: f32 = mouse_x.into();
-                self.wave_hover_ratio = Some(((mx - ox) / w).clamp(0.0, 1.0));
-                cx.notify();
-            }
+        if let Some(r) = self.wave_x_to_ratio(mouse_x) {
+            self.wave_hover_ratio = Some(r);
+            cx.notify();
         }
     }
 
@@ -185,26 +211,23 @@ impl LinvernoApp {
         if self.page != Page::Library {
             self.switch_page(Page::Library, window, cx);
         }
-        let mut visible: Vec<usize> = self
-            .filtered_sorted_tracks()
-            .into_iter()
-            .map(|t| t.seq)
-            .collect();
-        let mut pos = visible.iter().position(|&s| s == cur_seq);
+        self.ensure_visible_cache();
+        let mut pos = self
+            .visible_entries_cache
+            .iter()
+            .position(|t| t.seq == cur_seq);
         if pos.is_none() && !self.search_query.is_empty() {
             // Current track is hidden by active search query: clear search to reveal it cleanly
             self.search_query.clear();
             self.search_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.mark_library_dirty();
-            visible = self
-                .filtered_sorted_tracks()
-                .into_iter()
-                .map(|t| t.seq)
-                .collect();
-            pos = visible.iter().position(|&s| s == cur_seq);
+            self.ensure_visible_cache();
+            pos = self
+                .visible_entries_cache
+                .iter()
+                .position(|t| t.seq == cur_seq);
         }
-        self.ensure_visible_cache();
         self.select_single(cur_seq);
         if let Some(idx) = pos {
             self.lib_scroll.scroll_to_item(idx, ScrollStrategy::Center);
@@ -371,9 +394,10 @@ impl LinvernoApp {
         {
             return Some(queued);
         }
+        self.ensure_visible_cache();
         let list: Vec<(usize, String)> = self
-            .filtered_sorted_tracks()
-            .into_iter()
+            .visible_entries_cache
+            .iter()
             .map(|t| (t.seq, t.meta.album.clone()))
             .collect();
         if list.is_empty() {
@@ -401,11 +425,8 @@ impl LinvernoApp {
         self.preloaded_for_seq = None;
         self.engine.clear_preload();
         if self.order == PlayOrder::Shuffle {
-            let visible: Vec<usize> = self
-                .filtered_sorted_tracks()
-                .into_iter()
-                .map(|t| t.seq)
-                .collect();
+            self.ensure_visible_cache();
+            let visible: Vec<usize> = self.visible_entries_cache.iter().map(|t| t.seq).collect();
             self.rebuild_shuffle_deck(&visible, self.current_seq, None);
         }
         self.persist_settings();
@@ -461,9 +482,10 @@ impl LinvernoApp {
                 }
             }
         }
+        self.ensure_visible_cache();
         let list: Vec<(usize, String)> = self
-            .filtered_sorted_tracks()
-            .into_iter()
+            .visible_entries_cache
+            .iter()
             .map(|t| (t.seq, t.meta.album.clone()))
             .collect();
         if list.is_empty() {
@@ -628,11 +650,8 @@ impl LinvernoApp {
 
     pub(crate) fn toggle_play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.current_seq.is_none() {
-            let visible: Vec<usize> = self
-                .filtered_sorted_tracks()
-                .into_iter()
-                .map(|t| t.seq)
-                .collect();
+            self.ensure_visible_cache();
+            let visible: Vec<usize> = self.visible_entries_cache.iter().map(|t| t.seq).collect();
             if visible.is_empty() {
                 return;
             }

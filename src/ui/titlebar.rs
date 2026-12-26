@@ -665,6 +665,8 @@ impl LinvernoApp {
                                                 t.norm_album_mode = false;
                                                 let (g, p) = t.current_track_rg();
                                                 t.engine.set_norm_gain(g, p, t.norm_on);
+                                                t.preloaded_for_seq = None;
+                                                t.engine.clear_preload();
                                                 t.persist_settings();
                                                 t.ensure_raf(win, cx);
                                                 cx.notify();
@@ -679,6 +681,8 @@ impl LinvernoApp {
                                                 t.norm_album_mode = true;
                                                 let (g, p) = t.current_track_rg();
                                                 t.engine.set_norm_gain(g, p, t.norm_on);
+                                                t.preloaded_for_seq = None;
+                                                t.engine.clear_preload();
                                                 t.persist_settings();
                                                 t.ensure_raf(win, cx);
                                                 cx.notify();

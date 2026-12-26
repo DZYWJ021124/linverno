@@ -131,14 +131,16 @@ impl LinvernoApp {
             outcome.state_changed = true;
         }
 
-        // Preload upcoming track ~3.5 seconds before EOF for sample-accurate gapless handoff
+        // Preload upcoming track up to 10 seconds before EOF (or halfway for short tracks) so both
+        // gapless audio handoff and background EBU R128 loudness pre-scanning complete BEFORE Track B starts.
         if self.snap.is_playing
             && !self.snap.is_bit_perfect
-            && self.snap.duration_secs > 4.0
+            && self.snap.duration_secs > 2.0
             && self.preloaded_for_seq != self.current_seq
         {
             let rem = self.snap.duration_secs - self.snap.position_secs;
-            if rem <= 3.5 && rem > 0.25 {
+            let lead = (self.snap.duration_secs * 0.5).clamp(1.5, 10.0);
+            if rem <= lead && rem > 0.25 {
                 self.preloaded_for_seq = self.current_seq;
                 if let Some(next_seq) = self.peek_next_seq_for_gapless() {
                     if let Some(next_tr) = self.tracks.iter().find(|t| t.seq == next_seq) {

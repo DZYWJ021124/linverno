@@ -6,6 +6,7 @@ use wasapi::{AudioClient, AudioRenderClient, Handle};
 use crate::audio::decoder::AudioSource;
 use crate::audio::dsd::{DsdWire, pack_dsd_silence};
 use crate::audio::fft::FftAnalyzer;
+use crate::audio::loudness::ProvisionalLoudnessGuard;
 use crate::audio::resampler::SincResampler;
 
 use super::wasapi_io::{DitherRng, downmix_to_stereo, pack_pcm_samples};
@@ -44,6 +45,8 @@ pub(super) struct ActiveStream {
     pub(super) downmix_scratch: Vec<f32>,
     pub(super) tmp_wire: Vec<u8>,
     pub(super) dither_rng: DitherRng,
+    /// Real-time 115 ms lookahead loudness guard active only while `NormSource::Scanning`.
+    pub(super) active_scan_guard: Option<ProvisionalLoudnessGuard>,
 }
 
 impl ActiveStream {
@@ -111,6 +114,7 @@ impl ActiveStream {
                 0
             }),
             dither_rng: DitherRng::new(),
+            active_scan_guard: None,
         }
     }
 
@@ -163,6 +167,19 @@ impl ActiveStream {
         }
     }
 
+    pub(super) fn arm_scan_guard(&mut self, active: bool) {
+        if active && self.dsd_wire.is_none() {
+            if self.active_scan_guard.is_none() {
+                self.active_scan_guard = Some(ProvisionalLoudnessGuard::new(
+                    self.out_rate,
+                    self.out_channels,
+                ));
+            }
+        } else {
+            self.active_scan_guard = None;
+        }
+    }
+
     pub(super) fn reset_resampler(&mut self) {
         if let Some(ref mut rs) = self.resampler {
             rs.reset();
@@ -170,6 +187,9 @@ impl ActiveStream {
         self.pcm_lookahead.clear();
         self.dsd_lookahead.clear();
         self.source_eof = false;
+        if let Some(ref mut g) = self.active_scan_guard {
+            g.reset_filters();
+        }
     }
 
     #[inline]
@@ -397,6 +417,7 @@ impl ActiveStream {
         cur_end_secs: &mut Option<f64>,
         cur_dur_secs: f64,
         exclusive: bool,
+        norm_on: bool,
         preloaded: &mut Option<PreloadedTrack>,
         pending_gapless: &mut Option<PendingGapless>,
         min_frames: usize,
@@ -411,6 +432,13 @@ impl ActiveStream {
                 let slice = &tmp_f32[..got * out_ch];
                 fft.push_interleaved(slice, out_ch);
                 self.pcm_lookahead.extend(slice.iter().copied());
+                if let Some(ref mut pg) = *pending_gapless {
+                    if let Some(ref mut guard) = pg.scan_guard {
+                        guard.process_interleaved(slice, got);
+                    }
+                } else if let Some(ref mut guard) = self.active_scan_guard {
+                    guard.process_interleaved(slice, got);
+                }
             }
             if hit_eof {
                 // Attempt sample-accurate gapless handoff into preloaded next track
@@ -430,6 +458,18 @@ impl ActiveStream {
                         if rate_changed {
                             self.resampler = None;
                         }
+                        let scan_guard = if norm_on
+                            && self.dsd_wire.is_none()
+                            && next.rg_gain_db.is_none()
+                            && next.scanned_lufs.is_none()
+                        {
+                            Some(ProvisionalLoudnessGuard::new(
+                                self.out_rate,
+                                self.out_channels,
+                            ))
+                        } else {
+                            None
+                        };
                         *pending_gapless = Some(PendingGapless {
                             boundary_frames,
                             prev_dur_secs: cur_dur_secs,
@@ -437,6 +477,8 @@ impl ActiveStream {
                             path: next.path,
                             rg_gain_db: next.rg_gain_db,
                             rg_peak: next.rg_peak,
+                            scanned_lufs: next.scanned_lufs,
+                            scan_guard,
                             start_secs: next.start_secs,
                             end_secs: next.end_secs,
                         });
@@ -504,6 +546,9 @@ impl ActiveStream {
         cur_end_secs: &mut Option<f64>,
         cur_dur_secs: f64,
         exclusive: bool,
+        norm_on: bool,
+        norm_target_lufs: f64,
+        snap_norm_immediate: bool,
         preloaded: &mut Option<PreloadedTrack>,
         pending_gapless: &mut Option<PendingGapless>,
         n_out_frames: usize,
@@ -611,6 +656,7 @@ impl ActiveStream {
             cur_end_secs,
             cur_dur_secs,
             exclusive,
+            norm_on,
             preload_slot,
             pending_gapless,
             need_pull + lookahead_target,
@@ -626,6 +672,32 @@ impl ActiveStream {
         if pop_frames < n_out_frames {
             out_f32[pop_frames * out_ch..].fill(0.0);
         }
+
+        // Compute effective normalization targets AFTER `top_up_pcm` (so 115 ms lookahead guards
+        // already reflect upcoming transients) and BEFORE decrementing `pg.boundary_frames` so
+        // the sample loop switches gain on the exact Track A -> Track B boundary sample!
+        let cur_norm_target = if norm_on && self.dsd_wire.is_none() {
+            if let Some(ref guard) = self.active_scan_guard {
+                norm_gain_target.min(guard.provisional_gain_lin(norm_target_lufs))
+            } else {
+                norm_gain_target
+            }
+        } else {
+            norm_gain_target
+        };
+
+        let boundary_norm = if !fading_out {
+            pending_gapless.as_ref().map(|pg| {
+                let next_lin = pg.effective_norm_gain_lin(
+                    norm_on,
+                    self.dsd_wire.is_some(),
+                    norm_target_lufs,
+                );
+                (pg.boundary_frames, next_lin)
+            })
+        } else {
+            None
+        };
 
         let mut gapless_crossed = false;
         if !fading_out {
@@ -644,59 +716,32 @@ impl ActiveStream {
 
         // Check whether integer TPDF dithering is needed BEFORE the gain loop:
         // bypassed cleanly when output is IEEE float OR 1:1 native-rate unity-gain bit-exact!
+        let next_norm_differs = boundary_norm.is_some_and(|(_, nt)| (nt - 1.0).abs() > 1e-6);
         let dither_needed = !self.out_float
             && (self.resampler.is_some()
                 || (*volume_cur - 1.0).abs() > 1e-6
                 || (volume_target - 1.0).abs() > 1e-6
                 || (*norm_gain_cur - 1.0).abs() > 1e-6
-                || (norm_gain_target - 1.0).abs() > 1e-6
+                || (cur_norm_target - 1.0).abs() > 1e-6
+                || next_norm_differs
                 || *fade_in_rem > 0
                 || fading_out);
 
-        // Apply smooth 6 ms slewed volume + 5 ms slewed loudness norm + anti-click fade-in/out
-        let vol_slew_step = 1.0 / ((self.out_rate as f32 * 0.006).max(1.0));
-        let norm_slew_step = 1.0 / ((self.out_rate as f32 * 0.005).max(1.0));
-        let mut out_clipped = false;
-        for f in 0..n_out_frames {
-            let vdiff = volume_target - *volume_cur;
-            if vdiff.abs() <= vol_slew_step {
-                *volume_cur = volume_target;
-            } else {
-                *volume_cur += vdiff.signum() * vol_slew_step;
-            }
-            let ndiff = norm_gain_target - *norm_gain_cur;
-            if ndiff.abs() <= norm_slew_step {
-                *norm_gain_cur = norm_gain_target;
-            } else {
-                *norm_gain_cur += ndiff.signum() * norm_slew_step;
-            }
-            let fade_in = if *fade_in_rem > 0 {
-                let g = 1.0 - (*fade_in_rem as f32 / 512.0);
-                *fade_in_rem -= 1;
-                g.clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let fade_out = if fading_out {
-                if *fade_out_rem > 0 {
-                    let g = (*fade_out_rem as f32 / fade_out_total as f32).clamp(0.0, 1.0);
-                    *fade_out_rem -= 1;
-                    g
-                } else {
-                    0.0
-                }
-            } else {
-                1.0
-            };
-            let g = *volume_cur * *norm_gain_cur * fade_in * fade_out;
-            for c in 0..out_ch {
-                let scaled = out_f32[f * out_ch + c] * g;
-                if !fading_out && scaled.abs() > 1.0001 {
-                    out_clipped = true;
-                }
-                out_f32[f * out_ch + c] = scaled.clamp(-1.0, 1.0);
-            }
-        }
+        let out_clipped = apply_pcm_gain_and_boundary(
+            out_f32,
+            n_out_frames,
+            out_ch,
+            self.out_rate,
+            volume_cur,
+            volume_target,
+            norm_gain_cur,
+            cur_norm_target,
+            boundary_norm,
+            snap_norm_immediate,
+            fade_in_rem,
+            fade_out_rem,
+            fade_out_total,
+        );
         if out_clipped {
             fft.mark_output_clip();
         }
@@ -733,6 +778,8 @@ impl ActiveStream {
         cur_end_secs: &mut Option<f64>,
         cur_dur_secs: f64,
         exclusive: bool,
+        norm_on: bool,
+        norm_target_lufs: f64,
         preloaded: &mut Option<PreloadedTrack>,
         pending_gapless: &mut Option<PendingGapless>,
         volume_cur: &mut f32,
@@ -743,7 +790,8 @@ impl ActiveStream {
         out_f32: &mut Vec<f32>,
         out_bytes: &mut Vec<u8>,
         fft: &mut FftAnalyzer,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        let mut gapless_crossed = false;
         if self.needs_prefill {
             if let Some(ref ev) = self.event {
                 let _ = ev.wait_for_event(0);
@@ -755,11 +803,14 @@ impl ActiveStream {
                 as usize;
             if avail > 0 {
                 let mut zero_fade_out = 0_usize;
-                self.fill_and_write(
+                let (_, _, crossed) = self.fill_and_write(
                     source,
                     cur_end_secs,
                     cur_dur_secs,
                     exclusive,
+                    norm_on,
+                    norm_target_lufs,
+                    true,
                     preloaded,
                     pending_gapless,
                     avail,
@@ -774,6 +825,7 @@ impl ActiveStream {
                     out_bytes,
                     fft,
                 )?;
+                gapless_crossed = crossed;
             }
         }
         self.audio_client
@@ -781,6 +833,114 @@ impl ActiveStream {
             .map_err(|e| format!("WASAPI start_stream: {e}"))?;
         self.needs_prefill = false;
         self.last_write_t = Some(Instant::now());
-        Ok(())
+        Ok(gapless_crossed)
     }
+}
+
+/// Applies smooth 6 ms slewed volume, sample-accurate gapless normalization gain switching,
+/// and anti-click fade-in/out onto `out_f32`.
+///
+/// When `boundary_norm = Some((rem_before, next_target))` is active:
+/// - If Track B requires **lower** gain (attenuating a louder track), ramps smoothly down over the
+///   final 3 ms of Track A so **sample 0 of Track B** lands strictly at `next_target` (zero blast).
+/// - If Track B requires **higher** gain (boosting a quieter track), holds Track A's gain until
+///   `f == rem_before` and slews smoothly up across Track B's start (zero clipping on Track A).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_pcm_gain_and_boundary(
+    out_f32: &mut [f32],
+    n_out_frames: usize,
+    out_ch: usize,
+    out_rate: u32,
+    volume_cur: &mut f32,
+    volume_target: f32,
+    norm_gain_cur: &mut f32,
+    cur_norm_target: f32,
+    boundary_norm: Option<(usize, f32)>,
+    snap_norm_immediate: bool,
+    fade_in_rem: &mut usize,
+    fade_out_rem: &mut usize,
+    fade_out_total: usize,
+) -> bool {
+    let fading_out = fade_out_total > 0;
+    let vol_slew_step = 1.0 / ((out_rate as f32 * 0.006).max(1.0));
+    let norm_slew_step = 1.0 / ((out_rate as f32 * 0.005).max(1.0));
+    let ramp_frames = ((out_rate as f32 * 0.003).round() as usize).max(1);
+
+    if snap_norm_immediate {
+        *norm_gain_cur = cur_norm_target;
+    }
+
+    let mut out_clipped = false;
+    for f in 0..n_out_frames {
+        let vdiff = volume_target - *volume_cur;
+        if vdiff.abs() <= vol_slew_step {
+            *volume_cur = volume_target;
+        } else {
+            *volume_cur += vdiff.signum() * vol_slew_step;
+        }
+
+        match boundary_norm {
+            Some((rem_before, next_target)) if !fading_out => {
+                if f < rem_before {
+                    let frames_left = rem_before - f;
+                    if next_target < *norm_gain_cur && frames_left <= ramp_frames {
+                        *norm_gain_cur += (next_target - *norm_gain_cur) / (frames_left as f32);
+                    } else {
+                        let ndiff = cur_norm_target - *norm_gain_cur;
+                        if ndiff.abs() <= norm_slew_step {
+                            *norm_gain_cur = cur_norm_target;
+                        } else {
+                            *norm_gain_cur += ndiff.signum() * norm_slew_step;
+                        }
+                    }
+                } else {
+                    if f == rem_before && next_target < *norm_gain_cur {
+                        *norm_gain_cur = next_target;
+                    }
+                    let ndiff = next_target - *norm_gain_cur;
+                    if ndiff.abs() <= norm_slew_step {
+                        *norm_gain_cur = next_target;
+                    } else {
+                        *norm_gain_cur += ndiff.signum() * norm_slew_step;
+                    }
+                }
+            }
+            _ => {
+                let ndiff = cur_norm_target - *norm_gain_cur;
+                if ndiff.abs() <= norm_slew_step {
+                    *norm_gain_cur = cur_norm_target;
+                } else {
+                    *norm_gain_cur += ndiff.signum() * norm_slew_step;
+                }
+            }
+        }
+
+        let fade_in = if *fade_in_rem > 0 {
+            let g = 1.0 - (*fade_in_rem as f32 / 512.0);
+            *fade_in_rem -= 1;
+            g.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let fade_out = if fading_out {
+            if *fade_out_rem > 0 {
+                let g = (*fade_out_rem as f32 / fade_out_total as f32).clamp(0.0, 1.0);
+                *fade_out_rem -= 1;
+                g
+            } else {
+                0.0
+            }
+        } else {
+            1.0
+        };
+        let g = *volume_cur * *norm_gain_cur * fade_in * fade_out;
+        for c in 0..out_ch {
+            let scaled = out_f32[f * out_ch + c] * g;
+            if !fading_out && scaled.abs() > 1.0001 {
+                out_clipped = true;
+            }
+            out_f32[f * out_ch + c] = scaled.clamp(-1.0, 1.0);
+        }
+    }
+    out_clipped
 }

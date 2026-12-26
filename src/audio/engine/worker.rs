@@ -10,10 +10,11 @@ use crate::audio::decoder::AudioSource;
 use crate::audio::dsd::DsdMode;
 use crate::audio::fft::FftAnalyzer;
 use crate::audio::loudness::{
-    self, DEFAULT_TARGET_LUFS, NormSource, normalize_gain_db, normalize_gain_db_from_tag,
+    self, DEFAULT_TARGET_LUFS, NormSource, ProvisionalLoudnessGuard, normalize_gain_db,
+    normalize_gain_db_from_tag,
 };
 
-use super::scan::{loudness_cache_key, spawn_waveform_scan};
+use super::scan::{loudness_cache_key, preload_scan_loudness, spawn_waveform_scan};
 use super::stream::ActiveStream;
 use super::wasapi_io::{MmcssGuard, enumerate_devices, should_write_after_wait};
 use super::{AudioDeviceInfo, AudioSnapshot, Cmd, PendingGapless, PreloadedTrack};
@@ -207,6 +208,9 @@ impl PlaybackWorker {
         if snap_immediate {
             self.norm_gain_cur = target_lin;
         }
+        if let Some(ref mut s) = self.stream {
+            s.arm_scan_guard(self.norm_source == NormSource::Scanning);
+        }
     }
 
     fn publish(&self, inc_ended: bool, gapless_seq_committed: Option<usize>) {
@@ -345,11 +349,13 @@ impl PlaybackWorker {
         };
         self.fade_in_rem = 512;
         s.arm_preamble();
-        s.prefill_and_start(
+        match s.prefill_and_start(
             src_ref,
             &mut self.cur_end_secs,
             seg_dur,
             self.exclusive,
+            self.norm_on,
+            self.norm_target_lufs,
             &mut self.preloaded,
             &mut self.pending_gapless,
             &mut self.volume_cur,
@@ -360,8 +366,54 @@ impl PlaybackWorker {
             &mut self.out_f32,
             &mut self.out_bytes,
             &mut self.fft,
-        )
-        .is_ok()
+        ) {
+            Ok(crossed) => {
+                if crossed {
+                    if let Some(pg) = self.pending_gapless.take() {
+                        let gseq = self.commit_gapless_handoff(pg);
+                        self.publish(false, Some(gseq));
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn commit_gapless_handoff(&mut self, pg: PendingGapless) -> usize {
+        self.current_path = Some(pg.path.clone());
+        self.cur_start_secs = pg.start_secs;
+        self.cur_end_secs = pg.end_secs;
+        self.cur_rg_gain = pg.rg_gain_db;
+        self.cur_rg_peak = pg.rg_peak;
+        self.cur_scanned_lufs = pg.scanned_lufs;
+        self.fft.reset_clip_counts();
+        // Gain has already transitioned sample-accurately inside `fill_and_write`;
+        // keep any subsequent refinement slewing smoothly.
+        self.refresh_norm(false);
+        if let Some(ref mut s) = self.stream {
+            if self.norm_source == NormSource::Scanning {
+                s.active_scan_guard = pg.scan_guard.or_else(|| {
+                    Some(ProvisionalLoudnessGuard::new(s.out_rate, s.out_channels))
+                });
+            } else {
+                s.active_scan_guard = None;
+            }
+        }
+        let need_lufs = !self.last_bit_perfect
+            && self.cur_rg_gain.is_none()
+            && self.cur_scanned_lufs.is_none();
+        spawn_waveform_scan(
+            pg.path,
+            self.cur_start_secs,
+            self.cur_end_secs,
+            self.shared.clone(),
+            self.scan_gen.clone(),
+            self.tx.clone(),
+            self.no_save,
+            need_lufs,
+        );
+        pg.track_seq
     }
 
     /// Completes an in-flight anti-click Pause/Stop fade-out cleanly, resetting the WASAPI buffer
@@ -500,6 +552,27 @@ impl PlaybackWorker {
                 self.cur_rg_gain = rg_gain_db;
                 self.cur_rg_peak = rg_peak;
                 self.refresh_norm(false);
+                if self.norm_on && !self.last_bit_perfect {
+                    if let (Some(pg), Some(s)) = (self.pending_gapless.as_mut(), self.stream.as_ref()) {
+                        if pg.rg_gain_db.is_none()
+                            && pg.scanned_lufs.is_none()
+                            && pg.scan_guard.is_none()
+                        {
+                            let mut guard =
+                                ProvisionalLoudnessGuard::new(s.out_rate, s.out_channels);
+                            let skip_samples = pg.boundary_frames.saturating_mul(s.out_channels);
+                            if s.pcm_lookahead.len() > skip_samples {
+                                let tail: Vec<f32> =
+                                    s.pcm_lookahead.iter().skip(skip_samples).copied().collect();
+                                let frames = tail.len() / s.out_channels.max(1);
+                                if frames > 0 {
+                                    guard.process_interleaved(&tail, frames);
+                                }
+                            }
+                            pg.scan_guard = Some(guard);
+                        }
+                    }
+                }
                 self.publish(false, None);
             }
             Cmd::LoudnessReady {
@@ -532,32 +605,63 @@ impl PlaybackWorker {
                 if !already {
                     // Open & seek next track off the real-time audio thread to avoid
                     // stalling a 10 ms Exclusive hardware period on slow disks / large files.
+                    // Also pre-resolve EBU R128 loudness (cache hit or background full scan)
+                    // BEFORE gapless handoff so uncached loud tracks never blast at 0.0 dB!
                     let my_gen = self.preload_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     let pg_flag = self.preload_gen.clone();
                     let tx_bg = self.tx.clone();
+                    let no_save = self.no_save;
+                    let should_prescan = self.norm_on && rg_gain_db.is_none();
                     thread::Builder::new()
                         .name("linverno-preload".into())
                         .spawn(move || {
                             if pg_flag.load(Ordering::Acquire) != my_gen {
                                 return;
                             }
-                            if let Ok(mut next_src) = AudioSource::open(&path) {
-                                if start_secs > 0.0 {
-                                    next_src.seek(start_secs);
-                                }
-                                if pg_flag.load(Ordering::Acquire) == my_gen {
-                                    let _ = tx_bg.send(Cmd::PreloadedReady(
-                                        my_gen,
-                                        Box::new(PreloadedTrack {
-                                            track_seq,
-                                            path,
-                                            source: next_src,
-                                            rg_gain_db,
-                                            rg_peak,
-                                            start_secs,
-                                            end_secs,
-                                        }),
-                                    ));
+                            let cache_key = loudness_cache_key(&path, start_secs, end_secs);
+                            let cached_lufs = if !no_save && rg_gain_db.is_none() {
+                                loudness::cache_get_key(&path, &cache_key.to_string_lossy())
+                            } else {
+                                None
+                            };
+                            let Ok(mut next_src) = AudioSource::open(&path) else {
+                                return;
+                            };
+                            if start_secs > 0.0 {
+                                next_src.seek(start_secs);
+                            }
+                            if pg_flag.load(Ordering::Acquire) != my_gen {
+                                return;
+                            }
+                            let scan_path = path.clone();
+                            let _ = tx_bg.send(Cmd::PreloadedReady(
+                                my_gen,
+                                Box::new(PreloadedTrack {
+                                    track_seq,
+                                    path,
+                                    source: next_src,
+                                    rg_gain_db,
+                                    rg_peak,
+                                    scanned_lufs: cached_lufs,
+                                    start_secs,
+                                    end_secs,
+                                }),
+                            ));
+                            if should_prescan && cached_lufs.is_none() {
+                                if let Some((lufs, peak_db)) = preload_scan_loudness(
+                                    &scan_path,
+                                    start_secs,
+                                    end_secs,
+                                    &pg_flag,
+                                    my_gen,
+                                    no_save,
+                                ) {
+                                    let _ = tx_bg.send(Cmd::PreloadedLoudnessReady {
+                                        req_gen: my_gen,
+                                        cache_key,
+                                        lufs,
+                                        peak_db,
+                                    });
                                 }
                             }
                         })
@@ -567,6 +671,36 @@ impl PlaybackWorker {
             Cmd::PreloadedReady(req_gen, track) => {
                 if self.preload_gen.load(Ordering::Acquire) == req_gen {
                     self.preloaded = Some(*track);
+                }
+            }
+            Cmd::PreloadedLoudnessReady {
+                req_gen,
+                cache_key,
+                lufs,
+                peak_db,
+            } => {
+                if self.preload_gen.load(Ordering::Acquire) == req_gen {
+                    if let Some(ref mut pre) = self.preloaded {
+                        if loudness_cache_key(&pre.path, pre.start_secs, pre.end_secs) == cache_key
+                        {
+                            pre.scanned_lufs = Some((lufs, peak_db));
+                        }
+                    }
+                }
+                if let Some(ref mut pg) = self.pending_gapless {
+                    if loudness_cache_key(&pg.path, pg.start_secs, pg.end_secs) == cache_key {
+                        pg.scanned_lufs = Some((lufs, peak_db));
+                        pg.scan_guard = None;
+                    }
+                }
+                let cur_key = self
+                    .current_path
+                    .as_ref()
+                    .map(|p| loudness_cache_key(p, self.cur_start_secs, self.cur_end_secs));
+                if cur_key.as_ref() == Some(&cache_key) && self.cur_scanned_lufs.is_none() {
+                    self.cur_scanned_lufs = Some((lufs, peak_db));
+                    self.refresh_norm(false);
+                    self.publish(false, None);
                 }
             }
             Cmd::ClearPreload => {
@@ -886,6 +1020,9 @@ impl PlaybackWorker {
                                 &mut self.cur_end_secs,
                                 seg_dur,
                                 self.exclusive,
+                                self.norm_on,
+                                self.norm_target_lufs,
+                                false,
                                 &mut self.preloaded,
                                 &mut self.pending_gapless,
                                 avail,
@@ -942,29 +1079,7 @@ impl PlaybackWorker {
         }
 
         if let Some(pg) = crossed_pg {
-            self.current_path = Some(pg.path.clone());
-            self.cur_start_secs = pg.start_secs;
-            self.cur_end_secs = pg.end_secs;
-            self.cur_rg_gain = pg.rg_gain_db;
-            self.cur_rg_peak = pg.rg_peak;
-            self.cur_scanned_lufs = None;
-            self.fft.reset_clip_counts();
-            // Slews smoothly over 5 ms (no jump click!)
-            self.refresh_norm(false);
-            let need_lufs = !self.last_bit_perfect
-                && self.cur_rg_gain.is_none()
-                && self.cur_scanned_lufs.is_none();
-            spawn_waveform_scan(
-                pg.path,
-                self.cur_start_secs,
-                self.cur_end_secs,
-                self.shared.clone(),
-                self.scan_gen.clone(),
-                self.tx.clone(),
-                self.no_save,
-                need_lufs,
-            );
-            gapless_committed = Some(pg.track_seq);
+            gapless_committed = Some(self.commit_gapless_handoff(pg));
         }
 
         if !lost

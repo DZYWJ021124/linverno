@@ -263,6 +263,156 @@ impl LoudnessMeter {
     }
 }
 
+/// Lightweight real-time K-weighted lookahead loudness guard used ONLY while `NormSource::Scanning`
+/// (before the full-track EBU R128 scan finishes) so loudly mastered uncached tracks (e.g. -3 LUFS)
+/// never blast at 0.0 dB at track start.
+///
+/// Fed from `pcm_lookahead` (~115 ms ahead of DAC output) in 50 ms sub-blocks / 100 ms sliding
+/// windows; tracks the loudest momentary window & sample peak seen so far and produces a
+/// monotonically non-increasing attenuation gain (`<= 0.0 dB`).
+pub struct ProvisionalLoudnessGuard {
+    ch: usize,
+    block_frames: usize,
+    min_partial_frames: usize,
+    pre: [f64; 5],
+    rlb: [f64; 5],
+    sh: Vec<Biquad>,
+    hp: Vec<Biquad>,
+    block_sum: Vec<f64>,
+    block_fill: usize,
+    prev_block_pow: Option<f64>,
+    max_lufs: f64,
+    peak_lin: f64,
+}
+
+impl ProvisionalLoudnessGuard {
+    pub fn new(sample_rate: u32, channels: usize) -> Self {
+        let sr = sample_rate.max(8_000);
+        let ch = channels.max(1);
+        let block_frames = (sr as usize / 20).max(1); // 50 ms sub-blocks
+        let min_partial_frames = (sr as usize / 50).max(1); // 20 ms partial evaluation
+        let pre = k_pre_coeffs(sr);
+        let rlb = k_rlb_coeffs(sr);
+        Self {
+            ch,
+            block_frames,
+            min_partial_frames,
+            pre,
+            rlb,
+            sh: (0..ch).map(|_| Biquad::from_coeffs(pre)).collect(),
+            hp: (0..ch).map(|_| Biquad::from_coeffs(rlb)).collect(),
+            block_sum: vec![0.0; ch],
+            block_fill: 0,
+            prev_block_pow: None,
+            max_lufs: -120.0,
+            peak_lin: 0.0,
+        }
+    }
+
+    /// Resets filter memory & partial block on mid-scan seek while keeping peak/max loudness floor.
+    pub fn reset_filters(&mut self) {
+        for c in 0..self.ch {
+            self.sh[c] = Biquad::from_coeffs(self.pre);
+            self.hp[c] = Biquad::from_coeffs(self.rlb);
+            self.block_sum[c] = 0.0;
+        }
+        self.block_fill = 0;
+        self.prev_block_pow = None;
+    }
+
+    pub fn process_interleaved(&mut self, samples: &[f32], frames: usize) {
+        let ch = self.ch;
+        for f in 0..frames {
+            let base = f * ch;
+            for c in 0..ch {
+                let x = samples[base + c] as f64;
+                let a = x.abs();
+                if a > self.peak_lin {
+                    self.peak_lin = a;
+                }
+                let y = self.hp[c].step(self.sh[c].step(x));
+                self.block_sum[c] += y * y;
+            }
+            self.block_fill += 1;
+            if self.block_fill >= self.block_frames {
+                self.close_block();
+            }
+        }
+    }
+
+    fn close_block(&mut self) {
+        let mut pow = 0.0_f64;
+        let denom = self.block_fill.max(1) as f64;
+        for c in 0..self.ch {
+            pow += self.block_sum[c] / denom;
+            self.block_sum[c] = 0.0;
+        }
+        self.block_fill = 0;
+        // 100 ms sliding average on continuous audio, or instant 50 ms block when emerging from silence
+        let win_pow = match self.prev_block_pow {
+            Some(prev) if prev > pow * 0.25 => (prev + pow) * 0.5,
+            _ => pow,
+        };
+        let lufs = LoudnessMeter::pow_to_loudness(win_pow);
+        if lufs.is_finite() && lufs > self.max_lufs {
+            self.max_lufs = lufs;
+        }
+        self.prev_block_pow = Some(pow);
+    }
+
+    pub fn effective_lufs(&self) -> f64 {
+        let mut lufs = self.max_lufs;
+        if self.block_fill >= self.min_partial_frames {
+            let mut pow = 0.0_f64;
+            let denom = self.block_fill as f64;
+            for c in 0..self.ch {
+                pow += self.block_sum[c] / denom;
+            }
+            let partial_lufs = LoudnessMeter::pow_to_loudness(pow);
+            if partial_lufs.is_finite() && partial_lufs > lufs {
+                lufs = partial_lufs;
+            }
+        }
+        lufs
+    }
+
+    /// Returns a conservative provisional attenuation in dB (`<= 0.0 dB`) against `target_lufs`.
+    /// Never boosts while scanning; also clamps peaks exceeding 0 dBFS (e.g. hot MP3 decodes).
+    pub fn provisional_gain_db(&self, target_lufs: f64) -> f32 {
+        let peak_db = if self.peak_lin > 0.0 {
+            Some(20.0 * self.peak_lin.log10())
+        } else {
+            None
+        };
+        let lufs = self.effective_lufs();
+        let mut g = if lufs.is_finite() && lufs > target_lufs {
+            normalize_gain_db(lufs, peak_db, target_lufs).min(0.0)
+        } else {
+            0.0
+        };
+        if let Some(pk) = peak_db {
+            if pk.is_finite() && pk > 0.0 {
+                let max_g = (-pk - 0.1) as f32;
+                if g > max_g {
+                    g = max_g;
+                }
+            }
+        }
+        g.clamp(-18.0, 0.0)
+    }
+
+    /// Linear gain multiplier (`<= 1.0`) corresponding to `provisional_gain_db`.
+    #[inline]
+    pub fn provisional_gain_lin(&self, target_lufs: f64) -> f32 {
+        let db = self.provisional_gain_db(target_lufs);
+        if db >= -0.001 {
+            1.0
+        } else {
+            10.0_f32.powf(db / 20.0).clamp(0.05, 1.0)
+        }
+    }
+}
+
 /// Computes peak-clamped normalization gain in dB (`target_lufs - lufs`), leaving 0.1 dB
 /// headroom below 0 dBFS to guarantee zero clipping.
 pub fn normalize_gain_db(lufs: f64, peak_db: Option<f64>, target_lufs: f64) -> f32 {
@@ -309,6 +459,7 @@ struct CacheState {
 }
 
 static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
+static CACHE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn cache_lock() -> &'static Mutex<CacheState> {
     CACHE.get_or_init(|| {
@@ -399,8 +550,20 @@ pub fn cache_put_key(backing_path: &Path, cache_key: &str, lufs: f64, peak_db: f
             },
         );
         prune_loudness_cache(&mut g.map, MAX_LOUDNESS_CACHE_ENTRIES);
-        let p = cache_file_path();
-        if let Ok(json) = serde_json::to_string(&g.map) {
+    } else {
+        return;
+    }
+
+    // Serialize & persist outside the main `CACHE` lock so real-time audio/preload cache
+    // lookups never stall on disk I/O or Windows Defender rename retries.
+    let wlock = CACHE_WRITE_LOCK.get_or_init(|| Mutex::new(()));
+    if let Ok(_wg) = wlock.lock() {
+        let json_opt = cache_lock()
+            .lock()
+            .ok()
+            .and_then(|g| serde_json::to_string(&g.map).ok());
+        if let Some(json) = json_opt {
+            let p = cache_file_path();
             let _ = atomic_write(&p, json.as_bytes());
         }
     }
@@ -458,5 +621,69 @@ mod tests {
         let k_t2 = cache_key_for(p, 185.25, Some(412.0));
         assert_ne!(k_full, k_t1);
         assert_ne!(k_t1, k_t2);
+    }
+
+    #[test]
+    fn provisional_loudness_guard_attenuates_hot_tracks_from_lookahead_and_leaves_quiet_untouched() {
+        let sr = 48_000_u32;
+        let lookahead_frames = (sr as f64 * 0.115) as usize; // 115 ms
+
+        // 1. Hot mastered track (~-3 dBFS stereo 1 kHz sine -> ~-3 LUFS): must attenuate ~-15 dB immediately
+        let mut guard_hot = ProvisionalLoudnessGuard::new(sr, 2);
+        let amp_hot = 0.707_f32; // -3 dBFS peak
+        let mut buf_hot = Vec::with_capacity(lookahead_frames * 2);
+        for n in 0..lookahead_frames {
+            let s = amp_hot * (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / sr as f32).sin();
+            buf_hot.push(s);
+            buf_hot.push(s);
+        }
+        guard_hot.process_interleaved(&buf_hot, lookahead_frames);
+        let db_hot = guard_hot.provisional_gain_db(DEFAULT_TARGET_LUFS);
+        assert!(
+            db_hot < -13.0 && db_hot > -16.5,
+            "hot track 115 ms lookahead should attenuate ~-15 dB, got {db_hot:.2} dB"
+        );
+
+        // 2. Track with 50 ms silence followed by 65 ms loud drop: silence must NOT dilute drop protection
+        let mut guard_drop = ProvisionalLoudnessGuard::new(sr, 2);
+        let sil_frames = (sr as usize) / 20; // 50 ms silence
+        let drop_frames = lookahead_frames - sil_frames;
+        let mut buf_drop = vec![0.0_f32; sil_frames * 2];
+        for n in 0..drop_frames {
+            let s = amp_hot * (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / sr as f32).sin();
+            buf_drop.push(s);
+            buf_drop.push(s);
+        }
+        guard_drop.process_interleaved(&buf_drop, lookahead_frames);
+        let db_drop = guard_drop.provisional_gain_db(DEFAULT_TARGET_LUFS);
+        assert!(
+            db_drop < -13.0,
+            "silence-then-drop 115 ms lookahead must still attenuate ~-15 dB, got {db_drop:.2} dB"
+        );
+
+        // 3. Quiet classical track (~-22 LUFS): must NOT boost or attenuate during scanning (0.0 dB)
+        let mut guard_quiet = ProvisionalLoudnessGuard::new(sr, 2);
+        let amp_quiet = 0.08_f32;
+        let mut buf_quiet = Vec::with_capacity(lookahead_frames * 2);
+        for n in 0..lookahead_frames {
+            let s = amp_quiet * (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / sr as f32).sin();
+            buf_quiet.push(s);
+            buf_quiet.push(s);
+        }
+        guard_quiet.process_interleaved(&buf_quiet, lookahead_frames);
+        assert!(
+            guard_quiet.provisional_gain_db(DEFAULT_TARGET_LUFS).abs() < 0.01,
+            "quiet track should stay at 0.0 dB while scanning"
+        );
+        assert!((guard_quiet.provisional_gain_lin(DEFAULT_TARGET_LUFS) - 1.0).abs() < 1e-6);
+
+        // 4. Monotonic latch: subsequent silence after loud start never releases attenuation prematurely
+        let zeros = vec![0.0_f32; lookahead_frames * 2];
+        guard_hot.process_interleaved(&zeros, lookahead_frames);
+        let db_after_sil = guard_hot.provisional_gain_db(DEFAULT_TARGET_LUFS);
+        assert!(
+            (db_after_sil - db_hot).abs() < 0.01,
+            "provisional attenuation must stay latched while scanning"
+        );
     }
 }

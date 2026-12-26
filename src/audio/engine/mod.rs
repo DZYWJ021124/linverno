@@ -11,7 +11,7 @@ use std::thread;
 
 use crate::audio::decoder::AudioSource;
 use crate::audio::dsd::DsdMode;
-use crate::audio::loudness::NormSource;
+use crate::audio::loudness::{NormSource, ProvisionalLoudnessGuard};
 use crate::spectrum::BAND_N;
 use crate::waveform::WaveformData;
 
@@ -130,6 +130,12 @@ pub(super) enum Cmd {
         end_secs: Option<f64>,
     },
     PreloadedReady(u64, Box<PreloadedTrack>),
+    PreloadedLoudnessReady {
+        req_gen: u64,
+        cache_key: PathBuf,
+        lufs: f64,
+        peak_db: f64,
+    },
     ClearPreload,
     Play(u64),
     Pause(u64),
@@ -163,6 +169,7 @@ pub(super) struct PreloadedTrack {
     pub(super) source: AudioSource,
     pub(super) rg_gain_db: Option<f32>,
     pub(super) rg_peak: Option<f32>,
+    pub(super) scanned_lufs: Option<(f64, f64)>,
     pub(super) start_secs: f64,
     pub(super) end_secs: Option<f64>,
 }
@@ -175,8 +182,42 @@ pub(super) struct PendingGapless {
     pub(super) path: PathBuf,
     pub(super) rg_gain_db: Option<f32>,
     pub(super) rg_peak: Option<f32>,
+    pub(super) scanned_lufs: Option<(f64, f64)>,
+    pub(super) scan_guard: Option<ProvisionalLoudnessGuard>,
     pub(super) start_secs: f64,
     pub(super) end_secs: Option<f64>,
+}
+
+impl PendingGapless {
+    /// Computes Track B's target linear normalization gain dynamically from current settings,
+    /// falling back to Track B's 115 ms lookahead `ProvisionalLoudnessGuard` if the full EBU R128
+    /// scan has not completed yet.
+    pub(super) fn effective_norm_gain_lin(
+        &self,
+        norm_on: bool,
+        is_bit_perfect: bool,
+        target_lufs: f64,
+    ) -> f32 {
+        if !norm_on || is_bit_perfect {
+            return 1.0;
+        }
+        if let Some(rg) = self.rg_gain_db {
+            let db = crate::audio::loudness::normalize_gain_db_from_tag(
+                rg,
+                self.rg_peak,
+                target_lufs,
+            );
+            return 10.0_f32.powf(db / 20.0).clamp(0.05, 4.0);
+        }
+        if let Some((lufs, pk)) = self.scanned_lufs {
+            let db = crate::audio::loudness::normalize_gain_db(lufs, Some(pk), target_lufs);
+            return 10.0_f32.powf(db / 20.0).clamp(0.05, 4.0);
+        }
+        if let Some(ref guard) = self.scan_guard {
+            return guard.provisional_gain_lin(target_lufs);
+        }
+        1.0
+    }
 }
 
 /// Converts 0..100 slider value to perceptual linear gain (0 -> silence, 100 -> 1.0).
@@ -429,7 +470,8 @@ mod tests {
 
     use wasapi::{DeviceEnumerator, Direction, initialize_mta};
 
-    use super::stream::ActiveStream;
+    use super::scan::preload_scan_loudness;
+    use super::stream::{ActiveStream, apply_pcm_gain_and_boundary};
     use super::wasapi_io::{
         DitherRng, GUID_DSD_U16_LE, GUID_DSD_U32_LE, build_native_dsd_waveformat,
         downmix_to_stereo, exclusive_rate_candidates, pack_pcm_samples, should_write_after_wait,
@@ -554,6 +596,239 @@ mod tests {
         let r96 = exclusive_rate_candidates(96_000);
         assert_eq!(r96[0], 96_000);
         assert_eq!(r96.iter().filter(|&&r| r == 96_000).count(), 1);
+    }
+
+    #[test]
+    fn gapless_boundary_attenuates_before_track_b_sample_zero_in_shared_buffer() {
+        let sr = 48_000_u32;
+        let n_frames = 1440_usize; // 30 ms WASAPI Shared buffer
+        let boundary = 300_usize; // Track A ends at frame 300, Track B (full-scale -3 LUFS) starts at 300
+        let track_a_gain = 1.175_f32; // +1.4 dB (e.g. quiet orchestral track)
+        let track_b_gain = 0.177_f32; // -15.0 dB (e.g. -3 LUFS hardcore track normalized to -18 LUFS)
+
+        // Track A frames = 0.5, Track B frames = 1.0 (0 dBFS)
+        let mut buf = vec![0.0_f32; n_frames * 2];
+        for f in 0..n_frames {
+            let s = if f < boundary { 0.5 } else { 1.0 };
+            buf[f * 2] = s;
+            buf[f * 2 + 1] = s;
+        }
+
+        let mut vol_cur = 1.0_f32;
+        let mut norm_cur = track_a_gain;
+        let mut fade_in = 0_usize;
+        let mut fade_out = 0_usize;
+
+        let clipped = apply_pcm_gain_and_boundary(
+            &mut buf,
+            n_frames,
+            2,
+            sr,
+            &mut vol_cur,
+            1.0,
+            &mut norm_cur,
+            track_a_gain,
+            Some((boundary, track_b_gain)),
+            false,
+            &mut fade_in,
+            &mut fade_out,
+            0,
+        );
+        assert!(!clipped, "Track B sample 0 must NEVER clip or blast at Track A's gain");
+
+        // Early Track A stays at Track A's gain
+        assert!((buf[0] - 0.5 * track_a_gain).abs() < 1e-4);
+
+        // Pre-boundary 3 ms ramp (144 frames: 156..300) descends monotonically with no sharp step
+        let mut prev_gain = track_a_gain;
+        for f in 156..boundary {
+            let g = buf[f * 2] / 0.5;
+            assert!(g <= prev_gain + 1e-5, "ramp must be monotonically non-increasing at frame {f}");
+            assert!((prev_gain - g) < 0.02, "step too large at frame {f}: {prev_gain} -> {g}");
+            prev_gain = g;
+        }
+
+        // Track B sample 0 AND every subsequent Track B frame are strictly at Track B's -15 dB gain
+        for f in boundary..n_frames {
+            let out_s = buf[f * 2];
+            assert!(
+                (out_s - track_b_gain).abs() < 1e-4,
+                "Track B frame {} expected {:.4}, got {:.4}",
+                f - boundary,
+                track_b_gain,
+                out_s
+            );
+        }
+        assert!((norm_cur - track_b_gain).abs() < 1e-5);
+    }
+
+    #[test]
+    fn gapless_boundary_cross_buffer_split_and_zero_boundary_never_blast() {
+        let sr = 48_000_u32;
+        let track_a_gain = 1.0_f32;
+        let track_b_gain = 0.2_f32;
+
+        // 1. Pre-boundary 3 ms (144 frames) ramp split across two 100-frame buffers (boundary at 144)
+        let mut buf1 = vec![1.0_f32; 100 * 2];
+        let mut buf2 = vec![1.0_f32; 100 * 2];
+        let mut vol = 1.0_f32;
+        let mut norm = track_a_gain;
+        let mut fi = 0;
+        let mut fo = 0;
+
+        apply_pcm_gain_and_boundary(
+            &mut buf1,
+            100,
+            2,
+            sr,
+            &mut vol,
+            1.0,
+            &mut norm,
+            track_a_gain,
+            Some((144, track_b_gain)),
+            false,
+            &mut fi,
+            &mut fo,
+            0,
+        );
+        // After 100 of 144 ramp frames, norm should be ~1.0 - (100/144)*0.8 = 0.4444
+        assert!((norm - 0.4444).abs() < 0.01, "mid-ramp norm = {norm:.4}");
+
+        let clipped2 = apply_pcm_gain_and_boundary(
+            &mut buf2,
+            100,
+            2,
+            sr,
+            &mut vol,
+            1.0,
+            &mut norm,
+            track_a_gain,
+            Some((44, track_b_gain)),
+            false,
+            &mut fi,
+            &mut fo,
+            0,
+        );
+        assert!(!clipped2);
+        // Frame 44 in buf2 is Track B sample 0 -> must be exact 0.2
+        assert!((buf2[44 * 2] - track_b_gain).abs() < 1e-4);
+        assert!((buf2[99 * 2] - track_b_gain).abs() < 1e-4);
+
+        // 2. Zero Track A frames left (`boundary == 0`): must clamp immediately on frame 0
+        let mut buf0 = vec![1.0_f32; 64 * 2];
+        let mut norm0 = 1.2_f32;
+        let clipped0 = apply_pcm_gain_and_boundary(
+            &mut buf0,
+            64,
+            2,
+            sr,
+            &mut vol,
+            1.0,
+            &mut norm0,
+            1.2,
+            Some((0, 0.18)),
+            false,
+            &mut fi,
+            &mut fo,
+            0,
+        );
+        assert!(!clipped0);
+        assert!((buf0[0] - 0.18).abs() < 1e-4, "frame 0 got {}", buf0[0]);
+    }
+
+    #[test]
+    fn gapless_boundary_boost_protects_track_a_tail_and_slews_up_on_track_b() {
+        let sr = 48_000_u32;
+        let boundary = 200_usize;
+        let n_frames = 600_usize;
+        let mut buf = vec![1.0_f32; n_frames * 2];
+        let mut vol = 1.0_f32;
+        let mut norm = 0.2_f32;
+        let mut fi = 0;
+        let mut fo = 0;
+
+        apply_pcm_gain_and_boundary(
+            &mut buf,
+            n_frames,
+            2,
+            sr,
+            &mut vol,
+            1.0,
+            &mut norm,
+            0.2,
+            Some((boundary, 1.0)),
+            false,
+            &mut fi,
+            &mut fo,
+            0,
+        );
+
+        // Every Track A frame stays strictly at 0.2 (no boost before boundary!)
+        for f in 0..boundary {
+            assert!((buf[f * 2] - 0.2).abs() < 1e-5, "Track A frame {f} altered: {}", buf[f * 2]);
+        }
+        // Track B starts smoothly near 0.2 and reaches 1.0 within ~5 ms (240 frames)
+        assert!(buf[boundary * 2] < 0.22);
+        assert!((buf[(boundary + 250) * 2] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn preload_scan_loudness_measures_accurate_lufs_and_honors_cancellation() {
+        use std::fs::File;
+        use std::io::Write;
+
+        let sr = 48_000_u32;
+        let frames = sr as usize; // 1.0 s
+        let wav_path = std::env::temp_dir().join(format!(
+            "linverno_preload_lufs_{}.wav",
+            std::process::id()
+        ));
+
+        // Write 1 s stereo 1 kHz sine at -6 dBFS peak (amp = 0.5 -> ~-6.0 LUFS)
+        {
+            let data_bytes = (frames * 4) as u32;
+            let riff_size = 36 + data_bytes;
+            let mut f = File::create(&wav_path).unwrap();
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&riff_size.to_le_bytes()).unwrap();
+            f.write_all(b"WAVEfmt ").unwrap();
+            f.write_all(&16_u32.to_le_bytes()).unwrap();
+            f.write_all(&1_u16.to_le_bytes()).unwrap();
+            f.write_all(&2_u16.to_le_bytes()).unwrap();
+            f.write_all(&sr.to_le_bytes()).unwrap();
+            f.write_all(&(sr * 4).to_le_bytes()).unwrap();
+            f.write_all(&4_u16.to_le_bytes()).unwrap();
+            f.write_all(&16_u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_bytes.to_le_bytes()).unwrap();
+            let mut raw = Vec::with_capacity(data_bytes as usize);
+            for n in 0..frames {
+                let s = 0.5_f32
+                    * (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / sr as f32).sin();
+                let v = (s * 32_767.0).round() as i16;
+                raw.extend_from_slice(&v.to_le_bytes());
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            f.write_all(&raw).unwrap();
+        }
+
+        let cancel = AtomicU64::new(7);
+        // Cancelled before start -> None
+        assert!(preload_scan_loudness(&wav_path, 0.0, None, &cancel, 6, true).is_none());
+
+        // Active gen -> measures ~-6 LUFS and ~-6 dBFS peak
+        let (lufs, pk) = preload_scan_loudness(&wav_path, 0.0, None, &cancel, 7, true)
+            .expect("preload scan should succeed");
+        let _ = std::fs::remove_file(&wav_path);
+
+        assert!(
+            (lufs - (-6.0)).abs() < 0.8,
+            "expected ~-6.0 LUFS, got {lufs:.2}"
+        );
+        assert!(
+            (pk - (-6.02)).abs() < 0.15,
+            "expected ~-6.02 dBFS peak, got {pk:.2}"
+        );
     }
 
     #[test]

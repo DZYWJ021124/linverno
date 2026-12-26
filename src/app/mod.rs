@@ -312,11 +312,15 @@ impl LinvernoApp {
                 this.engine.set_stereo_active(false);
             }
             WindowVisibility::Visible => {
+                let was_hidden = this.was_hidden;
+                this.was_hidden = false;
                 this.engine.set_fft_active(true);
                 this.sync_stereo_active();
-                let was_hidden = this.was_hidden;
                 if was_hidden {
-                    this.was_hidden = false;
+                    this.spectrum.settled = false;
+                    if this.analyzer_view.shows_stereo() {
+                        this.stereo.settled = false;
+                    }
                     this.schedule_swapchain_resync(40, true, win, cx);
                 }
                 let _ = this.sync_playback_state(win, cx);
@@ -335,8 +339,20 @@ impl LinvernoApp {
             this.schedule_swapchain_resync(50, true, win, cx);
         });
 
-        let sub_activation = cx.observe_window_activation(window, |this, win, _cx| {
+        let sub_activation = cx.observe_window_activation(window, |this, win, cx| {
             if win.is_window_active() {
+                if this.was_hidden {
+                    this.was_hidden = false;
+                    this.engine.set_fft_active(true);
+                    this.sync_stereo_active();
+                    this.spectrum.settled = false;
+                    if this.analyzer_view.shows_stereo() {
+                        this.stereo.settled = false;
+                    }
+                    this.ensure_raf(win, cx);
+                } else {
+                    this.sync_stereo_active();
+                }
                 let posted = capture::post_swapchain_sync(this.dark, false);
                 this.synthetic_size_pending = this.synthetic_size_pending.saturating_add(posted);
             }

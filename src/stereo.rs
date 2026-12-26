@@ -1212,9 +1212,9 @@ pub fn render_stereo_canvas(
                     pal.line.alpha(lerp_f32(0.65, 0.55, d)),
                 ));
 
-                let tight = h < 255.0;
-                let sec_gap = if tight { 13.0 } else { 19.0 };
-                let mut y = oy + if tight { 6.0 } else { 12.0 };
+                let tight = h < 270.0;
+                let sec_gap = if tight { 10.0 } else { 15.0 };
+                let mut y = oy + if tight { 6.0 } else { 10.0 };
 
                 // Section 1: PHASE CORRELATION (-1 .. 0 .. +1)
                 let corr_val = state.correlation;
@@ -1224,11 +1224,11 @@ pub fn render_stereo_canvas(
                 paint_text_right(window, cx, &font_bold, 10.5, corr_col, &corr_str, sx + sw, y - 0.5);
                 y += 15.0;
                 paint_bipolar_bar(window, sx, y, sw, 9.0, corr_val, sig_active, corr_col, pal);
-                y += 11.0;
+                y += 12.0;
                 paint_text(window, cx, &font, 8.5, pal.danger.alpha(0.75), "-1", sx, y, false);
                 paint_text(window, cx, &font, 8.5, pal.muted, "0", sx + sw * 0.5, y, true);
                 paint_text_right(window, cx, &font, 8.5, pal.accent.alpha(0.85), "+1", sx + sw, y);
-                y += sec_gap;
+                y += 11.0 + sec_gap;
 
                 // Section 2: L / R BALANCE
                 let bal_str = if sig_active { format_balance_label(state.balance) } else { "—".to_string() };
@@ -1236,11 +1236,11 @@ pub fn render_stereo_canvas(
                 paint_text_right(window, cx, &font_bold, 10.0, pal.accent, &bal_str, sx + sw, y - 0.5);
                 y += 15.0;
                 paint_bipolar_bar(window, sx, y, sw, 8.0, state.balance, sig_active, pal.accent, pal);
-                y += 10.0;
+                y += 11.0;
                 paint_text(window, cx, &font, 8.5, pal.muted, "L", sx, y, false);
                 paint_text(window, cx, &font, 8.5, pal.muted, "C", sx + sw * 0.5, y, true);
                 paint_text_right(window, cx, &font, 8.5, pal.muted, "R", sx + sw, y);
-                y += sec_gap;
+                y += 11.0 + sec_gap;
 
                 // Section 3: STEREO WIDTH & M/S ENERGY
                 let wid_pct = (state.width * 100.0).round() as i32;
@@ -1276,29 +1276,32 @@ pub fn render_stereo_canvas(
                 );
                 y += if tight { 14.0 } else { 16.0 };
 
-                // Mid vs Side dB bars
+                // Mid vs Side dB bars (flush right-aligned to `sx + sw`)
                 let m_db = 20.0 * (state.rms_m + 1e-9).log10();
                 let s_db = 20.0 * (state.rms_s + 1e-9).log10();
                 let m_frac = if sig_active { ((m_db + 54.0) / 54.0).clamp(0.0, 1.0) } else { 0.0 };
                 let s_frac = if sig_active { ((s_db + 54.0) / 54.0).clamp(0.0, 1.0) } else { 0.0 };
-                let ms_bar_w = (sw - 32.0).max(40.0);
+                let ms_bar_w = (sw - 30.0).max(40.0);
 
                 paint_text(window, cx, &font_bold, 9.0, pal.muted, "MID", sx, y, false);
-                paint_unipolar_bar(window, sx + 30.0, y + 1.5, ms_bar_w, 7.0, m_frac, pal.accent_dim, pal.accent, pal);
-                y += 13.0;
+                paint_unipolar_bar(window, sx + 30.0, y + 2.0, ms_bar_w, 7.0, m_frac, pal.accent_dim, pal.accent, pal);
+                y += if tight { 14.0 } else { 15.0 };
                 paint_text(window, cx, &font_bold, 9.0, pal.muted, "SIDE", sx, y, false);
-                paint_unipolar_bar(window, sx + 30.0, y + 1.5, ms_bar_w, 7.0, s_frac, pal.amber.alpha(0.65), pal.amber, pal);
-                y += sec_gap;
+                paint_unipolar_bar(window, sx + 30.0, y + 2.0, ms_bar_w, 7.0, s_frac, pal.amber.alpha(0.65), pal.amber, pal);
+                // Advance past full SIDE text height (12px) + clean breathing room before divider
+                y += 12.0 + if tight { 7.0 } else { 10.0 };
 
                 // Section 4: 3-BAND PHASE COHERENCE & LEGEND (only if vertical height permits)
-                let band_row_h = if tight { 13.0 } else { 15.0 };
-                if y + 14.0 + band_row_h * 3.0 <= oy + h + 2.0 {
+                let band_row_h = if tight { 13.5 } else { 15.5 };
+                let div_pad_below = if tight { 7.0 } else { 9.0 };
+                if y + 1.0 + div_pad_below + 14.0 + band_row_h * 3.0 <= oy + h + 2.0 {
                     window.paint_quad(fill(
-                        Bounds::new(point(px(sx), px(y - 5.0)), size(px(sw), px(1.0))),
-                        pal.line.alpha(0.5),
+                        Bounds::new(point(px(sx), px(y)), size(px(sw), px(1.0))),
+                        pal.line.alpha(0.55),
                     ));
+                    y += 1.0 + div_pad_below;
                     paint_text(window, cx, &font_bold, 9.0, pal.muted, "BAND PHASE", sx, y, false);
-                    y += 14.0;
+                    y += 15.0;
 
                     for (lbl, band_col, cval) in [
                         ("LOW   20–250 Hz", low_col, state.corr_low),

@@ -36,6 +36,7 @@ impl LinvernoApp {
         self.theme_anim.is_some()
             || self.tab_anim.is_active()
             || self.view_anim.is_active()
+            || self.split_style_anim.is_active()
             || self.snap.applied_gen < self.engine.pending_gen()
             || self.snap.is_playing
             || self.snap.rms > 1e-6
@@ -209,7 +210,7 @@ impl LinvernoApp {
                 self.snap.is_playing,
                 has_content,
                 &self.snap.bands_db,
-                &self.snap.bands_hi_db,
+                &self.snap.hires_db,
                 self.snap.fft_sample_rate,
                 self.snap.rms,
                 self.snap.rms_l,
@@ -261,10 +262,11 @@ impl LinvernoApp {
 
         let (tab_stepped, _) = self.tab_anim.step(dt);
         let (view_stepped, view_finished) = self.view_anim.step(dt);
+        let (style_stepped, _) = self.split_style_anim.step(dt);
         if view_finished {
             self.sync_stereo_active();
         }
-        let tab_anim_stepped = tab_stepped || view_stepped;
+        let tab_anim_stepped = tab_stepped || view_stepped || style_stepped;
 
         let should_paint = if self.fps_cap == 0 || wave_updated || anim_active || tab_anim_stepped {
             true
@@ -517,6 +519,7 @@ impl Render for LinvernoApp {
                                                     .child(row("T", "Toggle Dark / Light"))
                                                     .child(row("R", "Cycle Spectrum Range"))
                                                     .child(row("V", "Cycle SPLIT / SPEC / LUFS"))
+                                                    .child(row("F", "Toggle SPLIT Bars / FFT"))
                                                     .child(row("N", "Toggle Loudness Norm"))
                                             }),
                                     ),
@@ -530,6 +533,7 @@ impl Render for LinvernoApp {
                             } else if self.spectrum.settled
                                 && (!self.analyzer_view.shows_stereo() || self.stereo.settled)
                                 && !self.view_anim.is_active()
+                                && !self.split_style_anim.is_active()
                             {
                                 "IDLE · 0 FPS".to_string()
                             } else {

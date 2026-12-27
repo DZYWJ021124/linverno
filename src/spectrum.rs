@@ -18,6 +18,16 @@ pub const BAND_N: usize = 155; // 65..=219 -> 19.95 Hz .. 23.99 kHz
 /// Ultrasonic Hi-Res extension (`220..=234` -> `25.12 kHz .. 47.86 kHz`, exact `40K` at index `165`).
 pub const BAND_HIRES_EXTRA: usize = 15;
 pub const BAND_HIRES_N: usize = BAND_N + BAND_HIRES_EXTRA; // 170 bands -> 19.95 Hz .. 47.86 kHz
+/// Sub-columns per IEC 61260 1/15-octave band for raw-bin Hi-Res FFT spectrum (`1/60`-octave).
+/// Guarantees exact subpixel alignment with `freq_grid()` bars in `SPLIT` and 4:1 row alignment
+/// with the exterior frequency axis in `SPEC`.
+pub const HIRES_SUB: usize = 4;
+/// Standard audible Hi-Res raw-bin FFT columns (`155 * 4 = 620`, `19.50 Hz .. 24.55 kHz`).
+pub const HIRES_N: usize = BAND_N * HIRES_SUB;
+/// Ultrasonic Hi-Res raw-bin FFT extension (`15 * 4 = 60`, `24.55 kHz .. 48.98 kHz`).
+pub const HIRES_EXTRA: usize = BAND_HIRES_EXTRA * HIRES_SUB;
+/// Combined audible + ultrasonic Hi-Res raw-bin FFT columns (`680`).
+pub const HIRES_TOTAL: usize = HIRES_N + HIRES_EXTRA;
 pub const DB_CEIL: f32 = 0.0;
 
 const F_MIN: f32 = 20.0;
@@ -37,6 +47,80 @@ pub fn band_freq_bounds(i: usize) -> (f32, f32, f32) {
     let mid = 10.0_f64.powf(k / BANDS_PER_DECADE) as f32;
     let hi = 10.0_f64.powf((k + 0.5) / BANDS_PER_DECADE) as f32;
     (lo, mid, hi)
+}
+
+/// Returns `(lo_hz, mid_hz, hi_hz)` for Hi-Res raw-bin FFT column `i` (`0..HIRES_TOTAL`),
+/// subdividing each IEC 61260 1/15-octave band into `HIRES_SUB` (`4`) log-uniform sub-columns.
+#[inline]
+pub fn hires_col_freq_bounds(i: usize) -> (f32, f32, f32) {
+    let inv_sub = 1.0 / (HIRES_SUB as f64);
+    let bc_lo = -0.5 + (i as f64) * inv_sub;
+    let bc_mid = bc_lo + 0.5 * inv_sub;
+    let bc_hi = bc_lo + inv_sub;
+    let base = BAND_START_STEP as f64;
+    let lo = 10.0_f64.powf((base + bc_lo) / BANDS_PER_DECADE) as f32;
+    let mid = 10.0_f64.powf((base + bc_mid) / BANDS_PER_DECADE) as f32;
+    let hi = 10.0_f64.powf((base + bc_hi) / BANDS_PER_DECADE) as f32;
+    (lo, mid, hi)
+}
+
+/// Formats an arbitrary frequency in Hz cleanly for hover precision probes.
+pub fn format_freq_hz(freq_hz: f32) -> String {
+    if freq_hz >= 10_000.0 {
+        format!("{:.1} kHz", freq_hz / 1000.0)
+    } else if freq_hz >= 1000.0 {
+        format!("{:.2} kHz", freq_hz / 1000.0)
+    } else {
+        format!("{} Hz", freq_hz.round() as u32)
+    }
+}
+
+/// Spectrum display style for `SPLIT` view (persisted in `settings.json`, toggled via pill or `F`):
+/// - `Bars`: 155 discrete IEC 61260 1/15-octave RTA bars with ballistic peak-hold caps
+/// - `Fft`: 620-column raw-bin Hi-Res FFT contour curve (live only, zero peak-hold clutter)
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SplitSpectrumStyle {
+    #[default]
+    Bars,
+    Fft,
+}
+
+impl SplitSpectrumStyle {
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fft" | "curve" | "hires" => Self::Fft,
+            _ => Self::Bars,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bars => "bars",
+            Self::Fft => "fft",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Bars => "BARS",
+            Self::Fft => "FFT",
+        }
+    }
+
+    #[inline]
+    pub fn slide_pos(self) -> f32 {
+        match self {
+            Self::Bars => 0.0,
+            Self::Fft => 1.0,
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Bars => Self::Fft,
+            Self::Fft => Self::Bars,
+        }
+    }
 }
 
 /// Continuous band-index coordinate (`0.0` = bar 0 center, `BAND_N - 1` = last bar center).
@@ -102,9 +186,10 @@ pub struct SpectrumState {
     pub peak: [f32; BAND_N],
     pub peak_hold: [f32; BAND_N],
     pub peak_vel: [f32; BAND_N],
-    /// Ultrasonic Hi-Res extension (`BAND_N..BAND_HIRES_N`: 24 kHz .. 48 kHz) active when
-    /// `fft_sample_rate > 48_000`.
-    pub hi_disp: [f32; BAND_HIRES_EXTRA],
+    /// Live high-resolution raw-bin FFT spectrum (`HIRES_N = 620` standard `20 Hz..24 kHz`, plus
+    /// `60` ultrasonic `24..48 kHz` active when `fft_sample_rate > 48_000`). Pure live ballistics
+    /// (no peak hold) powering both `SPLIT (FFT)` and the fused `SPEC` view.
+    pub hires_disp: [f32; HIRES_TOTAL],
     pub hi_res_active: bool,
     pub db_floor: f32,
     pub level_l: f32,
@@ -130,7 +215,7 @@ impl SpectrumState {
             peak: [floor; BAND_N],
             peak_hold: [0.0; BAND_N],
             peak_vel: [0.0; BAND_N],
-            hi_disp: [floor; BAND_HIRES_EXTRA],
+            hires_disp: [floor; HIRES_TOTAL],
             hi_res_active: false,
             db_floor: floor,
             level_l: 0.0,
@@ -159,11 +244,11 @@ impl SpectrumState {
     }
 
     #[inline]
-    pub fn band_disp(&self, idx: usize) -> f32 {
-        if idx < BAND_N {
-            self.disp[idx]
+    pub fn active_hires_count(&self) -> usize {
+        if self.hi_res_active {
+            HIRES_TOTAL
         } else {
-            self.hi_disp[(idx - BAND_N).min(BAND_HIRES_EXTRA - 1)]
+            HIRES_N
         }
     }
 
@@ -179,15 +264,15 @@ impl SpectrumState {
                 self.peak_vel[i] = 0.0;
             }
         }
-        for i in 0..BAND_HIRES_EXTRA {
-            if self.hi_disp[i] < floor {
-                self.hi_disp[i] = floor;
+        for v in &mut self.hires_disp {
+            if *v < floor {
+                *v = floor;
             }
         }
         self.settled = false;
     }
 
-    /// Advances standard 155-band spectrum + optional 15 ultrasonic Hi-Res bands (`24–48 kHz`).
+    /// Advances standard 155-band RTA spectrum + 620/680-column raw-bin Hi-Res FFT spectrum.
     #[allow(clippy::too_many_arguments)]
     pub fn step_with_hires(
         &mut self,
@@ -195,7 +280,7 @@ impl SpectrumState {
         playing: bool,
         has_content: bool,
         target_bands: &[f32; BAND_N],
-        target_hi_bands: &[f32; BAND_HIRES_EXTRA],
+        target_hires: &[f32; HIRES_TOTAL],
         fft_sample_rate: u32,
         rms: f32,
         rms_l: f32,
@@ -219,21 +304,23 @@ impl SpectrumState {
         );
         let dt_c = dt.clamp(0.001, 0.1);
         let floor = self.db_floor;
-        let k_atk = 1.0 - (1.0 - 0.97_f32).powf(dt_c * 60.0);
-        let k_rel = 1.0 - (1.0 - 0.22_f32).powf(dt_c * 60.0);
-        let has_sig = (playing || rms > 1e-6) && self.hi_res_active;
-        for i in 0..BAND_HIRES_EXTRA {
-            let target = if has_sig {
-                target_hi_bands[i].clamp(floor, DB_CEIL)
+        // Snappy attack + brisk decay so harmonic needles lock cleanly to transients
+        let k_atk = 1.0 - (1.0 - 0.96_f32).powf(dt_c * 60.0);
+        let k_rel = 1.0 - (1.0 - 0.24_f32).powf(dt_c * 60.0);
+        let has_sig = playing || rms > 1e-6;
+        let active_len = self.active_hires_count();
+        for i in 0..HIRES_TOTAL {
+            let target = if has_sig && i < active_len {
+                target_hires[i].clamp(floor, DB_CEIL)
             } else {
                 floor
             };
-            let k = if target > self.hi_disp[i] { k_atk } else { k_rel };
-            self.hi_disp[i] += (target - self.hi_disp[i]) * k;
-            if !has_sig && self.hi_disp[i] < floor + 0.08 {
-                self.hi_disp[i] = floor;
+            let k = if target > self.hires_disp[i] { k_atk } else { k_rel };
+            self.hires_disp[i] += (target - self.hires_disp[i]) * k;
+            if (!has_sig || i >= active_len) && self.hires_disp[i] < floor + 0.08 {
+                self.hires_disp[i] = floor;
             }
-            if self.hi_disp[i] > floor + 0.05 {
+            if self.hires_disp[i] > floor + 0.05 {
                 self.settled = false;
             }
         }
@@ -504,39 +591,7 @@ pub fn format_probe_freq(band_idx: usize) -> String {
         }
     }
     let (_, mid_hz, _) = band_freq_bounds(band_idx);
-    if mid_hz >= 10_000.0 {
-        format!("{:.1} kHz", mid_hz / 1000.0)
-    } else if mid_hz >= 1000.0 {
-        format!("{:.2} kHz", mid_hz / 1000.0)
-    } else {
-        format!("{} Hz", mid_hz.round() as u32)
-    }
-}
-
-/// Band-adaptive cubic Hermite curvature tightness (`0.0` = pinpoint polyline, `1.0` = full Hermite):
-/// - **LOW (`20–250 Hz`)**: `0.48` — smooth, organic bass contours across wide FFT lobes
-/// - **MID (`250 Hz–2.5 kHz`)**: `0.22` — crisp harmonic articulation with tight vertices
-/// - **HIGH (`2.5–48 kHz`)**: `0.06` — surgical pinpoint high-frequency peaks & valleys (zero blobby rounding)
-/// Regardless of band smoothness, monotone cubic Hermite passes through **100% of every data
-/// point with 0.0 dB peak attenuation and zero overshoot**.
-#[inline]
-pub(crate) fn band_curve_smoothness(band_idx: usize) -> f32 {
-    // Band 55 ≈ 251 Hz (LOW/MID crossover), Band 105 ≈ 2.51 kHz (MID/HIGH crossover)
-    const LO: f32 = 0.48;
-    const MID: f32 = 0.22;
-    const HI: f32 = 0.06;
-    let b = band_idx as f32;
-    if b <= 51.0 {
-        LO
-    } else if b < 59.0 {
-        lerp_f32(LO, MID, (b - 51.0) / 8.0)
-    } else if b <= 101.0 {
-        MID
-    } else if b < 109.0 {
-        lerp_f32(MID, HI, (b - 101.0) / 8.0)
-    } else {
-        HI
-    }
+    format_freq_hz(mid_hz)
 }
 
 /// Computes Fritsch-Carlson monotone cubic Hermite tangents directly into `out` (zero temporary
@@ -647,12 +702,15 @@ pub(crate) fn trace_exact_curve_with_tangents(
     }
 }
 
-/// Renders the Analyzer card with 155 ISO 1/15-octave GPU subpixel-anti-aliased spectrum bars
-/// (`paint_path` Slug analytical coverage — smooth continuous resize + uniform spacing with zero
-/// Moiré gaps) paired with 155 matching discrete peak-hold caps, bar-center-aligned frequency
-/// reference lines, and an unobtrusive hover precision readout probe.
+/// Renders the `SPLIT` spectrum canvas in either:
+/// - `SplitSpectrumStyle::Bars`: 155 ISO 1/15-octave GPU subpixel-anti-aliased spectrum bars with
+///   discrete peak-hold caps and bar-aligned hover probe.
+/// - `SplitSpectrumStyle::Fft`: 620-column raw-bin Hi-Res FFT contour curve (FabFilter Pro-Q /
+///   Voxengo SPAN aesthetic — silky bass slope, razor-sharp mid/high harmonic spires, pure live
+///   contour with zero peak-hold clutter, translucent silhouette fill, and raw-bin hover probe).
 pub fn render_spectrum_canvas(
     state: Arc<SpectrumState>,
+    style: SplitSpectrumStyle,
     hover_pos: Option<Point<Pixels>>,
     pal: Palette,
 ) -> impl IntoElement {
@@ -804,133 +862,199 @@ pub fn render_spectrum_canvas(
                 cx,
             );
 
-            let mut any_peak = false;
-            let mut max_disp_db = db_floor;
-            for i in 0..BAND_N {
-                if state.peak[i] > db_floor + 0.1 {
-                    any_peak = true;
-                }
-                if state.disp[i] > max_disp_db {
-                    max_disp_db = state.disp[i];
-                }
-            }
-
             let base_y_snap = (base_y * scale).round() / scale;
             let cap_h = 2.0_f32;
+            let hires_col_x = |i: usize| -> f32 {
+                let bc = -0.5 + (i as f32 + 0.5) / (HIRES_SUB as f32);
+                (grid.x0 + bc * grid.step + grid.bw * 0.5).clamp(x0, x0 + area_w)
+            };
 
-            // `SPLIT` always renders discrete 155-bar RTA with peak-hold caps (`Smooth Curve` applies
-            // strictly to the seam-anchored vertical `SPEC` view).
-            // 3. Subtle translucent peak envelope fill between live bar tops and frozen peaks
-            if any_peak {
-                let mut env = PathBuilder::fill();
-                env.move_to(point(px(x0), px(db_to_y(state.disp[0]))));
-                for i in 0..BAND_N {
-                    env.line_to(point(px(grid.bar_center_x(i)), px(db_to_y(state.disp[i]))));
-                }
-                env.line_to(point(px(x0 + area_w), px(db_to_y(state.disp[BAND_N - 1]))));
-                env.line_to(point(px(x0 + area_w), px(db_to_y(state.peak[BAND_N - 1]))));
-                for i in (0..BAND_N).rev() {
-                    env.line_to(point(px(grid.bar_center_x(i)), px(db_to_y(state.peak[i]))));
-                }
-                env.line_to(point(px(x0), px(db_to_y(state.peak[0]))));
-                env.close();
-                if let Ok(path) = env.build() {
-                    window.paint_path(path, pal.accent.alpha(lerp_f32(0.09, 0.10, d)));
-                }
-            }
-
-            // 4. All spectrum bars batched into ONE GPU Slug subpixel-AA path!
-            //    Exact floating-point width & spacing -> smooth resize + zero Moiré gaps.
-            let mut bars_pb = PathBuilder::fill();
-            for i in 0..BAND_N {
-                let by = db_to_y(state.disp[i]);
-                let bh = (base_y_snap - by).max(2.0);
-                let bx = grid.x0 + i as f32 * grid.step;
-                push_rect(&mut bars_pb, bx, base_y_snap - bh, grid.bw, bh);
-            }
-            if let Ok(path) = bars_pb.build() {
-                let max_norm = ((max_disp_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
-                let top_bright = lerp_color(pal.accent, rgb(0xa8fbff).into(), d);
-                let bar_top = if max_norm > 0.65 {
-                    let t = ((max_norm - 0.65) / 0.35).clamp(0.0, 1.0) * d;
-                    lerp_color(pal.accent, top_bright, t)
-                } else {
-                    pal.accent
-                };
-                let bar_bot = pal.accent_dim.alpha(lerp_f32(0.55, 0.45, d));
-                let bar_grad = linear_gradient(
-                    180.0,
-                    linear_color_stop(bar_top, 0.0),
-                    linear_color_stop(bar_bot, 1.0),
-                );
-                window.paint_path(path, bar_grad);
-            }
-
-            // 5. All discrete peak-hold caps batched by state with matching exact subpixel X
-            if any_peak {
-                let mut hold_cool = PathBuilder::fill();
-                let mut fall_cool = PathBuilder::fill();
-                let mut hold_hot = PathBuilder::fill();
-                let mut fall_hot = PathBuilder::fill();
-                let mut n_hc = 0_usize;
-                let mut n_fc = 0_usize;
-                let mut n_hh = 0_usize;
-                let mut n_fh = 0_usize;
-
-                for i in 0..BAND_N {
-                    let pk_db = state.peak[i];
-                    if pk_db <= db_floor + 0.25 {
-                        continue;
-                    }
-                    let py = db_to_y(pk_db);
-                    if py >= base_y - 2.0 {
-                        continue;
-                    }
-                    let bx = grid.x0 + i as f32 * grid.step;
-                    let py_snap = ((py * scale).round().max(y0 * scale)) / scale;
-                    let is_holding = state.peak_hold[i] > 0.001;
-                    let norm = ((pk_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
-                    let is_hot = norm > 0.80;
-
-                    match (is_holding, is_hot) {
-                        (true, true) => {
-                            push_rect(&mut hold_hot, bx, py_snap, grid.bw, cap_h);
-                            n_hh += 1;
+            match style {
+                SplitSpectrumStyle::Bars => {
+                    let mut any_peak = false;
+                    let mut max_disp_db = db_floor;
+                    for i in 0..BAND_N {
+                        if state.peak[i] > db_floor + 0.1 {
+                            any_peak = true;
                         }
-                        (false, true) => {
-                            push_rect(&mut fall_hot, bx, py_snap, grid.bw, cap_h);
-                            n_fh += 1;
-                        }
-                        (true, false) => {
-                            push_rect(&mut hold_cool, bx, py_snap, grid.bw, cap_h);
-                            n_hc += 1;
-                        }
-                        (false, false) => {
-                            push_rect(&mut fall_cool, bx, py_snap, grid.bw, cap_h);
-                            n_fc += 1;
+                        if state.disp[i] > max_disp_db {
+                            max_disp_db = state.disp[i];
                         }
                     }
-                }
 
-                let cool_base = lerp_color(pal.amber, rgb(0xe8fcff).into(), d);
-                if n_fc > 0 {
-                    if let Ok(path) = fall_cool.build() {
-                        window.paint_path(path, cool_base.alpha(lerp_f32(0.64, 0.66, d)));
+                    // 3. Subtle translucent peak envelope fill between live bar tops and frozen peaks
+                    if any_peak {
+                        let mut env = PathBuilder::fill();
+                        env.move_to(point(px(x0), px(db_to_y(state.disp[0]))));
+                        for i in 0..BAND_N {
+                            env.line_to(point(px(grid.bar_center_x(i)), px(db_to_y(state.disp[i]))));
+                        }
+                        env.line_to(point(px(x0 + area_w), px(db_to_y(state.disp[BAND_N - 1]))));
+                        env.line_to(point(px(x0 + area_w), px(db_to_y(state.peak[BAND_N - 1]))));
+                        for i in (0..BAND_N).rev() {
+                            env.line_to(point(px(grid.bar_center_x(i)), px(db_to_y(state.peak[i]))));
+                        }
+                        env.line_to(point(px(x0), px(db_to_y(state.peak[0]))));
+                        env.close();
+                        if let Ok(path) = env.build() {
+                            window.paint_path(path, pal.accent.alpha(lerp_f32(0.09, 0.10, d)));
+                        }
+                    }
+
+                    // 4. All spectrum bars batched into ONE GPU Slug subpixel-AA path!
+                    //    Exact floating-point width & spacing -> smooth resize + zero Moiré gaps.
+                    let mut bars_pb = PathBuilder::fill();
+                    for i in 0..BAND_N {
+                        let by = db_to_y(state.disp[i]);
+                        let bh = (base_y_snap - by).max(2.0);
+                        let bx = grid.x0 + i as f32 * grid.step;
+                        push_rect(&mut bars_pb, bx, base_y_snap - bh, grid.bw, bh);
+                    }
+                    if let Ok(path) = bars_pb.build() {
+                        let max_norm =
+                            ((max_disp_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
+                        let top_bright = lerp_color(pal.accent, rgb(0xa8fbff).into(), d);
+                        let bar_top = if max_norm > 0.65 {
+                            let t = ((max_norm - 0.65) / 0.35).clamp(0.0, 1.0) * d;
+                            lerp_color(pal.accent, top_bright, t)
+                        } else {
+                            pal.accent
+                        };
+                        let bar_bot = pal.accent_dim.alpha(lerp_f32(0.55, 0.45, d));
+                        let bar_grad = linear_gradient(
+                            180.0,
+                            linear_color_stop(bar_top, 0.0),
+                            linear_color_stop(bar_bot, 1.0),
+                        );
+                        window.paint_path(path, bar_grad);
+                    }
+
+                    // 5. All discrete peak-hold caps batched by state with matching exact subpixel X
+                    if any_peak {
+                        let mut hold_cool = PathBuilder::fill();
+                        let mut fall_cool = PathBuilder::fill();
+                        let mut hold_hot = PathBuilder::fill();
+                        let mut fall_hot = PathBuilder::fill();
+                        let mut n_hc = 0_usize;
+                        let mut n_fc = 0_usize;
+                        let mut n_hh = 0_usize;
+                        let mut n_fh = 0_usize;
+
+                        for i in 0..BAND_N {
+                            let pk_db = state.peak[i];
+                            if pk_db <= db_floor + 0.25 {
+                                continue;
+                            }
+                            let py = db_to_y(pk_db);
+                            if py >= base_y - 2.0 {
+                                continue;
+                            }
+                            let bx = grid.x0 + i as f32 * grid.step;
+                            let py_snap = ((py * scale).round().max(y0 * scale)) / scale;
+                            let is_holding = state.peak_hold[i] > 0.001;
+                            let norm = ((pk_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
+                            let is_hot = norm > 0.80;
+
+                            match (is_holding, is_hot) {
+                                (true, true) => {
+                                    push_rect(&mut hold_hot, bx, py_snap, grid.bw, cap_h);
+                                    n_hh += 1;
+                                }
+                                (false, true) => {
+                                    push_rect(&mut fall_hot, bx, py_snap, grid.bw, cap_h);
+                                    n_fh += 1;
+                                }
+                                (true, false) => {
+                                    push_rect(&mut hold_cool, bx, py_snap, grid.bw, cap_h);
+                                    n_hc += 1;
+                                }
+                                (false, false) => {
+                                    push_rect(&mut fall_cool, bx, py_snap, grid.bw, cap_h);
+                                    n_fc += 1;
+                                }
+                            }
+                        }
+
+                        let cool_base = lerp_color(pal.amber, rgb(0xe8fcff).into(), d);
+                        if n_fc > 0 {
+                            if let Ok(path) = fall_cool.build() {
+                                window.paint_path(path, cool_base.alpha(lerp_f32(0.64, 0.66, d)));
+                            }
+                        }
+                        if n_hc > 0 {
+                            if let Ok(path) = hold_cool.build() {
+                                window.paint_path(path, cool_base.alpha(lerp_f32(0.90, 0.94, d)));
+                            }
+                        }
+                        if n_fh > 0 {
+                            if let Ok(path) = fall_hot.build() {
+                                window.paint_path(path, pal.amber.alpha(lerp_f32(0.68, 0.74, d)));
+                            }
+                        }
+                        if n_hh > 0 {
+                            if let Ok(path) = hold_hot.build() {
+                                window.paint_path(path, pal.amber.alpha(lerp_f32(0.92, 0.96, d)));
+                            }
+                        }
                     }
                 }
-                if n_hc > 0 {
-                    if let Ok(path) = hold_cool.build() {
-                        window.paint_path(path, cool_base.alpha(lerp_f32(0.90, 0.94, d)));
+                SplitSpectrumStyle::Fft => {
+                    // Pure live 620-column raw-bin FFT contour curve (no peak-hold ghost envelope)
+                    let mut max_hi_db = db_floor;
+                    for i in 0..HIRES_N {
+                        if state.hires_disp[i] > max_hi_db {
+                            max_hi_db = state.hires_disp[i];
+                        }
                     }
-                }
-                if n_fh > 0 {
-                    if let Ok(path) = fall_hot.build() {
-                        window.paint_path(path, pal.amber.alpha(lerp_f32(0.68, 0.74, d)));
+                    let max_norm =
+                        ((max_hi_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
+                    let stroke_base = lerp_color(pal.accent, rgb(0xbbf6fc).into(), d * 0.55);
+                    let stroke_col = if max_norm > 0.72 {
+                        let t = ((max_norm - 0.72) / 0.28).clamp(0.0, 1.0) * d;
+                        lerp_color(stroke_base, rgb(0xe4fcff).into(), t * 0.65)
+                    } else {
+                        stroke_base
                     }
-                }
-                if n_hh > 0 {
-                    if let Ok(path) = hold_hot.build() {
-                        window.paint_path(path, pal.amber.alpha(lerp_f32(0.92, 0.96, d)));
+                    .alpha(lerp_f32(0.92, 0.90, d));
+
+                    let first_y = db_to_y(state.hires_disp[0]).clamp(y0, base_y_snap);
+                    let last_y = db_to_y(state.hires_disp[HIRES_N - 1]).clamp(y0, base_y_snap);
+
+                    // 3. Airy translucent silhouette fill beneath raw-bin contour (grid stays crisp)
+                    let mut fill_pb = PathBuilder::fill();
+                    fill_pb.move_to(point(px(x0), px(base_y_snap)));
+                    fill_pb.line_to(point(px(x0), px(first_y)));
+                    for i in 0..HIRES_N {
+                        let cx_i = hires_col_x(i);
+                        let cy_i = db_to_y(state.hires_disp[i]).clamp(y0, base_y_snap);
+                        fill_pb.line_to(point(px(cx_i), px(cy_i)));
+                    }
+                    fill_pb.line_to(point(px(x0 + area_w), px(last_y)));
+                    fill_pb.line_to(point(px(x0 + area_w), px(base_y_snap)));
+                    fill_pb.close();
+                    if let Ok(path) = fill_pb.build() {
+                        let fill_top = lerp_color(pal.accent, rgb(0x7eeaf4).into(), d * 0.35)
+                            .alpha(lerp_f32(0.24, 0.23, d));
+                        let fill_bot = pal.accent_dim.alpha(lerp_f32(0.025, 0.03, d));
+                        let fill_grad = linear_gradient(
+                            180.0,
+                            linear_color_stop(fill_top, 0.0),
+                            linear_color_stop(fill_bot, 1.0),
+                        );
+                        window.paint_path(path, fill_grad);
+                    }
+
+                    // 4. Razor-sharp 1.0 px contour outline preserving every single harmonic spire
+                    let mut line_pb = PathBuilder::stroke(px(1.0));
+                    line_pb.move_to(point(px(x0), px(first_y)));
+                    for i in 0..HIRES_N {
+                        let cx_i = hires_col_x(i);
+                        let cy_i = db_to_y(state.hires_disp[i]).clamp(y0, base_y_snap);
+                        line_pb.line_to(point(px(cx_i), px(cy_i)));
+                    }
+                    line_pb.line_to(point(px(x0 + area_w), px(last_y)));
+                    if let Ok(path) = line_pb.build() {
+                        window.paint_path(path, stroke_col);
                     }
                 }
             }
@@ -962,7 +1086,7 @@ pub fn render_spectrum_canvas(
                 );
             }
 
-            // 7. Non-intrusive studio hover crosshair + live frequency/dB/peak probe
+            // 7. Non-intrusive studio hover crosshair + live frequency/dB probe
             if let Some(hp) = hover_pos {
                 let mx: f32 = hp.x.into();
                 let my: f32 = hp.y.into();
@@ -971,29 +1095,47 @@ pub fn render_spectrum_canvas(
                     && my >= y0 - 4.0
                     && my <= base_y + 4.0
                 {
-                    let band_idx = (((mx - x0) / grid.step).floor() as isize)
-                        .clamp(0, (BAND_N - 1) as isize) as usize;
-                    let cx_bar = grid.bar_center_x(band_idx);
-                    let bx = grid.x0 + band_idx as f32 * grid.step;
-                    let gx = (cx_bar * scale - line_w_phys * 0.5).round() / scale;
+                    let (probe_x, probe_y, readout) = match style {
+                        SplitSpectrumStyle::Bars => {
+                            let band_idx = (((mx - x0) / grid.step).floor() as isize)
+                                .clamp(0, (BAND_N - 1) as isize) as usize;
+                            let cx_bar = grid.bar_center_x(band_idx);
+                            let bx = grid.x0 + band_idx as f32 * grid.step;
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(bx), px(y0)), size(px(grid.bw), px(area_h))),
+                                pal.accent.alpha(lerp_f32(0.11, 0.14, d)),
+                            ));
+                            let disp_db = state.disp[band_idx];
+                            let pk_db = state.peak[band_idx];
+                            let freq_str = format_probe_freq(band_idx);
+                            let txt = if pk_db > disp_db + 0.45 && pk_db > db_floor + 0.25 {
+                                format!("{freq_str}  ·  {disp_db:.1} dB  ·  PK {pk_db:.1} dB")
+                            } else {
+                                format!("{freq_str}  ·  {disp_db:.1} dB")
+                            };
+                            (cx_bar, db_to_y(disp_db).clamp(y0, base_y), txt)
+                        }
+                        SplitSpectrumStyle::Fft => {
+                            let bc = (mx - grid.x0 - grid.bw * 0.5) / grid.step;
+                            let hi_idx = (((bc + 0.5) * HIRES_SUB as f32).floor() as isize)
+                                .clamp(0, (HIRES_N - 1) as isize) as usize;
+                            let cx_hi = hires_col_x(hi_idx);
+                            let disp_db = state.hires_disp[hi_idx];
+                            let (_, mid_hz, _) = hires_col_freq_bounds(hi_idx);
+                            let txt = format!("{}  ·  {disp_db:.1} dB", format_freq_hz(mid_hz));
+                            (cx_hi, db_to_y(disp_db).clamp(y0, base_y), txt)
+                        }
+                    };
 
-                    // Subtle frost highlight wash behind inspected bar + centered vertical hairline
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(bx), px(y0)), size(px(grid.bw), px(area_h))),
-                        pal.accent.alpha(lerp_f32(0.11, 0.14, d)),
-                    ));
+                    let gx = (probe_x * scale - line_w_phys * 0.5).round() / scale;
                     window.paint_quad(fill(
                         Bounds::new(point(px(gx), px(y0)), size(px(line_w), px(area_h))),
                         pal.accent.alpha(lerp_f32(0.50, 0.62, d)),
                     ));
-
-                    let disp_db = state.disp[band_idx];
-                    let pk_db = state.peak[band_idx];
-                    let bar_top_y = db_to_y(disp_db).clamp(y0, base_y);
-                    // Crisp marker dot on the inspected bar crest
+                    // Crisp marker dot on the inspected crest
                     window.paint_quad(PaintQuad {
                         bounds: Bounds::new(
-                            point(px(cx_bar - 2.5), px(bar_top_y - 2.5)),
+                            point(px(probe_x - 2.5), px(probe_y - 2.5)),
                             size(px(5.0), px(5.0)),
                         ),
                         corner_radii: Corners::all(px(2.5)),
@@ -1004,12 +1146,6 @@ pub fn render_spectrum_canvas(
                         border_style: BorderStyle::Solid,
                     });
 
-                    let freq_str = format_probe_freq(band_idx);
-                    let readout = if pk_db > disp_db + 0.45 && pk_db > db_floor + 0.25 {
-                        format!("{freq_str}  ·  {disp_db:.1} dB  ·  PK {pk_db:.1} dB")
-                    } else {
-                        format!("{freq_str}  ·  {disp_db:.1} dB")
-                    };
                     let mut pfont = font.clone();
                     pfont.weight = FontWeight::BOLD;
                     let run = TextRun {
@@ -1027,11 +1163,11 @@ pub fn render_spectrum_canvas(
                     let tw: f32 = shaped.width.into();
                     let pill_w = tw + 14.0;
                     let pill_h = 20.0_f32;
-                    let prefer_right = cx_bar + 10.0;
+                    let prefer_right = probe_x + 10.0;
                     let pill_x = if prefer_right + pill_w <= x0 + area_w - 2.0 {
                         prefer_right
                     } else {
-                        (cx_bar - pill_w - 10.0).max(x0 + 2.0)
+                        (probe_x - pill_w - 10.0).max(x0 + 2.0)
                     };
                     let pill_y = y0 + 4.0;
 
@@ -1179,12 +1315,13 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
 #[cfg(test)]
 mod tests {
     use super::{
-        BAND_N, ClipLevel, PEAK_HOLD_SECS, SpectrumState, band_curve_smoothness, band_freq_bounds,
-        compute_monotone_tangents_into, compute_smooth_bar_grid, freq_grid,
+        BAND_HIRES_N, BAND_N, ClipLevel, HIRES_N, HIRES_SUB, HIRES_TOTAL, PEAK_HOLD_SECS,
+        SpectrumState, SplitSpectrumStyle, band_freq_bounds, compute_monotone_tangents_into,
+        compute_smooth_bar_grid, freq_grid, hires_col_freq_bounds,
     };
 
     #[test]
-    fn monotone_hermite_preserves_exact_extrema_and_three_band_smoothness() {
+    fn monotone_hermite_preserves_exact_extrema() {
         // Sharp isolated spike [0, 0, 20, 0, 0]: local peak & valley tangents must be strictly 0
         // so the interpolating cubic Bezier passes verbatim through y = 20 with zero overshoot.
         let pts = [(0.0_f32, 0.0), (1.0, 0.0), (2.0, 20.0), (3.0, 0.0), (4.0, 0.0)];
@@ -1200,15 +1337,29 @@ mod tests {
         compute_monotone_tangents_into(&pts_mono, false, &mut m_mono);
         assert!(m_mono[1] > 0.0 && m_mono[2] > 0.0);
         assert_eq!(m_mono[3], 0.0);
+    }
 
-        // Three-band adaptive smoothness tightens cleanly LOW > MID > HIGH for pinpoint highs
-        let s_lo = band_curve_smoothness(20);  // 50 Hz
-        let s_mid = band_curve_smoothness(85); // 1 kHz
-        let s_hi = band_curve_smoothness(135); // 10 kHz
-        assert!(s_lo > s_mid && s_mid > s_hi);
-        assert!((s_lo - 0.48).abs() < 1e-4);
-        assert!((s_mid - 0.22).abs() < 1e-4);
-        assert!((s_hi - 0.06).abs() < 1e-4);
+    #[test]
+    fn hires_subdivision_locks_exact_band_boundaries_and_style_roundtrips() {
+        assert_eq!(HIRES_N, BAND_N * HIRES_SUB);
+        assert_eq!(HIRES_TOTAL, BAND_HIRES_N * HIRES_SUB);
+        let (b0_lo, _, _) = band_freq_bounds(0);
+        let (h0_lo, _, _) = hires_col_freq_bounds(0);
+        assert!((b0_lo - h0_lo).abs() < 1e-3);
+
+        let (_, _, b_last_hi) = band_freq_bounds(BAND_N - 1);
+        let (_, _, h_last_hi) = hires_col_freq_bounds(HIRES_N - 1);
+        assert!((b_last_hi - h_last_hi).abs() / b_last_hi < 1e-5);
+
+        let (_, _, b_hi_last) = band_freq_bounds(BAND_HIRES_N - 1);
+        let (_, _, h_hi_last) = hires_col_freq_bounds(HIRES_TOTAL - 1);
+        assert!((b_hi_last - h_hi_last).abs() / b_hi_last < 1e-5);
+
+        assert_eq!(SplitSpectrumStyle::from_str("bars"), SplitSpectrumStyle::Bars);
+        assert_eq!(SplitSpectrumStyle::from_str("fft"), SplitSpectrumStyle::Fft);
+        assert_eq!(SplitSpectrumStyle::from_str("unknown"), SplitSpectrumStyle::Bars);
+        assert_eq!(SplitSpectrumStyle::Bars.toggle(), SplitSpectrumStyle::Fft);
+        assert_eq!(SplitSpectrumStyle::Fft.toggle(), SplitSpectrumStyle::Bars);
     }
 
     #[test]

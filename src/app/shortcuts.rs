@@ -243,6 +243,10 @@ impl LinvernoApp {
                 let next = self.analyzer_view.next();
                 self.set_analyzer_view(next, window, cx);
             }
+            "f" => {
+                let next = self.split_style.toggle();
+                self.set_split_style(next, window, cx);
+            }
             "n" => {
                 self.norm_on = !self.norm_on;
                 let (g, p) = self.current_track_rg();

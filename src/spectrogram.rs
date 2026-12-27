@@ -6,8 +6,7 @@ use gpui_kit::*;
 
 use crate::fonts::FONT_MONO;
 use crate::spectrum::{
-    BAND_HIRES_N, BAND_N, DB_CEIL, SpectrumState, band_curve_smoothness,
-    compute_monotone_tangents_into, format_probe_freq, freq_grid, trace_exact_curve_with_tangents,
+    DB_CEIL, HIRES_TOTAL, SpectrumState, format_freq_hz, freq_grid, hires_col_freq_bounds,
 };
 use crate::theme::{Palette, lerp_color};
 use crate::ui::{MonoAlign, lerp_f32, mix_col, paint_mono_text, pal_darkness};
@@ -16,11 +15,12 @@ use crate::ui::{MonoAlign, lerp_f32, mix_col, paint_mono_text, pal_darkness};
 pub const SONO_COLS: usize = 384;
 pub const SONO_STEP_SECS: f32 = 0.032;
 
-/// Ring-buffered raw dB spectrogram history shared with the live vertical spectrum (`SPEC` view).
-/// Stores full floating-point dB values so changing `Spectrum Range` (`-60 / -72 / -96 dB`) or
-/// sweeping `Light ↔ Dark` re-renders the entire 12.3 s history instantaneously with zero loss.
+/// Ring-buffered raw-bin Hi-Res dB spectrogram history shared with the live vertical FFT curve
+/// (`SPEC` view). Stores full floating-point dB values across `HIRES_TOTAL = 680` (`1/60`-octave)
+/// columns so changing `Spectrum Range` (`-60 / -72 / -96 dB`) or sweeping `Light ↔ Dark`
+/// re-renders the entire 12.3 s needle-sharp history instantaneously with zero loss.
 pub struct SpectrogramState {
-    /// Column-major ring: column `c` occupies `cols_db[c * BAND_HIRES_N .. (c + 1) * BAND_HIRES_N]`.
+    /// Column-major ring: column `c` occupies `cols_db[c * HIRES_TOTAL .. (c + 1) * HIRES_TOTAL]`.
     cols_db: Vec<f32>,
     /// Index of the most recently written column (`0..SONO_COLS`).
     head: usize,
@@ -33,7 +33,7 @@ pub struct SpectrogramState {
 impl SpectrogramState {
     pub fn new() -> Self {
         Self {
-            cols_db: vec![-120.0; SONO_COLS * BAND_HIRES_N],
+            cols_db: vec![-120.0; SONO_COLS * HIRES_TOTAL],
             head: 0,
             filled: 0,
             accum_dt: 0.0,
@@ -49,9 +49,8 @@ impl SpectrogramState {
         self.version = self.version.wrapping_add(1);
     }
 
-    /// Advances the scrolling spectrogram from the live `SpectrumState` at ~31.25 Hz while playing.
-    /// Always runs cheaply (~21 KB/s memory writes, 0 allocations) so switching from `SPLIT` or
-    /// `LUFS` into `SPEC` shows an already-populated 12 s history flowing out of the seam.
+    /// Advances the scrolling Hi-Res spectrogram from `SpectrumState::hires_disp` at ~31.25 Hz
+    /// while playing (single 2.7 KB `memcpy` per tick, zero heap allocations).
     pub fn step(&mut self, dt: f32, playing: bool, spectrum: &SpectrumState) {
         if !playing {
             self.accum_dt = 0.0;
@@ -70,9 +69,8 @@ impl SpectrogramState {
 
         for _ in 0..steps {
             self.head = (self.head + 1) % SONO_COLS;
-            let base = self.head * BAND_HIRES_N;
-            self.cols_db[base..base + BAND_N].copy_from_slice(&spectrum.disp);
-            self.cols_db[base + BAND_N..base + BAND_HIRES_N].copy_from_slice(&spectrum.hi_disp);
+            let base = self.head * HIRES_TOTAL;
+            self.cols_db[base..base + HIRES_TOTAL].copy_from_slice(&spectrum.hires_disp);
             if self.filled < SONO_COLS {
                 self.filled += 1;
             }
@@ -80,15 +78,15 @@ impl SpectrogramState {
         }
     }
 
-    /// Returns the stored dB value at `(age_col, band_idx)` where `age_col = 0` is `NOW` (leftmost
-    /// pixel glued to the emitting seam) and `age_col = SONO_COLS - 1` is oldest (`PAST`).
+    /// Returns the stored dB value at `(age_col, hires_idx)` where `age_col = 0` is `NOW`
+    /// (leftmost pixel glued to the emitting seam) and `age_col = SONO_COLS - 1` is oldest (`PAST`).
     #[inline]
-    pub fn sample_db(&self, age_col: usize, band_idx: usize) -> f32 {
-        if age_col >= self.filled || band_idx >= BAND_HIRES_N {
+    pub fn sample_db(&self, age_col: usize, hires_idx: usize) -> f32 {
+        if age_col >= self.filled || hires_idx >= HIRES_TOTAL {
             return -120.0;
         }
         let col = (self.head + SONO_COLS - age_col) % SONO_COLS;
-        self.cols_db[col * BAND_HIRES_N + band_idx]
+        self.cols_db[col * HIRES_TOTAL + hires_idx]
     }
 }
 
@@ -163,12 +161,15 @@ fn build_spectrogram_image(
     db_floor: f32,
     d: f32,
 ) -> Arc<RenderImage> {
+    // Pre-bake perceptual gamma lift (`u^0.88`) straight into the 256-entry BGRA LUT so the
+    // 384×680 hot pixel loop performs zero `powf` calls!
     let mut lut = [[0_u8; 4]; 256];
     for (i, slot) in lut.iter_mut().enumerate() {
-        *slot = glacial_colormap_bgra(i as f32 / 255.0, d);
+        let u = (i as f32 / 255.0).powf(0.88);
+        *slot = glacial_colormap_bgra(u, d);
     }
 
-    let inv_span = 1.0 / (DB_CEIL - db_floor).max(1.0);
+    let scale_255 = 255.0 / (DB_CEIL - db_floor).max(1.0);
     let mut raw = vec![0_u8; SONO_COLS * rows * 4];
     let bg_px = lut[0];
 
@@ -181,14 +182,12 @@ fn build_spectrogram_image(
             continue;
         }
         let col = (sono.head + SONO_COLS - x) % SONO_COLS;
-        let col_base = col * BAND_HIRES_N;
+        let col_base = col * HIRES_TOTAL;
         for r in 0..rows {
-            // Row 0 = highest frequency band (`rows - 1`), bottom row = 20 Hz (`band 0`)
-            let band_idx = rows - 1 - r;
-            let db = sono.cols_db[col_base + band_idx];
-            let norm = ((db - db_floor) * inv_span).clamp(0.0, 1.0);
-            // Gentle perceptual gamma lift so subtle harmonic overtones read cleanly
-            let idx = (norm.powf(0.92) * 255.0).round().clamp(0.0, 255.0) as usize;
+            // Row 0 = highest frequency (`rows - 1`), bottom row = 20 Hz (`col 0`)
+            let hi_idx = rows - 1 - r;
+            let db = sono.cols_db[col_base + hi_idx];
+            let idx = ((db - db_floor) * scale_255).clamp(0.0, 255.0) as usize;
             let off = (r * SONO_COLS + x) * 4;
             raw[off..off + 4].copy_from_slice(&lut[idx]);
         }
@@ -199,13 +198,14 @@ fn build_spectrogram_image(
     Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
 }
 
-/// Renders the fused `SPEC` Analyzer view:
-/// - **Left pane (~23% width)**: Seam-anchored Vertical Real-Time Smooth Curve whose
-///   `-72/-60/-96 dB` baseline sits flush against the emitting seam and whose `0 dB` scale grows
-///   **leftward** (pure live exact 3-band monotone cubic Hermite curve, no peak-hold clutter).
-/// - **Right pane (~77% width)**: 2D Scrolling Spectrogram emerging directly out of the shared
-///   seam (`NOW → PAST`) on a 1:1 pixel-aligned logarithmic frequency Y-axis (`20 Hz–24 kHz`,
-///   auto-extending to `48 kHz` for `>48 kHz` Hi-Res playback) with clean exterior frequency ticks.
+/// Renders the fused `SPEC` Analyzer view (upgraded to full raw-bin Hi-Res FFT precision):
+/// - **Left pane (~23% width)**: Seam-anchored Vertical Real-Time Raw-Bin Hi-Res FFT Curve
+///   (`620` standard / `680` Hi-Res columns) whose floor baseline sits flush against the emitting
+///   seam and whose `0 dB` scale grows **leftward** (pure live contour, zero peak-hold clutter).
+/// - **Right pane (~77% width)**: Needle-sharp 2D Scrolling Hi-Res Spectrogram (`620` / `680` rows)
+///   emerging directly out of the shared seam (`NOW → PAST`) on a 1:1 row-aligned logarithmic
+///   frequency Y-axis (`20 Hz–24 kHz`, auto-extending to `48 kHz` for `>48 kHz` Hi-Res playback)
+///   with clean exterior frequency ticks and zero interior horizontal gridlines.
 pub fn render_fused_spec_canvas(
     spectrum: Arc<SpectrumState>,
     sono: Rc<RefCell<SpectrogramState>>,
@@ -226,7 +226,8 @@ pub fn render_fused_spec_canvas(
             let scale = window.scale_factor();
             let db_floor = spectrum.db_floor;
             let hi_res = spectrum.hi_res_active;
-            let n_bands = spectrum.active_band_count(); // 155 standard, 170 Hi-Res (>48 kHz)
+            let n_bands = spectrum.active_band_count(); // 155 standard, 170 Hi-Res (for exterior ticks)
+            let n_hires = spectrum.active_hires_count(); // 620 standard, 680 Hi-Res (exact 4:1 alignment)
 
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
@@ -247,9 +248,13 @@ pub fn render_fused_spec_canvas(
             let reach = (seam_x - x0 - 3.0).max(8.0);
 
             let band_to_y = |band_idx: usize| -> f32 {
-                // Exact 1:1 row center alignment with spectrogram texture (`n_bands` rows)
                 let row = (n_bands - 1 - band_idx.min(n_bands - 1)) as f32 + 0.5;
                 y0 + (row / n_bands as f32) * area_h
+            };
+            let hires_to_y = |hi_idx: usize| -> f32 {
+                // Exact 1:1 row center alignment with Hi-Res spectrogram texture (`n_hires` rows)
+                let row = (n_hires - 1 - hi_idx.min(n_hires - 1)) as f32 + 0.5;
+                y0 + (row / n_hires as f32) * area_h
             };
             let db_to_left_x = |db: f32| -> f32 {
                 let norm = ((db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
@@ -288,7 +293,7 @@ pub fn render_fused_spec_canvas(
                 paint_mono_text(window, cx, &font, 10.0, pal.muted, lbl, anchor_x, base_y + 6.0, align);
             }
 
-            // 2. Right 2D Scrolling Spectrogram GPU texture (cached & atlas-safe)
+            // 2. Right 2D Scrolling Hi-Res Spectrogram GPU texture (cached & atlas-safe)
             let dark_q = (d * 100.0).round().clamp(0.0, 100.0) as u8;
             let sono_img = {
                 let s_ref = sono.borrow();
@@ -302,7 +307,7 @@ pub fn render_fused_spec_canvas(
                     if let Some(old) = cache.image.take() {
                         let _ = window.drop_image(old);
                     }
-                    let img = build_spectrogram_image(&s_ref, n_bands, db_floor, d);
+                    let img = build_spectrogram_image(&s_ref, n_hires, db_floor, d);
                     cache.cached_ver = s_ref.version;
                     cache.cached_dark_q = dark_q;
                     cache.cached_floor = db_floor;
@@ -323,71 +328,66 @@ pub fn render_fused_spec_canvas(
                 false,
             );
 
-            // 3. Left Seam-Anchored Vertical Smooth Curve (1:1 frequency row-aligned, growing LEFTWARD)
+            // 3. Left Seam-Anchored Vertical Hi-Res Raw-Bin FFT Curve (620 / 680 exact rows,
+            //    growing LEFTWARD, zero intermediate allocs, needle-for-needle locked to seam!)
             let mut max_disp_db = db_floor;
-            for i in 0..n_bands {
-                if spectrum.band_disp(i) > max_disp_db {
-                    max_disp_db = spectrum.band_disp(i);
+            for i in 0..n_hires {
+                if spectrum.hires_disp[i] > max_disp_db {
+                    max_disp_db = spectrum.hires_disp[i];
                 }
             }
             let max_norm = ((max_disp_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
-            let top_bright = lerp_color(pal.accent, rgb(0xa8fbff).into(), d);
-            let live_col = if max_norm > 0.65 {
-                let t = ((max_norm - 0.65) / 0.35).clamp(0.0, 1.0) * d;
-                lerp_color(pal.accent, top_bright, t)
+            let stroke_base = lerp_color(pal.accent, rgb(0xbbf6fc).into(), d * 0.55);
+            let stroke_col = if max_norm > 0.72 {
+                let t = ((max_norm - 0.72) / 0.28).clamp(0.0, 1.0) * d;
+                lerp_color(stroke_base, rgb(0xe4fcff).into(), t * 0.65)
             } else {
-                pal.accent
-            };
-
-            let mut live_pts = [(0.0_f32, 0.0_f32); BAND_HIRES_N];
-            let mut band_smooth = [0.0_f32; BAND_HIRES_N];
-            let mut live_tangents = [0.0_f32; BAND_HIRES_N];
-            for r in 0..n_bands {
-                let b = n_bands - 1 - r;
-                live_pts[r] = (db_to_left_x(spectrum.band_disp(b)), band_to_y(b));
-                band_smooth[r] = band_curve_smoothness(b);
+                stroke_base
             }
-            let pts_slice = &live_pts[..n_bands];
-            let smooth_slice = &band_smooth[..n_bands];
-            let tan_slice = &mut live_tangents[..n_bands];
-            compute_monotone_tangents_into(pts_slice, true, tan_slice);
+            .alpha(lerp_f32(0.92, 0.90, d));
 
-            // Solid-bonded glacier gradient fill from seam (right) to leftward crest (left)
+            let top_x = db_to_left_x(spectrum.hires_disp[n_hires - 1]);
+            let bot_x = db_to_left_x(spectrum.hires_disp[0]);
+
+            // Airy glacier silhouette fill anchored flush on `seam_x`
             let mut fill_pb = PathBuilder::fill();
             fill_pb.move_to(point(px(seam_x), px(y0)));
-            trace_exact_curve_with_tangents(
-                &mut fill_pb,
-                pts_slice,
-                tan_slice,
-                Some(smooth_slice),
-                0.22,
-                true,
-                false,
-            );
+            fill_pb.line_to(point(px(top_x), px(y0)));
+            for r in 0..n_hires {
+                let hi_idx = n_hires - 1 - r;
+                fill_pb.line_to(point(
+                    px(db_to_left_x(spectrum.hires_disp[hi_idx])),
+                    px(hires_to_y(hi_idx)),
+                ));
+            }
+            fill_pb.line_to(point(px(bot_x), px(base_y)));
             fill_pb.line_to(point(px(seam_x), px(base_y)));
             fill_pb.close();
             if let Ok(path) = fill_pb.build() {
+                let fill_left = lerp_color(pal.accent, rgb(0x7eeaf4).into(), d * 0.35)
+                    .alpha(lerp_f32(0.28, 0.27, d));
+                let fill_seam = pal.accent_dim.alpha(lerp_f32(0.05, 0.06, d));
                 let grad = linear_gradient(
                     90.0,
-                    linear_color_stop(live_col.alpha(lerp_f32(0.38, 0.38, d)), 0.0),
-                    linear_color_stop(pal.accent_dim.alpha(lerp_f32(0.16, 0.14, d)), 1.0),
+                    linear_color_stop(fill_left, 0.0),
+                    linear_color_stop(fill_seam, 1.0),
                 );
                 window.paint_path(path, grad);
             }
 
-            // Razor-fine 1.0 px live vertical curve edge sharing the same tangent pass
+            // Razor-fine 1.0 px live vertical raw-bin FFT contour edge
             let mut crest_pb = PathBuilder::stroke(px(1.0));
-            trace_exact_curve_with_tangents(
-                &mut crest_pb,
-                pts_slice,
-                tan_slice,
-                Some(smooth_slice),
-                0.22,
-                true,
-                true,
-            );
+            crest_pb.move_to(point(px(top_x), px(y0)));
+            for r in 0..n_hires {
+                let hi_idx = n_hires - 1 - r;
+                crest_pb.line_to(point(
+                    px(db_to_left_x(spectrum.hires_disp[hi_idx])),
+                    px(hires_to_y(hi_idx)),
+                ));
+            }
+            crest_pb.line_to(point(px(bot_x), px(base_y)));
             if let Ok(path) = crest_pb.build() {
-                window.paint_path(path, live_col);
+                window.paint_path(path, stroke_col);
             }
 
             // 4. Clean exterior right-side Y-axis frequency scale ticks & labels (no horizontal
@@ -487,7 +487,7 @@ pub fn render_fused_spec_canvas(
                 );
             }
 
-            // 8. Studio hover crosshair + live frequency/dB/time readout across BOTH panes
+            // 8. Studio hover crosshair + live raw-bin frequency/dB/time readout across BOTH panes
             if let Some(hp) = hover_pos {
                 let mx: f32 = hp.x.into();
                 let my: f32 = hp.y.into();
@@ -496,10 +496,10 @@ pub fn render_fused_spec_canvas(
                     && my >= y0 - 2.0
                     && my <= base_y + 2.0
                 {
-                    let row = (((my - y0) / area_h) * n_bands as f32).floor() as isize;
-                    let row = row.clamp(0, (n_bands - 1) as isize) as usize;
-                    let band_idx = n_bands - 1 - row;
-                    let cy = band_to_y(band_idx);
+                    let row = (((my - y0) / area_h) * n_hires as f32).floor() as isize;
+                    let row = row.clamp(0, (n_hires - 1) as isize) as usize;
+                    let hi_idx = n_hires - 1 - row;
+                    let cy = hires_to_y(hi_idx);
                     let gy = (cy * scale).round() / scale;
 
                     // Full-width horizontal hairline aligning Left SPEC & Right Spectrogram
@@ -508,14 +508,15 @@ pub fn render_fused_spec_canvas(
                         pal.accent.alpha(lerp_f32(0.55, 0.68, d)),
                     ));
 
-                    let freq_str = format_probe_freq(band_idx);
+                    let (_, mid_hz, _) = hires_col_freq_bounds(hi_idx);
+                    let freq_str = format_freq_hz(mid_hz);
                     let readout = if mx >= seam_x {
                         // Inspect historical spectrogram cell (t, f)
                         let frac_x = ((mx - seam_x) / sono_w).clamp(0.0, 1.0);
                         let age_col = ((frac_x * (SONO_COLS - 1) as f32).round() as usize)
                             .min(SONO_COLS - 1);
                         let age_s = age_col as f32 * SONO_STEP_SECS;
-                        let hist_db = sono.borrow().sample_db(age_col, band_idx);
+                        let hist_db = sono.borrow().sample_db(age_col, hi_idx);
                         // Subtle vertical time cursor inside spectrogram
                         let gx = (mx * scale).round() / scale;
                         window.paint_quad(fill(
@@ -528,8 +529,8 @@ pub fn render_fused_spec_canvas(
                             format!("{freq_str}  ·  -{age_s:.1}s  ·  <{floor_db} dB")
                         }
                     } else {
-                        // Inspect live vertical SPEC band
-                        let disp_db = spectrum.band_disp(band_idx);
+                        // Inspect live vertical Hi-Res FFT column
+                        let disp_db = spectrum.hires_disp[hi_idx];
                         let bx = db_to_left_x(disp_db).clamp(x0, seam_x);
                         window.paint_quad(PaintQuad {
                             bounds: Bounds::new(
@@ -599,28 +600,28 @@ pub fn render_fused_spec_canvas(
 #[cfg(test)]
 mod tests {
     use super::{SONO_COLS, SONO_STEP_SECS, SpectrogramState};
-    use crate::spectrum::{BAND_HIRES_EXTRA, BAND_HIRES_N, SpectrumState};
+    use crate::spectrum::{HIRES_TOTAL, SpectrumState};
 
     #[test]
     fn spectrogram_ring_records_newest_at_age_zero_and_wraps_cleanly() {
         let mut sono = SpectrogramState::new();
         let mut spec = SpectrumState::new(-72.0);
-        assert_eq!(sono.sample_db(0, 10), -120.0);
+        assert_eq!(sono.sample_db(0, 40), -120.0);
 
         for step_i in 0..(SONO_COLS + 12) {
-            spec.disp[10] = -60.0 + (step_i % 50) as f32;
-            spec.hi_disp[BAND_HIRES_EXTRA - 1] = -30.0;
+            spec.hires_disp[40] = -60.0 + (step_i % 50) as f32;
+            spec.hires_disp[HIRES_TOTAL - 1] = -30.0;
             sono.step(SONO_STEP_SECS, true, &spec);
         }
 
         let last_val = -60.0 + ((SONO_COLS + 11) % 50) as f32;
-        assert!((sono.sample_db(0, 10) - last_val).abs() < 1e-4);
-        assert!((sono.sample_db(0, BAND_HIRES_N - 1) - (-30.0)).abs() < 1e-4);
+        assert!((sono.sample_db(0, 40) - last_val).abs() < 1e-4);
+        assert!((sono.sample_db(0, HIRES_TOTAL - 1) - (-30.0)).abs() < 1e-4);
 
         let prev_val = -60.0 + ((SONO_COLS + 10) % 50) as f32;
-        assert!((sono.sample_db(1, 10) - prev_val).abs() < 1e-4);
+        assert!((sono.sample_db(1, 40) - prev_val).abs() < 1e-4);
 
         sono.clear();
-        assert_eq!(sono.sample_db(0, 10), -120.0);
+        assert_eq!(sono.sample_db(0, 40), -120.0);
     }
 }

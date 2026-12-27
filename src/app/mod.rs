@@ -20,7 +20,7 @@ use crate::library::{SortMode, TrackEntry, collect_track_metas, track_key};
 use crate::loudness_view::LoudnessState;
 use crate::shuffle::ShuffleRng;
 use crate::spectrogram::{SpectrogramState, SpectrogramTexCache};
-use crate::spectrum::SpectrumState;
+use crate::spectrum::{SpectrumState, SplitSpectrumStyle};
 use crate::stereo::{AnalyzerViewMode, StereoState};
 use crate::storage::{
     AppSettings, flush_library_saves, load_library, save_library_async, save_settings,
@@ -208,6 +208,7 @@ pub(crate) struct LinvernoApp {
     pub(crate) dark: bool,
     pub(crate) page: Page,
     pub(crate) analyzer_view: AnalyzerViewMode,
+    pub(crate) split_style: SplitSpectrumStyle,
     pub(crate) order: PlayOrder,
     pub(crate) exclusive: bool,
     pub(crate) dsd_mode: DsdMode,
@@ -275,8 +276,9 @@ pub(crate) struct LinvernoApp {
     pub(crate) loudness: LoudnessState,
     pub(crate) wave_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     theme_anim: Option<ThemeTransition>,
-    pub(crate) tab_anim: SlideAnim,  // 0.0 = Analyzer, 1.0 = Library
-    pub(crate) view_anim: SlideAnim, // 0.0 = SPLIT, 1.0 = SPEC, 2.0 = LUFS
+    pub(crate) tab_anim: SlideAnim,         // 0.0 = Analyzer, 1.0 = Library
+    pub(crate) view_anim: SlideAnim,        // 0.0 = SPLIT, 1.0 = SPEC, 2.0 = LUFS
+    pub(crate) split_style_anim: SlideAnim, // 0.0 = BARS, 1.0 = FFT
     raf_running: bool,
     last_frame: Instant,
     pub(crate) fps_budget_ms: f32,
@@ -312,6 +314,7 @@ impl LinvernoApp {
     ) -> Self {
         let dsd_mode = DsdMode::from_str(&settings.dsd_mode);
         let analyzer_view = AnalyzerViewMode::from_str(&settings.analyzer_view);
+        let split_style = SplitSpectrumStyle::from_str(&settings.split_spectrum_style);
         let engine = AudioEngine::new(
             settings.volume_pct,
             settings.exclusive,
@@ -463,6 +466,7 @@ impl LinvernoApp {
             dark: settings.dark,
             page: Page::Analyzer,
             analyzer_view,
+            split_style,
             order: PlayOrder::from_idx(settings.order_idx),
             exclusive: settings.exclusive,
             dsd_mode,
@@ -522,6 +526,7 @@ impl LinvernoApp {
             theme_anim: None,
             tab_anim: SlideAnim::new(0.0, 0.24),
             view_anim: SlideAnim::with_max(initial_view_pos, 0.22, 2.0),
+            split_style_anim: SlideAnim::new(split_style.slide_pos(), 0.20),
             raf_running: false,
             last_frame: now,
             fps_budget_ms: 0.0,
@@ -830,6 +835,22 @@ impl LinvernoApp {
         cx.notify();
     }
 
+    pub(crate) fn set_split_style(
+        &mut self,
+        style: SplitSpectrumStyle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.split_style == style {
+            return;
+        }
+        self.split_style = style;
+        self.split_style_anim.animate_to(style.slide_pos());
+        self.persist_settings();
+        self.ensure_raf(window, cx);
+        cx.notify();
+    }
+
     fn build_settings_snapshot(&self) -> AppSettings {
         let last_track_key = self.current_track().map(|t| t.path_key.clone());
         AppSettings {
@@ -837,6 +858,7 @@ impl LinvernoApp {
             volume_pct: self.volume_pct,
             db_floor: self.spectrum.db_floor,
             analyzer_view: self.analyzer_view.as_str().to_string(),
+            split_spectrum_style: self.split_style.as_str().to_string(),
             fps_cap: self.fps_cap,
             exclusive: self.exclusive,
             dsd_mode: self.dsd_mode.as_str().to_string(),

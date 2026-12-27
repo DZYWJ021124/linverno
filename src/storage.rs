@@ -18,6 +18,10 @@ fn default_analyzer_view() -> String {
     "spectrum".to_string()
 }
 
+fn default_split_spectrum_style() -> String {
+    "bars".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -26,6 +30,8 @@ pub struct AppSettings {
     pub db_floor: f32,
     #[serde(default = "default_analyzer_view")]
     pub analyzer_view: String,
+    #[serde(default = "default_split_spectrum_style")]
+    pub split_spectrum_style: String,
     pub fps_cap: u32,
     pub exclusive: bool,
     pub dsd_mode: String,
@@ -57,6 +63,7 @@ impl Default for AppSettings {
             volume_pct: 80.0,
             db_floor: -72.0,
             analyzer_view: default_analyzer_view(),
+            split_spectrum_style: default_split_spectrum_style(),
             fps_cap: 60,
             exclusive: false,
             dsd_mode: "DoP".to_string(),

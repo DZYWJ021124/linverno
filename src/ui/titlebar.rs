@@ -12,7 +12,7 @@ use gpui_kit::*;
 use crate::audio::{DsdMode, NormSource, format_gain_db};
 use crate::fonts::{FONT_BRAND, FONT_MONO};
 use crate::library::PlaylistExportScope;
-use crate::spectrum::ClipLevel;
+use crate::spectrum::{ClipLevel, SplitSpectrumStyle};
 use crate::stereo::AnalyzerViewMode;
 use crate::theme::{Palette, lerp_color};
 use crate::ui::{
@@ -424,6 +424,7 @@ impl LinvernoApp {
                     fps_cap,
                     db_floor,
                     analyzer_view,
+                    split_style,
                     exclusive,
                     dsd_mode,
                     norm_on,
@@ -452,6 +453,7 @@ impl LinvernoApp {
                         s.fps_cap,
                         s.spectrum.db_floor,
                         s.analyzer_view,
+                        s.split_style,
                         s.exclusive,
                         s.dsd_mode,
                         s.norm_on,
@@ -853,7 +855,36 @@ impl LinvernoApp {
                                     })),
                                 );
                             }
-                            (AnalyzerViewMode::ALL.len(), 0, 236.0_f32, b)
+                            b = b.child(sep_line());
+                            for (j, (lbl, style)) in [
+                                ("SPLIT: 155 Bars (1/15-Oct)", SplitSpectrumStyle::Bars),
+                                ("SPLIT: Hi-Res FFT Curve", SplitSpectrumStyle::Fft),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let es = e_menu.clone();
+                                b = b.child(
+                                    sub_row(
+                                        ("set-split-style", j),
+                                        lbl.to_string(),
+                                        None,
+                                        split_style == style,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        es.update(cx, |t, cx| {
+                                            t.settings_submenu = None;
+                                            t.set_split_style(style, win, cx);
+                                            if t.analyzer_view != AnalyzerViewMode::Split {
+                                                t.set_analyzer_view(AnalyzerViewMode::Split, win, cx);
+                                            }
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
+                                );
+                            }
+                            (AnalyzerViewMode::ALL.len() + 2, 1, 248.0_f32, b)
                         }
                         4 => {
                             let mut b = v_flex().w_full();
@@ -1523,7 +1554,7 @@ mod tests {
             (0, 16, 1), // Output Device (14 devices -> clamped + scrollable)
             (1, 2, 0),  // WASAPI Mode
             (2, 3, 0),  // DSD Output
-            (3, 3, 0),  // Analyzer View (SPLIT / SPEC / LUFS)
+            (3, 5, 1),  // Analyzer View (SPLIT / SPEC / LUFS + SPLIT Bars / FFT)
             (4, 3, 0),  // Spectrum Range
             (5, 5, 0),  // Refresh Rate
             (6, 6, 2),  // Loudness Norm

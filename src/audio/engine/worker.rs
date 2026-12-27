@@ -288,11 +288,11 @@ impl PlaybackWorker {
             g.fft_sample_rate = self.fft.sample_rate;
             if reported_playing {
                 g.bands_db = self.fft.bands_db;
-                g.bands_hi_db = self.fft.bands_hi_db;
+                g.hires_db = self.fft.hires_db;
                 g.stereo = self.fft.stereo;
             } else {
                 g.bands_db.fill(-120.0);
-                g.bands_hi_db.fill(-120.0);
+                g.hires_db.fill(-120.0);
                 g.stereo = crate::stereo::StereoFrame::default();
             }
             g.loudness = self.fft.live_loudness.snapshot.clone();

@@ -5,7 +5,9 @@ use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
 use crate::audio::loudness::LiveLoudnessMeter;
-use crate::spectrum::{BAND_HIRES_EXTRA, BAND_N, BANDS_PER_DECADE, band_freq_bounds};
+use crate::spectrum::{
+    BAND_N, BANDS_PER_DECADE, HIRES_N, HIRES_TOTAL, band_freq_bounds, hires_col_freq_bounds,
+};
 use crate::stereo::{STEREO_BINS, STEREO_HI_HZ, STEREO_LO_HZ, StereoFrame};
 
 /// Ring buffer holds 65536 mono samples (~1.48 s @ 44.1 kHz, ~682 ms @ 96 kHz, ~341 ms @ 192 kHz),
@@ -187,6 +189,129 @@ impl FftTier {
 
         int_p.max(peak_p).max(1e-16)
     }
+
+    /// Samples a single high-resolution raw-bin FFT column `[lo_hz, hi_hz]` calibrated with
+    /// `peak_scale` (`1.0` == `0.0 dBFS` sine at every frequency):
+    /// - Sparse bass zone (`hi_f - lo_f <= 1.05` bins): Fritsch-Carlson monotone cubic Hermite
+    ///   interpolation in log-power across `2×` zero-padded raw bins (silky bass slope, zero overshoot),
+    ///   plus exact local parabolic peak refinement so low-frequency fundamentals read `0.0 dB`.
+    /// - Dense mid/high zone (`hi_f - lo_f > 1.05` bins): exact half-open MAX over owned integer bins
+    ///   `[lo_f, hi_f)` plus local parabolic peak refinement, preserving razor-sharp 1-column harmonic
+    ///   needles and deep inter-harmonic valleys with zero aliasing or peak-widening.
+    fn sample_hires_col_pow(
+        &self,
+        bin_pow: &[f64],
+        lo_hz: f32,
+        mid_hz: f32,
+        hi_hz: f32,
+        sample_rate: u32,
+    ) -> f64 {
+        let half = self.fft_size / 2;
+        if half < 4 {
+            return 1e-16;
+        }
+        let max_bin = (half - 1) as f64;
+        let bin_hz = (sample_rate as f64) / (self.fft_size as f64);
+        let lo_f = (lo_hz as f64) / bin_hz;
+        let hi_f = (hi_hz as f64) / bin_hz;
+        if lo_f >= max_bin {
+            return 1e-16;
+        }
+        let hi_c = hi_f.min(max_bin);
+        let mid_f = ((mid_hz as f64) / bin_hz).clamp(1.0, max_bin);
+
+        let mut peak_raw = 0.0_f64;
+
+        if hi_c - lo_f <= 1.05 {
+            // Smooth monotone cubic log-power interpolation between 2x zero-padded Hann bins
+            let bc = mid_f.clamp(1.0, max_bin - 1.0);
+            let i = bc.floor() as usize;
+            let t = bc - i as f64;
+            let lp = |idx: usize| -> f64 { (bin_pow[idx] + 1e-30).ln() };
+            let interp_log = if i >= 2 && i + 2 < half {
+                let y0 = lp(i - 1);
+                let y1 = lp(i);
+                let y2 = lp(i + 1);
+                let y3 = lp(i + 2);
+                let d0 = y1 - y0;
+                let d1 = y2 - y1;
+                let d2 = y3 - y2;
+                let mut m1 = if d0 * d1 > 0.0 {
+                    2.0 * d0 * d1 / (d0 + d1)
+                } else {
+                    0.0
+                };
+                let mut m2 = if d1 * d2 > 0.0 {
+                    2.0 * d1 * d2 / (d1 + d2)
+                } else {
+                    0.0
+                };
+                if d1.abs() > 1e-9 {
+                    let a = m1 / d1;
+                    let b = m2 / d1;
+                    let r2 = a * a + b * b;
+                    if r2 > 9.0 {
+                        let tau = 3.0 / r2.sqrt();
+                        m1 = tau * a * d1;
+                        m2 = tau * b * d1;
+                    }
+                } else {
+                    m1 = 0.0;
+                    m2 = 0.0;
+                }
+                let t2 = t * t;
+                let t3 = t2 * t;
+                (2.0 * t3 - 3.0 * t2 + 1.0) * y1
+                    + (t3 - 2.0 * t2 + t) * m1
+                    + (-2.0 * t3 + 3.0 * t2) * y2
+                    + (t3 - t2) * m2
+            } else {
+                let y1 = lp(i);
+                let y2 = lp(i + 1);
+                y1 + (y2 - y1) * t
+            };
+            peak_raw = interp_log.exp();
+        }
+
+        // Exact integer bins owned by `[lo_f, hi_c]` (each raw bin belongs to its exact column)
+        let s = lo_f.ceil() as usize;
+        let e = hi_c.floor() as usize;
+        if s <= e && s < half {
+            let s_c = s.max(1);
+            let e_c = e.min(half - 1);
+            for k in s_c..=e_c {
+                if bin_pow[k] > peak_raw {
+                    peak_raw = bin_pow[k];
+                }
+            }
+        }
+
+        // Log-domain parabolic peak refinement ONLY when the refined peak `k + p` lands strictly
+        // inside this column `[lo_f, hi_c]` (keeps needles 1 column wide & exact 0.0 dB).
+        let k_lo = (lo_f.floor() as usize).clamp(1, half - 2);
+        let k_hi = (hi_c.ceil() as usize).clamp(k_lo, half - 2);
+        for k in k_lo..=k_hi {
+            let b = bin_pow[k];
+            if b > 1e-24 && b >= bin_pow[k - 1] && b >= bin_pow[k + 1] {
+                let la = (bin_pow[k - 1] + 1e-30).ln();
+                let lb = (b + 1e-30).ln();
+                let lc = (bin_pow[k + 1] + 1e-30).ln();
+                let den = la - 2.0 * lb + lc;
+                if den < -1e-12 {
+                    let p = (0.5 * (la - lc) / den).clamp(-0.5, 0.5);
+                    let peak_f = k as f64 + p;
+                    if peak_f >= lo_f && peak_f <= hi_c {
+                        let est = (lb - 0.25 * (la - lc) * p).exp();
+                        if est > peak_raw {
+                            peak_raw = est;
+                        }
+                    }
+                }
+            }
+        }
+
+        (peak_raw * self.peak_scale).max(1e-16)
+    }
 }
 
 #[inline]
@@ -282,10 +407,13 @@ pub struct FftAnalyzer {
     lo_hz: [f32; BAND_N],
     hi_hz: [f32; BAND_N],
     mid_hz: [f32; BAND_N],
-    lo_hz_ext: [f32; BAND_HIRES_EXTRA],
-    hi_hz_ext: [f32; BAND_HIRES_EXTRA],
+    hires_lo_hz: [f32; HIRES_TOTAL],
+    hires_mid_hz: [f32; HIRES_TOTAL],
+    hires_hi_hz: [f32; HIRES_TOTAL],
     pub bands_db: [f32; BAND_N],
-    pub bands_hi_db: [f32; BAND_HIRES_EXTRA],
+    /// High-resolution raw-bin FFT spectrum (`HIRES_N = 620` audible `20 Hz..24 kHz` + `60`
+    /// ultrasonic `24..48 kHz` when `sample_rate > 48 kHz`), extracted from `pow_lo` with zero extra FFTs.
+    pub hires_db: [f32; HIRES_TOTAL],
     pub sample_rate: u32,
     pub rms: f32,
     pub rms_l: f32,
@@ -333,12 +461,14 @@ impl FftAnalyzer {
             mid_hz[i] = mid;
             hi_hz[i] = hi;
         }
-        let mut lo_hz_ext = [0.0_f32; BAND_HIRES_EXTRA];
-        let mut hi_hz_ext = [0.0_f32; BAND_HIRES_EXTRA];
-        for j in 0..BAND_HIRES_EXTRA {
-            let (lo, _, hi) = band_freq_bounds(BAND_N + j);
-            lo_hz_ext[j] = lo;
-            hi_hz_ext[j] = hi;
+        let mut hires_lo_hz = [0.0_f32; HIRES_TOTAL];
+        let mut hires_mid_hz = [0.0_f32; HIRES_TOTAL];
+        let mut hires_hi_hz = [0.0_f32; HIRES_TOTAL];
+        for j in 0..HIRES_TOTAL {
+            let (lo, mid, hi) = hires_col_freq_bounds(j);
+            hires_lo_hz[j] = lo;
+            hires_mid_hz[j] = mid;
+            hires_hi_hz[j] = hi;
         }
 
         Self {
@@ -368,10 +498,11 @@ impl FftAnalyzer {
             lo_hz,
             hi_hz,
             mid_hz,
-            lo_hz_ext,
-            hi_hz_ext,
+            hires_lo_hz,
+            hires_mid_hz,
+            hires_hi_hz,
             bands_db: [-120.0; BAND_N],
-            bands_hi_db: [-120.0; BAND_HIRES_EXTRA],
+            hires_db: [-120.0; HIRES_TOTAL],
             sample_rate: 48_000,
             rms: 0.0,
             rms_l: 0.0,
@@ -398,7 +529,7 @@ impl FftAnalyzer {
         self.last_clip_pos = None;
         self.pending_output_clip = false;
         self.bands_db.fill(-120.0);
-        self.bands_hi_db.fill(-120.0);
+        self.hires_db.fill(-120.0);
         self.rms = 0.0;
         self.rms_l = 0.0;
         self.rms_r = 0.0;
@@ -480,7 +611,7 @@ impl FftAnalyzer {
             self.clipped = false;
             if full_fft {
                 self.bands_db.fill(-120.0);
-                self.bands_hi_db.fill(-120.0);
+                self.hires_db.fill(-120.0);
             }
             return;
         }
@@ -666,19 +797,27 @@ impl FftAnalyzer {
             self.bands_db[i] = pow_to_db(p);
         }
 
-        // Ultrasonic Hi-Res bands (24–48 kHz) populated strictly when FFT sample rate > 48 kHz
-        if sample_rate > 48_000 {
-            for j in 0..BAND_HIRES_EXTRA {
-                let p = t_hi.sample_band_pow(
-                    &self.pow_hi,
-                    self.lo_hz_ext[j],
-                    self.hi_hz_ext[j],
-                    sample_rate,
-                );
-                self.bands_hi_db[j] = pow_to_db(p);
-            }
+        // High-resolution raw-bin FFT spectrum (`1/60`-octave log-mapped columns) extracted directly
+        // from `pow_lo` (`8192/16384`-pt Hann <= 64 kHz; `16384/32768`-pt > 64 kHz) — zero extra FFTs!
+        // Covers 20 Hz..24 kHz (`0..HIRES_N`) and auto-extends to 48 kHz (`HIRES_N..HIRES_TOTAL`)
+        // strictly when playback sample rate > 48 kHz.
+        let hires_len = if sample_rate > 48_000 {
+            HIRES_TOTAL
         } else {
-            self.bands_hi_db.fill(-120.0);
+            HIRES_N
+        };
+        for j in 0..hires_len {
+            let p = t_lo.sample_hires_col_pow(
+                &self.pow_lo,
+                self.hires_lo_hz[j],
+                self.hires_mid_hz[j],
+                self.hires_hi_hz[j],
+                sample_rate,
+            );
+            self.hires_db[j] = pow_to_db(p);
+        }
+        if hires_len < HIRES_TOTAL {
+            self.hires_db[hires_len..].fill(-120.0);
         }
     }
 
@@ -1298,5 +1437,81 @@ mod tests {
         assert_eq!(best_mid, 16, "1 kHz left mid must land at hard-left (16)");
         assert_eq!(best_hi, 48, "6 kHz right high must land at hard-right (48)");
         assert!(fft.stereo.corr_low > 0.95, "low band mono corr={}", fft.stereo.corr_low);
+    }
+
+    #[test]
+    fn hires_raw_fft_separates_adjacent_harmonics_and_calibrates_ultrasonic() {
+        // 1. Two adjacent 6 kHz harmonics only 140 Hz apart (both inside coarse 1/15-oct bar 124!):
+        //    Hi-Res raw-bin FFT must resolve TWO razor-sharp spires separated by a > 20 dB valley!
+        let sr = 48_000_u32;
+        let mut fft = FftAnalyzer::new();
+        let total = 16_384_usize;
+        let mut sig = Vec::with_capacity(total);
+        for n in 0..total {
+            let t = n as f32 / sr as f32;
+            let s1 = 0.5 * (2.0 * std::f32::consts::PI * 6000.0 * t).sin();
+            let s2 = 0.5 * (2.0 * std::f32::consts::PI * 6140.0 * t).sin();
+            sig.push(s1 + s2);
+        }
+        fft.push_interleaved(&sig, 1);
+        fft.compute(sr, 8192, true);
+
+        let col_for = |f: f32| -> usize {
+            (0..HIRES_N)
+                .min_by(|&a, &b| {
+                    (fft.hires_mid_hz[a] - f)
+                        .abs()
+                        .total_cmp(&(fft.hires_mid_hz[b] - f).abs())
+                })
+                .unwrap()
+        };
+        let c1 = col_for(6000.0);
+        let c2 = col_for(6140.0);
+        assert!(c2 >= c1 + 2, "expected valley column between 6000 Hz ({c1}) and 6140 Hz ({c2})");
+        let p1 = fft.hires_db[c1];
+        let p2 = fft.hires_db[c2];
+        let valley = fft.hires_db[(c1 + 1)..c2]
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            (p1 - (-6.02)).abs() < 0.75 && (p2 - (-6.02)).abs() < 0.75,
+            "0.5-amp sines should calibrate to -6.02 dB: p1={p1:.2}, p2={p2:.2}"
+        );
+        assert!(
+            valley < p1 - 20.0 && valley < p2 - 20.0,
+            "adjacent harmonics must have a deep valley: p1={p1:.1}, valley={valley:.1}, p2={p2:.1}"
+        );
+        // Ultrasonic slice stays silent at 48 kHz
+        assert!(fft.hires_db[HIRES_N..].iter().all(|&v| v <= -119.0));
+
+        // 2. 96 kHz Hi-Res ultrasonic 36 kHz 0 dBFS sine populates ultrasonic slice accurately
+        fft.clear();
+        let sr_hi = 96_000_u32;
+        let total_hi = 32_768_usize;
+        let mut sig_hi = Vec::with_capacity(total_hi);
+        for n in 0..total_hi {
+            let phase = 2.0 * std::f32::consts::PI * 36_000.0 * (n as f32) / (sr_hi as f32);
+            sig_hi.push(phase.sin());
+        }
+        fft.push_interleaved(&sig_hi, 1);
+        fft.compute(sr_hi, 16_384, true);
+        let best_hi = fft
+            .hires_db
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        assert!(best_hi.0 >= HIRES_N, "36 kHz sine must land in ultrasonic extension");
+        assert!(
+            (*best_hi.1 - 0.0).abs() < 0.75,
+            "0 dBFS 36 kHz sine expected ~0.0 dB, got {:.2}",
+            *best_hi.1
+        );
+        let f_hit = fft.hires_mid_hz[best_hi.0];
+        assert!(
+            (f_hit - 36_000.0).abs() / 36_000.0 < 0.02,
+            "36 kHz peak landed at {f_hit:.1} Hz"
+        );
     }
 }

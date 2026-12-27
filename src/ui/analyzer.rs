@@ -15,7 +15,7 @@ use crate::fonts::{FONT_MONO, FONT_TITLE, title_font_fallbacks};
 use crate::library::fmt_time;
 use crate::loudness_view::render_loudness_canvas;
 use crate::spectrogram::render_fused_spec_canvas;
-use crate::spectrum::{SpectrumState, render_spectrum_canvas};
+use crate::spectrum::{SpectrumState, SplitSpectrumStyle, render_spectrum_canvas};
 use crate::stereo::{AnalyzerViewMode, StereoLayout, high_band_color, render_stereo_canvas};
 use crate::tags::format_rate_khz;
 use crate::theme::Palette;
@@ -23,7 +23,7 @@ use crate::ui::{
     SegmentedToggleSpec, StudioKeyTone, StudioPopoverTrigger, cool_shadow_base, glacial_card_bg,
     glacial_card_border, glacial_card_shadows, glacial_card_top_color, glacial_popover_shadows,
     lerp_f32, mix_col, pal_darkness, recessed_bay_bg, recessed_bay_shadows,
-    sliding_segmented_toggle_3, studio_key,
+    sliding_segmented_toggle, sliding_segmented_toggle_3, studio_key,
 };
 use crate::waveform::{render_level_meter, render_waveform_canvas};
 use crate::{CoverLightbox, LinvernoApp, PlayOrder};
@@ -1056,7 +1056,41 @@ impl LinvernoApp {
                                 .child(lbl),
                         )
                 };
-                // 0.0 = SPLIT, 1.0 = SPEC, 2.0 = LUFS
+                let e_style_bars = cx.entity().clone();
+                let e_style_fft = cx.entity().clone();
+                let split_style_switcher = sliding_segmented_toggle(
+                    SegmentedToggleSpec {
+                        item_w: 44.0,
+                        item_h: 21.0,
+                        gap: 3.0,
+                        pad: 3.0,
+                        outer_r: 7.0,
+                        thumb_r: 4.5,
+                        font_size: 10.0,
+                    },
+                    self.split_style_anim.pos(),
+                    pal,
+                    (
+                        "split-style-bars",
+                        SplitSpectrumStyle::Bars.short_label(),
+                        move |win, app| {
+                            e_style_bars.update(app, |this, cx| {
+                                win.focus(&this.focus_handle, cx);
+                                this.set_split_style(SplitSpectrumStyle::Bars, win, cx);
+                            });
+                        },
+                    ),
+                    (
+                        "split-style-fft",
+                        SplitSpectrumStyle::Fft.short_label(),
+                        move |win, app| {
+                            e_style_fft.update(app, |this, cx| {
+                                win.focus(&this.focus_handle, cx);
+                                this.set_split_style(SplitSpectrumStyle::Fft, win, cx);
+                            });
+                        },
+                    ),
+                );
                 let view_slide = self.view_anim.pos();
                 let e_view_split = cx.entity().clone();
                 let e_view_spec = cx.entity().clone();
@@ -1105,6 +1139,7 @@ impl LinvernoApp {
                     ),
                 );
 
+                let split_style = self.split_style;
                 let main_vis_body: AnyElement = match view_mode {
                     AnalyzerViewMode::Spectrum => {
                         // Fused SPEC view: Left seam-anchored Vertical Spectrum (<- 0 dB) +
@@ -1182,6 +1217,7 @@ impl LinvernoApp {
                             }))
                             .child(render_spectrum_canvas(
                                 spec_snapshot,
+                                split_style,
                                 self.spec_hover_pos,
                                 pal,
                             ));
@@ -1365,7 +1401,20 @@ impl LinvernoApp {
                                         )
                                     }),
                             )
-                            .child(view_switcher),
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when(view_mode == AnalyzerViewMode::Split, |row| {
+                                        row.child(split_style_switcher).child(
+                                            div()
+                                                .w(px(1.0))
+                                                .h(px(14.0))
+                                                .bg(pal.line.alpha(lerp_f32(0.75, 0.55, d))),
+                                        )
+                                    })
+                                    .child(view_switcher),
+                            ),
                     )
                     // Main visualization body
                     .child(

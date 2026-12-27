@@ -106,7 +106,6 @@ pub struct SpectrumState {
     /// `fft_sample_rate > 48_000`.
     pub hi_disp: [f32; BAND_HIRES_EXTRA],
     pub hi_res_active: bool,
-    pub sample_rate: u32,
     pub db_floor: f32,
     pub level_l: f32,
     pub level_r: f32,
@@ -133,7 +132,6 @@ impl SpectrumState {
             peak_vel: [0.0; BAND_N],
             hi_disp: [floor; BAND_HIRES_EXTRA],
             hi_res_active: false,
-            sample_rate: 48_000,
             db_floor: floor,
             level_l: 0.0,
             level_r: 0.0,
@@ -205,7 +203,6 @@ impl SpectrumState {
         clipped: bool,
     ) {
         if fft_sample_rate > 0 {
-            self.sample_rate = fft_sample_rate;
             self.hi_res_active = fft_sample_rate > 48_000;
         } else if !has_content {
             self.hi_res_active = false;
@@ -542,66 +539,73 @@ pub(crate) fn band_curve_smoothness(band_idx: usize) -> f32 {
     }
 }
 
-/// Computes Fritsch-Carlson monotone cubic Hermite tangents `dy/dx` for strictly increasing `xs`.
-/// Guarantees exact point interpolation (every data point is hit verbatim) with zero overshoot
-/// or peak-shaving at sharp local extrema (`m[i] = 0` at every peak and valley).
-fn compute_monotone_tangents(xs: &[f32], ys: &[f32]) -> Vec<f32> {
-    let n = xs.len();
+/// Computes Fritsch-Carlson monotone cubic Hermite tangents directly into `out` (zero temporary
+/// heap allocations). Guarantees exact point interpolation with zero overshoot or peak-shaving
+/// at sharp local extrema (`out[i] = 0` at every peak and valley).
+///
+/// When `vertical == false`, treats `x` as strictly increasing (`dy/dx`); when `vertical == true`,
+/// treats `y` as strictly increasing (`dx/dy`).
+pub(crate) fn compute_monotone_tangents_into(pts: &[(f32, f32)], vertical: bool, out: &mut [f32]) {
+    let n = pts.len();
+    debug_assert!(out.len() >= n);
     if n < 2 {
-        return vec![0.0; n];
-    }
-    let mut sec = vec![0.0_f32; n - 1];
-    for i in 0..n - 1 {
-        let dx = xs[i + 1] - xs[i];
-        sec[i] = if dx.abs() > 1e-5 {
-            (ys[i + 1] - ys[i]) / dx
-        } else {
-            0.0
-        };
+        for v in out.iter_mut().take(n) {
+            *v = 0.0;
+        }
+        return;
     }
 
-    let mut m = vec![0.0_f32; n];
-    m[0] = sec[0];
-    m[n - 1] = sec[n - 2];
-    for i in 1..n - 1 {
-        let s0 = sec[i - 1];
-        let s1 = sec[i];
-        if s0 * s1 <= 0.0 {
-            // Exact local extremum (peak or valley): horizontal tangent -> zero overshoot!
-            m[i] = 0.0;
+    let secant = |a: (f32, f32), b: (f32, f32)| -> f32 {
+        let (dx, dy) = if vertical {
+            (b.1 - a.1, b.0 - a.0)
         } else {
-            // Harmonic mean bounded strictly inside monotone cone
-            m[i] = (2.0 * s0 * s1) / (s0 + s1);
-        }
+            (b.0 - a.0, b.1 - a.1)
+        };
+        if dx.abs() > 1e-5 { dy / dx } else { 0.0 }
+    };
+
+    let mut prev_s = secant(pts[0], pts[1]);
+    out[0] = prev_s;
+    for i in 1..n - 1 {
+        let next_s = secant(pts[i], pts[i + 1]);
+        out[i] = if prev_s * next_s > 0.0 {
+            (2.0 * prev_s * next_s) / (prev_s + next_s)
+        } else {
+            // Exact local extremum (peak or valley): horizontal tangent -> zero overshoot!
+            0.0
+        };
+        prev_s = next_s;
     }
+    out[n - 1] = prev_s;
 
     // Fritsch-Carlson overshoot clamp (`alpha^2 + beta^2 <= 9`)
     for i in 0..n - 1 {
-        let s = sec[i];
+        let s = secant(pts[i], pts[i + 1]);
         if s.abs() < 1e-6 {
-            m[i] = 0.0;
-            m[i + 1] = 0.0;
+            out[i] = 0.0;
+            out[i + 1] = 0.0;
         } else {
-            let a = m[i] / s;
-            let b = m[i + 1] / s;
+            let a = out[i] / s;
+            let b = out[i + 1] / s;
             let r2 = a * a + b * b;
             if r2 > 9.0 {
                 let tau = 3.0 / r2.sqrt();
-                m[i] = tau * a * s;
-                m[i + 1] = tau * b * s;
+                out[i] = tau * a * s;
+                out[i + 1] = tau * b * s;
             }
         }
     }
-    m
 }
 
-/// Traces an exact-interpolating monotone cubic Hermite curve for **horizontal charts**
-/// (`x` strictly increasing, `y = f(x)`), using optional per-point smoothness `smooth[i] ∈ [0, 1]`.
-pub(crate) fn trace_exact_curve_x(
+/// Traces an exact-interpolating monotone cubic Hermite curve using precomputed `tangents`
+/// (allowing a curve's fill and stroke passes to share one tangent pass with zero extra math).
+pub(crate) fn trace_exact_curve_with_tangents(
     pb: &mut PathBuilder,
     pts: &[(f32, f32)],
+    tangents: &[f32],
     smooth: Option<&[f32]>,
     default_smooth: f32,
+    vertical: bool,
     move_first: bool,
 ) {
     let n = pts.len();
@@ -621,74 +625,20 @@ pub(crate) fn trace_exact_curve_x(
         return;
     }
 
-    let xs: Vec<f32> = pts.iter().map(|p| p.0).collect();
-    let ys: Vec<f32> = pts.iter().map(|p| p.1).collect();
-    let tangents = compute_monotone_tangents(&xs, &ys);
-
     for i in 0..n - 1 {
         let (x0, y0) = pts[i];
         let (x1, y1) = pts[i + 1];
-        let dx = x1 - x0;
         let k = smooth
             .and_then(|s| s.get(i).zip(s.get(i + 1)).map(|(a, b)| 0.5 * (a + b)))
             .unwrap_or(default_smooth)
             .clamp(0.0, 1.0);
-        let h = (dx / 3.0) * k;
-        let c1x = x0 + h;
-        let c1y = y0 + tangents[i] * h;
-        let c2x = x1 - h;
-        let c2y = y1 - tangents[i + 1] * h;
-        pb.cubic_bezier_to(
-            point(px(x1), px(y1)),
-            point(px(c1x), px(c1y)),
-            point(px(c2x), px(c2y)),
-        );
-    }
-}
-
-/// Traces an exact-interpolating monotone cubic Hermite curve for **vertical charts**
-/// (`y` strictly increasing top→bottom, `x = f(y)`), used by the left seam-anchored `SPEC` view.
-pub(crate) fn trace_exact_curve_y(
-    pb: &mut PathBuilder,
-    pts: &[(f32, f32)],
-    smooth: Option<&[f32]>,
-    default_smooth: f32,
-    move_first: bool,
-) {
-    let n = pts.len();
-    if n == 0 {
-        return;
-    }
-    if move_first {
-        pb.move_to(point(px(pts[0].0), px(pts[0].1)));
-    } else {
-        pb.line_to(point(px(pts[0].0), px(pts[0].1)));
-    }
-    if n == 1 {
-        return;
-    }
-    if n == 2 {
-        pb.line_to(point(px(pts[1].0), px(pts[1].1)));
-        return;
-    }
-
-    let ys: Vec<f32> = pts.iter().map(|p| p.1).collect();
-    let xs: Vec<f32> = pts.iter().map(|p| p.0).collect();
-    let tangents = compute_monotone_tangents(&ys, &xs);
-
-    for i in 0..n - 1 {
-        let (x0, y0) = pts[i];
-        let (x1, y1) = pts[i + 1];
-        let dy = y1 - y0;
-        let k = smooth
-            .and_then(|s| s.get(i).zip(s.get(i + 1)).map(|(a, b)| 0.5 * (a + b)))
-            .unwrap_or(default_smooth)
-            .clamp(0.0, 1.0);
-        let h = (dy / 3.0) * k;
-        let c1x = x0 + tangents[i] * h;
-        let c1y = y0 + h;
-        let c2x = x1 - tangents[i + 1] * h;
-        let c2y = y1 - h;
+        let (c1x, c1y, c2x, c2y) = if vertical {
+            let h = ((y1 - y0) / 3.0) * k;
+            (x0 + tangents[i] * h, y0 + h, x1 - tangents[i + 1] * h, y1 - h)
+        } else {
+            let h = ((x1 - x0) / 3.0) * k;
+            (x0 + h, y0 + tangents[i] * h, x1 - h, y1 - tangents[i + 1] * h)
+        };
         pb.cubic_bezier_to(
             point(px(x1), px(y1)),
             point(px(c1x), px(c1y)),
@@ -1230,23 +1180,24 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
 mod tests {
     use super::{
         BAND_N, ClipLevel, PEAK_HOLD_SECS, SpectrumState, band_curve_smoothness, band_freq_bounds,
-        compute_monotone_tangents, compute_smooth_bar_grid, freq_grid,
+        compute_monotone_tangents_into, compute_smooth_bar_grid, freq_grid,
     };
 
     #[test]
     fn monotone_hermite_preserves_exact_extrema_and_three_band_smoothness() {
         // Sharp isolated spike [0, 0, 20, 0, 0]: local peak & valley tangents must be strictly 0
         // so the interpolating cubic Bezier passes verbatim through y = 20 with zero overshoot.
-        let xs = [0.0_f32, 1.0, 2.0, 3.0, 4.0];
-        let ys = [0.0_f32, 0.0, 20.0, 0.0, 0.0];
-        let m = compute_monotone_tangents(&xs, &ys);
+        let pts = [(0.0_f32, 0.0), (1.0, 0.0), (2.0, 20.0), (3.0, 0.0), (4.0, 0.0)];
+        let mut m = [0.0_f32; 5];
+        compute_monotone_tangents_into(&pts, false, &mut m);
         assert_eq!(m[1], 0.0);
         assert_eq!(m[2], 0.0, "peak tangent must be zero to prevent overshoot");
         assert_eq!(m[3], 0.0);
 
         // Monotonic step must produce positive bounded tangents
-        let ys_mono = [0.0_f32, 2.0, 12.0, 14.0, 14.0];
-        let m_mono = compute_monotone_tangents(&xs, &ys_mono);
+        let pts_mono = [(0.0_f32, 0.0), (1.0, 2.0), (2.0, 12.0), (3.0, 14.0), (4.0, 14.0)];
+        let mut m_mono = [0.0_f32; 5];
+        compute_monotone_tangents_into(&pts_mono, false, &mut m_mono);
         assert!(m_mono[1] > 0.0 && m_mono[2] > 0.0);
         assert_eq!(m_mono[3], 0.0);
 

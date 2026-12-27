@@ -229,8 +229,8 @@ pub(crate) fn format_volume_db(pct: f32) -> String {
     }
 }
 
-/// Geometry specification for a 2-option 3D recessed sliding segmented toggle
-/// (shared by `ANALYZER | LIBRARY` in the header and `SPLIT | SPEC` in the analyzer card).
+/// Geometry specification for a 3D recessed sliding segmented toggle
+/// (shared by `ANALYZER | LIBRARY` in the header and `SPLIT | SPEC | LUFS` in the analyzer card).
 #[derive(Clone, Copy)]
 pub(crate) struct SegmentedToggleSpec {
     pub item_w: f32,
@@ -242,41 +242,45 @@ pub(crate) struct SegmentedToggleSpec {
     pub font_size: f32,
 }
 
-/// Builds a 2-option recessed bay with a borderless, raised 3D frost-cyan sliding thumb and
-/// equal-width color-crossfading labels (`slide_pos`: `0.0` = left active, `1.0` = right active).
-pub(crate) fn sliding_segmented_toggle(
+type SegmentedToggleItem = (&'static str, &'static str, Box<dyn Fn(&mut Window, &mut App)>);
+
+fn sliding_segmented_toggle_items(
     spec: SegmentedToggleSpec,
     slide_pos: f32,
     pal: Palette,
-    left: (&'static str, &'static str, impl Fn(&mut Window, &mut App) + 'static),
-    right: (&'static str, &'static str, impl Fn(&mut Window, &mut App) + 'static),
+    items: Vec<SegmentedToggleItem>,
 ) -> impl IntoElement {
-    let slide = slide_pos.clamp(0.0, 1.0);
+    let max_pos = items.len().saturating_sub(1) as f32;
+    let slide = slide_pos.clamp(0.0, max_pos);
     let (thumb_bg, thumb_shadows) = sliding_tab_thumb_style(pal);
     let thumb_left = spec.pad + slide * (spec.item_w + spec.gap);
 
-    let make_label = |id: &'static str,
-                      lbl: &'static str,
-                      weight: f32,
-                      on_click: Box<dyn Fn(&mut Window, &mut App)>| {
+    let mut row = gpui_kit::component::h_flex()
+        .relative()
+        .items_center()
+        .gap(px(spec.gap));
+    for (idx, (id, lbl, on_click)) in items.into_iter().enumerate() {
+        let weight = (1.0 - (slide - idx as f32).abs()).clamp(0.0, 1.0);
         let fg = mix_col(pal.muted, pal.accent, weight);
         let hover_fg = mix_col(pal.text, pal.accent, weight);
-        div()
-            .id(id)
-            .w(px(spec.item_w))
-            .h(px(spec.item_h))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .rounded(px(spec.thumb_r))
-            .text_size(px(spec.font_size))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(fg)
-            .hover(move |s| s.text_color(hover_fg))
-            .on_click(move |_, win, app| on_click(win, app))
-            .child(lbl)
-    };
+        row = row.child(
+            div()
+                .id(id)
+                .w(px(spec.item_w))
+                .h(px(spec.item_h))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .rounded(px(spec.thumb_r))
+                .text_size(px(spec.font_size))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .hover(move |s| s.text_color(hover_fg))
+                .on_click(move |_, win, app| on_click(win, app))
+                .child(lbl),
+        );
+    }
 
     div()
         .relative()
@@ -297,18 +301,29 @@ pub(crate) fn sliding_segmented_toggle(
                 .bg(thumb_bg)
                 .shadow(thumb_shadows),
         )
-        .child(
-            gpui_kit::component::h_flex()
-                .relative()
-                .items_center()
-                .gap(px(spec.gap))
-                .child(make_label(left.0, left.1, 1.0 - slide, Box::new(left.2)))
-                .child(make_label(right.0, right.1, slide, Box::new(right.2))),
-        )
+        .child(row)
 }
 
-/// Builds a 3-option recessed bay with a raised 3D frost-cyan sliding thumb (`slide_pos` in
-/// `0.0..=2.0`: `0.0` = first, `1.0` = second, `2.0` = third), used by `SPLIT | SPEC | LUFS`.
+/// Builds a 2-option recessed bay with a raised 3D frost-cyan sliding thumb (`0.0` .. `1.0`).
+pub(crate) fn sliding_segmented_toggle(
+    spec: SegmentedToggleSpec,
+    slide_pos: f32,
+    pal: Palette,
+    left: (&'static str, &'static str, impl Fn(&mut Window, &mut App) + 'static),
+    right: (&'static str, &'static str, impl Fn(&mut Window, &mut App) + 'static),
+) -> impl IntoElement {
+    sliding_segmented_toggle_items(
+        spec,
+        slide_pos,
+        pal,
+        vec![
+            (left.0, left.1, Box::new(left.2)),
+            (right.0, right.1, Box::new(right.2)),
+        ],
+    )
+}
+
+/// Builds a 3-option recessed bay with a raised 3D frost-cyan sliding thumb (`0.0` .. `2.0`).
 pub(crate) fn sliding_segmented_toggle_3(
     spec: SegmentedToggleSpec,
     slide_pos: f32,
@@ -317,69 +332,73 @@ pub(crate) fn sliding_segmented_toggle_3(
     opt1: (&'static str, &'static str, impl Fn(&mut Window, &mut App) + 'static),
     opt2: (&'static str, &'static str, impl Fn(&mut Window, &mut App) + 'static),
 ) -> impl IntoElement {
-    let slide = slide_pos.clamp(0.0, 2.0);
-    let (thumb_bg, thumb_shadows) = sliding_tab_thumb_style(pal);
-    let thumb_left = spec.pad + slide * (spec.item_w + spec.gap);
+    sliding_segmented_toggle_items(
+        spec,
+        slide_pos,
+        pal,
+        vec![
+            (opt0.0, opt0.1, Box::new(opt0.2)),
+            (opt1.0, opt1.1, Box::new(opt1.2)),
+            (opt2.0, opt2.1, Box::new(opt2.2)),
+        ],
+    )
+}
 
-    let make_label = |id: &'static str,
-                      lbl: &'static str,
-                      slot_idx: f32,
-                      on_click: Box<dyn Fn(&mut Window, &mut App)>| {
-        let weight = (1.0 - (slide - slot_idx).abs()).clamp(0.0, 1.0);
-        let fg = mix_col(pal.muted, pal.accent, weight);
-        let hover_fg = mix_col(pal.text, pal.accent, weight);
-        div()
-            .id(id)
-            .w(px(spec.item_w))
-            .h(px(spec.item_h))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .rounded(px(spec.thumb_r))
-            .text_size(px(spec.font_size))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(fg)
-            .hover(move |s| s.text_color(hover_fg))
-            .on_click(move |_, win, app| on_click(win, app))
-            .child(lbl)
+/// Horizontal text anchor for canvas monospace instrument labels.
+#[derive(Clone, Copy)]
+pub(crate) enum MonoAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Shapes and paints a single monospace canvas label anchored at `(x, y)` (shared across
+/// `SPEC`, `SPLIT` Polar Stereo Field, and `LUFS` canvas painters).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_mono_text(
+    window: &mut Window,
+    cx: &mut App,
+    font: &Font,
+    size_px: f32,
+    color: Hsla,
+    text: impl Into<SharedString>,
+    x: f32,
+    y: f32,
+    align: MonoAlign,
+) {
+    let s: SharedString = text.into();
+    let run = TextRun {
+        len: s.len(),
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
     };
-
-    div()
-        .relative()
-        .p(px(spec.pad))
-        .rounded(px(spec.outer_r))
-        .border_1()
-        .border_color(recessed_bay_border(pal))
-        .bg(recessed_bay_bg(pal))
-        .shadow(recessed_bay_shadows(pal))
-        .child(
-            div()
-                .absolute()
-                .top(px(spec.pad))
-                .left(px(thumb_left))
-                .w(px(spec.item_w))
-                .h(px(spec.item_h))
-                .rounded(px(spec.thumb_r))
-                .bg(thumb_bg)
-                .shadow(thumb_shadows),
-        )
-        .child(
-            gpui_kit::component::h_flex()
-                .relative()
-                .items_center()
-                .gap(px(spec.gap))
-                .child(make_label(opt0.0, opt0.1, 0.0, Box::new(opt0.2)))
-                .child(make_label(opt1.0, opt1.1, 1.0, Box::new(opt1.2)))
-                .child(make_label(opt2.0, opt2.1, 2.0, Box::new(opt2.2))),
-        )
+    let shaped = window
+        .text_system()
+        .shape_line(s, px(size_px), &[run], None);
+    let tw: f32 = shaped.width.into();
+    let draw_x = match align {
+        MonoAlign::Left => x,
+        MonoAlign::Center => x - tw * 0.5,
+        MonoAlign::Right => x - tw,
+    };
+    let _ = shaped.paint(
+        point(px(draw_x), px(y)),
+        px(size_px + 3.0),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
 }
 
 // ── Physical 3D Recessed Studio Bar Meters (shared by Polar Stereo Field & LUFS Telemetry) ──
 
 /// Paints a sculpted 3D recessed instrument groove (bottom outer catchlight lip + concave shaded
 /// track channel + crisp perimeter bevel + upper inner cast shadow).
-pub(crate) fn paint_3d_meter_trough(
+fn paint_3d_meter_trough(
     window: &mut Window,
     pal: Palette,
     d: f32,

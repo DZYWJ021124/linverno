@@ -7,7 +7,8 @@ use crate::fonts::FONT_MONO;
 use crate::spectrum::normalize_db_floor;
 use crate::theme::{Palette, lerp_color};
 use crate::ui::{
-    lerp_f32, paint_3d_bipolar_meter, paint_3d_unipolar_meter, pal_darkness,
+    MonoAlign as StereoTextAlign, lerp_f32, paint_3d_bipolar_meter, paint_3d_unipolar_meter,
+    paint_mono_text, pal_darkness,
 };
 
 /// 65 angular sectors spanning `-90°` (index 0, `-S` anti-phase) through `-45°` (index 16, `L`),
@@ -556,13 +557,6 @@ fn format_azimuth_deg(deg: f32) -> SharedString {
     }
 }
 
-#[derive(Clone, Copy)]
-enum StereoTextAlign {
-    Left,
-    Center,
-    Right,
-}
-
 /// Per-frame drawing context shared by polar radar & telemetry block painters (eliminates 9
 /// `clippy::too_many_arguments` helper signatures and zero-copy shapes static `SharedString` labels).
 struct StereoPainter<'a, 'w, 'c> {
@@ -587,37 +581,8 @@ impl<'a, 'w, 'c> StereoPainter<'a, 'w, 'c> {
         y: f32,
         align: StereoTextAlign,
     ) {
-        let text: SharedString = text.into();
-        let run = TextRun {
-            len: text.len(),
-            font: if bold {
-                self.font_bold.clone()
-            } else {
-                self.font.clone()
-            },
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let shaped = self
-            .window
-            .text_system()
-            .shape_line(text, px(size_px), &[run], None);
-        let tw: f32 = shaped.width.into();
-        let tx = match align {
-            StereoTextAlign::Left => x,
-            StereoTextAlign::Center => x - tw * 0.5,
-            StereoTextAlign::Right => x - tw,
-        };
-        let _ = shaped.paint(
-            point(px(tx), px(y)),
-            px(size_px + 3.0),
-            TextAlign::Left,
-            None,
-            self.window,
-            self.cx,
-        );
+        let font = if bold { self.font_bold } else { self.font };
+        paint_mono_text(self.window, self.cx, font, size_px, color, text, x, y, align);
     }
 
     fn paint_bipolar_bar(&mut self, x: f32, y: f32, w: f32, h: f32, value: f32, fill_col: Hsla) {

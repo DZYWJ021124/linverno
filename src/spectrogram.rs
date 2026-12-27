@@ -6,11 +6,11 @@ use gpui_kit::*;
 
 use crate::fonts::FONT_MONO;
 use crate::spectrum::{
-    BAND_HIRES_N, BAND_N, DB_CEIL, SpectrumState, band_curve_smoothness, format_probe_freq,
-    freq_grid, trace_exact_curve_y,
+    BAND_HIRES_N, BAND_N, DB_CEIL, SpectrumState, band_curve_smoothness,
+    compute_monotone_tangents_into, format_probe_freq, freq_grid, trace_exact_curve_with_tangents,
 };
 use crate::theme::{Palette, lerp_color};
-use crate::ui::{lerp_f32, mix_col, pal_darkness};
+use crate::ui::{MonoAlign, lerp_f32, mix_col, paint_mono_text, pal_darkness};
 
 /// Rolling 2D Spectrogram history width: 384 columns @ 32 ms/col = ~12.3 s of continuous history.
 pub const SONO_COLS: usize = 384;
@@ -258,7 +258,6 @@ pub fn render_fused_spec_canvas(
 
             let mut font = window.text_style().font();
             font.family = FONT_MONO.into();
-            let axis_font_size = px(10.0);
             let line_w_phys = scale.round().max(1.0);
             let line_w = line_w_phys / scale;
 
@@ -272,40 +271,21 @@ pub fn render_fused_spec_canvas(
             let mid_db = (db_floor * 0.5).round() as i32;
             let floor_db = db_floor.round() as i32;
             for (u, lbl, align) in [
-                (0.0_f32, "0dB".to_string(), 0_u8),
-                (0.5_f32, format!("{mid_db}"), 1_u8),
-                (1.0_f32, format!("{floor_db}"), 2_u8),
+                (0.0_f32, "0dB".to_string(), MonoAlign::Left),
+                (0.5_f32, format!("{mid_db}"), MonoAlign::Center),
+                (1.0_f32, format!("{floor_db}"), MonoAlign::Right),
             ] {
                 let gx = ((x0 + u * (seam_x - x0)) * scale).round() / scale;
                 window.paint_quad(fill(
                     Bounds::new(point(px(gx), px(y0)), size(px(line_w), px(area_h))),
                     pal.grid,
                 ));
-                let run = TextRun {
-                    len: lbl.len(),
-                    font: font.clone(),
-                    color: pal.muted,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
+                let anchor_x = match align {
+                    MonoAlign::Left => x0,
+                    MonoAlign::Center => x0 + (seam_x - x0) * 0.5,
+                    MonoAlign::Right => (seam_x - 3.0).max(x0),
                 };
-                let shaped = window
-                    .text_system()
-                    .shape_line(lbl.into(), axis_font_size, &[run], None);
-                let tw: f32 = shaped.width.into();
-                let tx = match align {
-                    0 => x0,
-                    1 => x0 + (seam_x - x0) * 0.5 - tw * 0.5,
-                    _ => (seam_x - tw - 3.0).max(x0),
-                };
-                let _ = shaped.paint(
-                    point(px(tx), px(base_y + 6.0)),
-                    px(12.0),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
+                paint_mono_text(window, cx, &font, 10.0, pal.muted, lbl, anchor_x, base_y + 6.0, align);
             }
 
             // 2. Right 2D Scrolling Spectrogram GPU texture (cached & atlas-safe)
@@ -359,19 +339,31 @@ pub fn render_fused_spec_canvas(
                 pal.accent
             };
 
-            let mut live_pts = Vec::with_capacity(n_bands);
-            let mut band_smooth = Vec::with_capacity(n_bands);
+            let mut live_pts = [(0.0_f32, 0.0_f32); BAND_HIRES_N];
+            let mut band_smooth = [0.0_f32; BAND_HIRES_N];
+            let mut live_tangents = [0.0_f32; BAND_HIRES_N];
             for r in 0..n_bands {
                 let b = n_bands - 1 - r;
-                let cy = band_to_y(b);
-                live_pts.push((db_to_left_x(spectrum.band_disp(b)), cy));
-                band_smooth.push(band_curve_smoothness(b));
+                live_pts[r] = (db_to_left_x(spectrum.band_disp(b)), band_to_y(b));
+                band_smooth[r] = band_curve_smoothness(b);
             }
+            let pts_slice = &live_pts[..n_bands];
+            let smooth_slice = &band_smooth[..n_bands];
+            let tan_slice = &mut live_tangents[..n_bands];
+            compute_monotone_tangents_into(pts_slice, true, tan_slice);
 
             // Solid-bonded glacier gradient fill from seam (right) to leftward crest (left)
             let mut fill_pb = PathBuilder::fill();
             fill_pb.move_to(point(px(seam_x), px(y0)));
-            trace_exact_curve_y(&mut fill_pb, &live_pts, Some(&band_smooth), 0.22, false);
+            trace_exact_curve_with_tangents(
+                &mut fill_pb,
+                pts_slice,
+                tan_slice,
+                Some(smooth_slice),
+                0.22,
+                true,
+                false,
+            );
             fill_pb.line_to(point(px(seam_x), px(base_y)));
             fill_pb.close();
             if let Ok(path) = fill_pb.build() {
@@ -383,9 +375,17 @@ pub fn render_fused_spec_canvas(
                 window.paint_path(path, grad);
             }
 
-            // Razor-fine 1.0 px live vertical curve edge so high-frequency spikes stay sharp
+            // Razor-fine 1.0 px live vertical curve edge sharing the same tangent pass
             let mut crest_pb = PathBuilder::stroke(px(1.0));
-            trace_exact_curve_y(&mut crest_pb, &live_pts, Some(&band_smooth), 0.22, true);
+            trace_exact_curve_with_tangents(
+                &mut crest_pb,
+                pts_slice,
+                tan_slice,
+                Some(smooth_slice),
+                0.22,
+                true,
+                true,
+            );
             if let Ok(path) = crest_pb.build() {
                 window.paint_path(path, live_col);
             }
@@ -419,24 +419,16 @@ pub fn render_fused_spec_canvas(
                         pal.line.alpha(lerp_f32(0.95, 0.85, d))
                     },
                 ));
-                let run = TextRun {
-                    len: txt.len(),
-                    font: font.clone(),
-                    color: col,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window
-                    .text_system()
-                    .shape_line(txt.to_string().into(), axis_font_size, &[run], None);
-                let _ = shaped.paint(
-                    point(px(x0 + total_w + 7.0), px(gy - 6.0)),
-                    px(12.0),
-                    TextAlign::Left,
-                    None,
+                paint_mono_text(
                     window,
                     cx,
+                    &font,
+                    10.0,
+                    col,
+                    txt.to_string(),
+                    x0 + total_w + 7.0,
+                    gy - 6.0,
+                    MonoAlign::Left,
                 );
             };
 
@@ -467,73 +459,31 @@ pub fn render_fused_spec_canvas(
             });
 
             // 6. Bottom time-flow labels under Spectrogram (`NOW →` ... `PAST (-12s)`)
-            let paint_small = |window: &mut Window, cx: &mut App, s: &str, tx: f32, col: Hsla| {
-                let run = TextRun {
-                    len: s.len(),
-                    font: font.clone(),
-                    color: col,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window
-                    .text_system()
-                    .shape_line(s.to_string().into(), axis_font_size, &[run], None);
-                let _ = shaped.paint(
-                    point(px(tx), px(base_y + 6.0)),
-                    px(12.0),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            };
-            paint_small(window, cx, "NOW →", seam_x + 4.0, pal.accent);
-            let past_s = format!("PAST (-{:.0}s)", (SONO_COLS as f32) * SONO_STEP_SECS);
-            let past_run = TextRun {
-                len: past_s.len(),
-                font: font.clone(),
-                color: pal.muted,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let past_sh = window
-                .text_system()
-                .shape_line(past_s.into(), axis_font_size, &[past_run], None);
-            let past_tw: f32 = past_sh.width.into();
-            let _ = past_sh.paint(
-                point(px((x0 + total_w - past_tw).max(seam_x + 48.0)), px(base_y + 6.0)),
-                px(12.0),
-                TextAlign::Left,
-                None,
+            paint_mono_text(window, cx, &font, 10.0, pal.accent, "NOW →", seam_x + 4.0, base_y + 6.0, MonoAlign::Left);
+            paint_mono_text(
                 window,
                 cx,
+                &font,
+                10.0,
+                pal.muted,
+                format!("PAST (-{:.0}s)", (SONO_COLS as f32) * SONO_STEP_SECS),
+                x0 + total_w,
+                base_y + 6.0,
+                MonoAlign::Right,
             );
 
             // 7. Idle watermark when no track is loaded
             if !spectrum.has_content {
-                let txt = "AWAITING SIGNAL  ·  DROP AUDIO FILES OR OPEN LIBRARY";
-                let run = TextRun {
-                    len: txt.len(),
-                    font: font.clone(),
-                    color: pal.muted.alpha(0.65),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window
-                    .text_system()
-                    .shape_line(txt.into(), px(11.5), &[run], None);
-                let tw: f32 = shaped.width.into();
-                let tx = (seam_x + (sono_w - tw) * 0.5).clamp(seam_x + 8.0, x0 + total_w - tw - 8.0);
-                let _ = shaped.paint(
-                    point(px(tx), px(y0 + area_h * 0.5 - 7.0)),
-                    px(16.0),
-                    TextAlign::Left,
-                    None,
+                paint_mono_text(
                     window,
                     cx,
+                    &font,
+                    11.5,
+                    pal.muted.alpha(0.65),
+                    "AWAITING SIGNAL  ·  DROP AUDIO FILES OR OPEN LIBRARY",
+                    seam_x + sono_w * 0.5,
+                    y0 + area_h * 0.5 - 7.0,
+                    MonoAlign::Center,
                 );
             }
 

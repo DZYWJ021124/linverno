@@ -6,10 +6,13 @@ use crate::audio::loudness::{
     LUFS_HISTORY_LEN, LUFS_POINT_SECS, LiveLoudnessSnapshot, LoudnessPoint,
 };
 use crate::fonts::FONT_MONO;
-use crate::spectrum::trace_exact_curve_x;
+use crate::spectrum::{compute_monotone_tangents_into, trace_exact_curve_with_tangents};
 use crate::stereo::high_band_color;
 use crate::theme::{Palette, lerp_color};
-use crate::ui::{lerp_f32, paint_3d_unipolar_meter, pal_darkness};
+use crate::ui::{
+    MonoAlign as TextAlignH, lerp_f32, paint_3d_unipolar_meter, paint_mono_text as draw_mono,
+    pal_darkness,
+};
 
 const LUFS_MIN_DB: f32 = -42.0;
 const LUFS_MAX_DB: f32 = 0.0;
@@ -123,52 +126,6 @@ impl LoudnessState {
             }
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum TextAlignH {
-    Left,
-    Center,
-    Right,
-}
-
-fn draw_mono(
-    window: &mut Window,
-    cx: &mut App,
-    font: &Font,
-    size_px: f32,
-    col: Hsla,
-    text: impl Into<SharedString>,
-    x: f32,
-    y: f32,
-    align: TextAlignH,
-) {
-    let s: SharedString = text.into();
-    let run = TextRun {
-        len: s.len(),
-        font: font.clone(),
-        color: col,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let shaped = window
-        .text_system()
-        .shape_line(s, px(size_px), &[run], None);
-    let tw: f32 = shaped.width.into();
-    let draw_x = match align {
-        TextAlignH::Left => x,
-        TextAlignH::Center => x - tw * 0.5,
-        TextAlignH::Right => x - tw,
-    };
-    let _ = shaped.paint(
-        point(px(draw_x), px(y)),
-        px(size_px + 3.0),
-        TextAlign::Left,
-        None,
-        window,
-        cx,
-    );
 }
 
 /// Renders the `LUFS` Analyzer view:
@@ -385,9 +342,14 @@ pub fn render_loudness_canvas(
 
                 let n_pts = st_pts.len();
                 if n_pts >= 2 {
+                    // Single reusable tangent buffer shared across all 4 curve paths
+                    // (Short-Term fill & stroke reuse one tangent pass -> 16 allocs/frame down to 1!)
+                    let mut tan_buf = vec![0.0_f32; n_pts];
+
                     // 4a. True Peak top ridge (subtle warm amber) + red danger markers > -1.0 dBTP
+                    compute_monotone_tangents_into(&tp_pts, false, &mut tan_buf);
                     let mut tp_pb = PathBuilder::stroke(px(1.15));
-                    trace_exact_curve_x(&mut tp_pb, &tp_pts, None, 0.68, true);
+                    trace_exact_curve_with_tangents(&mut tp_pb, &tp_pts, &tan_buf, None, 0.68, false, true);
                     if let Ok(path) = tp_pb.build() {
                         window.paint_path(path, pal.amber.alpha(lerp_f32(0.45, 0.48, d)));
                     }
@@ -404,10 +366,11 @@ pub fn render_loudness_canvas(
                         }
                     }
 
-                    // 4b. Short-Term translucent glacial glacier-fill
+                    // 4b. Short-Term glacial fill + prebuilt crisp stroke (sharing ONE tangent pass)
+                    compute_monotone_tangents_into(&st_pts, false, &mut tan_buf);
                     let mut area_pb = PathBuilder::fill();
                     area_pb.move_to(point(px(st_pts[0].0), px(g_bot)));
-                    trace_exact_curve_x(&mut area_pb, &st_pts, None, 0.72, false);
+                    trace_exact_curve_with_tangents(&mut area_pb, &st_pts, &tan_buf, None, 0.72, false, false);
                     area_pb.line_to(point(px(st_pts[n_pts - 1].0), px(g_bot)));
                     area_pb.close();
                     if let Ok(path) = area_pb.build() {
@@ -418,18 +381,20 @@ pub fn render_loudness_canvas(
                         );
                         window.paint_path(path, grad);
                     }
+                    let mut st_pb = PathBuilder::stroke(px(2.0));
+                    trace_exact_curve_with_tangents(&mut st_pb, &st_pts, &tan_buf, None, 0.72, false, true);
+                    let st_stroke_path = st_pb.build().ok();
 
-                    // 4c. Momentary agile trace (400 ms)
+                    // 4c. Momentary agile trace (400 ms) reusing `tan_buf`
+                    compute_monotone_tangents_into(&mom_pts, false, &mut tan_buf);
                     let mut mom_pb = PathBuilder::stroke(px(1.25));
-                    trace_exact_curve_x(&mut mom_pb, &mom_pts, None, 0.60, true);
+                    trace_exact_curve_with_tangents(&mut mom_pb, &mom_pts, &tan_buf, None, 0.60, false, true);
                     if let Ok(path) = mom_pb.build() {
                         window.paint_path(path, high_col.alpha(lerp_f32(0.62, 0.56, d)));
                     }
 
-                    // 4d. Short-Term crisp primary curve (3.0 s)
-                    let mut st_pb = PathBuilder::stroke(px(2.0));
-                    trace_exact_curve_x(&mut st_pb, &st_pts, None, 0.72, true);
-                    if let Ok(path) = st_pb.build() {
+                    // 4d. Short-Term crisp primary curve (3.0 s) painted above Momentary
+                    if let Some(path) = st_stroke_path {
                         window.paint_path(path, pal.accent);
                     }
 

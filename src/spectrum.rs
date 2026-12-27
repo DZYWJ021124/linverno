@@ -694,6 +694,14 @@ pub(crate) fn trace_exact_curve_with_tangents(
     }
 }
 
+/// DPI-aware ultra-fine hairline width (logical px) for continuous raw-bin FFT contour curves
+/// (~0.75 physical px on HiDPI, 0.58 px at 100% scale) so dense high-frequency harmonic needle
+/// forests stay laser-sharp without visual line bloat.
+#[inline]
+pub(crate) fn fft_hairline_px(scale: f32) -> f32 {
+    (0.75 / scale.max(1.0)).clamp(0.42, 0.58)
+}
+
 /// Renders the `SPLIT` spectrum canvas in either:
 /// - `SplitSpectrumStyle::Bars`: 155 ISO 1/15-octave GPU subpixel-anti-aliased spectrum bars with
 ///   discrete peak-hold caps and bar-aligned hover probe.
@@ -1007,7 +1015,7 @@ pub fn render_spectrum_canvas(
                     } else {
                         stroke_base
                     }
-                    .alpha(lerp_f32(0.92, 0.90, d));
+                    .alpha(lerp_f32(0.88, 0.86, d));
 
                     let first_y = db_to_y(state.hires_disp[0]).clamp(y0, base_y_snap);
                     let last_y = db_to_y(state.hires_disp[HIRES_N - 1]).clamp(y0, base_y_snap);
@@ -1036,8 +1044,8 @@ pub fn render_spectrum_canvas(
                         window.paint_path(path, fill_grad);
                     }
 
-                    // 4. Razor-sharp 1.0 px contour outline preserving every single harmonic spire
-                    let mut line_pb = PathBuilder::stroke(px(1.0));
+                    // 4. Ultra-fine DPI-aware hairline contour preserving every harmonic needle
+                    let mut line_pb = PathBuilder::stroke(px(fft_hairline_px(scale)));
                     line_pb.move_to(point(px(x0), px(first_y)));
                     for i in 0..HIRES_N {
                         let cx_i = hires_col_x(i);

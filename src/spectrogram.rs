@@ -6,7 +6,8 @@ use gpui_kit::*;
 
 use crate::fonts::FONT_MONO;
 use crate::spectrum::{
-    DB_CEIL, HIRES_TOTAL, SpectrumState, format_freq_hz, freq_grid, hires_col_freq_bounds,
+    DB_CEIL, HIRES_TOTAL, SpectrumState, fft_hairline_px, format_freq_hz, freq_grid,
+    hires_col_freq_bounds,
 };
 use crate::theme::{Palette, lerp_color};
 use crate::ui::{MonoAlign, lerp_f32, mix_col, paint_mono_text, pal_darkness};
@@ -344,7 +345,7 @@ pub fn render_fused_spec_canvas(
             } else {
                 stroke_base
             }
-            .alpha(lerp_f32(0.92, 0.90, d));
+            .alpha(lerp_f32(0.88, 0.86, d));
 
             let top_x = db_to_left_x(spectrum.hires_disp[n_hires - 1]);
             let bot_x = db_to_left_x(spectrum.hires_disp[0]);
@@ -375,8 +376,8 @@ pub fn render_fused_spec_canvas(
                 window.paint_path(path, grad);
             }
 
-            // Razor-fine 1.0 px live vertical raw-bin FFT contour edge
-            let mut crest_pb = PathBuilder::stroke(px(1.0));
+            // Ultra-fine DPI-aware hairline vertical raw-bin FFT contour edge
+            let mut crest_pb = PathBuilder::stroke(px(fft_hairline_px(scale)));
             crest_pb.move_to(point(px(top_x), px(y0)));
             for r in 0..n_hires {
                 let hi_idx = n_hires - 1 - r;

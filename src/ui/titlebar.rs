@@ -783,7 +783,7 @@ impl LinvernoApp {
                                 .child(
                                     sub_row(
                                         ("set-wasapi", 1),
-                                        "Exclusive (Bit-Exact)".to_string(),
+                                        "Exclusive".to_string(),
                                         None,
                                         exclusive,
                                         true,
@@ -799,14 +799,14 @@ impl LinvernoApp {
                                         state.dismiss(win, cx);
                                     })),
                                 );
-                            (2, 0, 200.0_f32, b)
+                            (2, 0, 148.0_f32, b)
                         }
                         2 => {
                             let mut b = v_flex().w_full();
                             for (i, (lbl, mode)) in [
-                                ("DoP (DSD over PCM · Exclusive)", DsdMode::Dop),
-                                ("Native DSD (Direct · Exclusive)", DsdMode::Native),
-                                ("PCM (Software Decode)", DsdMode::Pcm),
+                                ("DoP", DsdMode::Dop),
+                                ("Native DSD", DsdMode::Native),
+                                ("PCM", DsdMode::Pcm),
                             ]
                             .into_iter()
                             .enumerate()
@@ -832,7 +832,7 @@ impl LinvernoApp {
                                     })),
                                 );
                             }
-                            (3, 0, 250.0_f32, b)
+                            (3, 0, 148.0_f32, b)
                         }
                         3 => {
                             let mut b = v_flex().w_full();
@@ -857,8 +857,8 @@ impl LinvernoApp {
                             }
                             b = b.child(sep_line());
                             for (j, (lbl, style)) in [
-                                ("SPLIT: 155 Bars (1/15-Oct)", SplitSpectrumStyle::Bars),
-                                ("SPLIT: Hi-Res FFT Curve", SplitSpectrumStyle::Fft),
+                                ("SPLIT: 155 Bars", SplitSpectrumStyle::Bars),
+                                ("SPLIT: Hi-Res FFT", SplitSpectrumStyle::Fft),
                             ]
                             .into_iter()
                             .enumerate()
@@ -884,7 +884,7 @@ impl LinvernoApp {
                                     })),
                                 );
                             }
-                            (AnalyzerViewMode::ALL.len() + 2, 1, 248.0_f32, b)
+                            (AnalyzerViewMode::ALL.len() + 2, 1, 224.0_f32, b)
                         }
                         4 => {
                             let mut b = v_flex().w_full();
@@ -927,7 +927,7 @@ impl LinvernoApp {
                                 ("60 FPS", 60_u32),
                                 ("90 FPS", 90_u32),
                                 ("120 FPS", 120_u32),
-                                ("MAX (Monitor)", 0_u32),
+                                ("MAX", 0_u32),
                             ]
                             .into_iter()
                             .enumerate()
@@ -954,7 +954,7 @@ impl LinvernoApp {
                                     })),
                                 );
                             }
-                            (5, 0, 168.0_f32, b)
+                            (5, 0, 132.0_f32, b)
                         }
                         6 => {
                             let e_off = e_menu.clone();
@@ -985,9 +985,9 @@ impl LinvernoApp {
                                 )
                                 .child(sep_line());
                             for (i, (lbl, lufs)) in [
-                                ("-18 LUFS (ReplayGain 2.0 · Dynamic)", -18.0_f64),
-                                ("-16 LUFS (Apple Music · Balanced)", -16.0_f64),
-                                ("-14 LUFS (Streaming · Louder)", -14.0_f64),
+                                ("-18 LUFS", -18.0_f64),
+                                ("-16 LUFS", -16.0_f64),
+                                ("-14 LUFS", -14.0_f64),
                             ]
                             .into_iter()
                             .enumerate()
@@ -1017,7 +1017,7 @@ impl LinvernoApp {
                                 .child(
                                     sub_row(
                                         ("set-rg", 4),
-                                        "ReplayGain: Track Mode".to_string(),
+                                        "Track Gain".to_string(),
                                         None,
                                         !norm_album_mode,
                                         true,
@@ -1040,7 +1040,7 @@ impl LinvernoApp {
                                 .child(
                                     sub_row(
                                         ("set-rg", 5),
-                                        "ReplayGain: Album Mode".to_string(),
+                                        "Album Gain".to_string(),
                                         None,
                                         norm_album_mode,
                                         true,
@@ -1060,18 +1060,18 @@ impl LinvernoApp {
                                         state.dismiss(win, cx);
                                     })),
                                 );
-                            (6, 2, 276.0_f32, b)
+                            (6, 2, 152.0_f32, b)
                         }
                         7 => {
                             let mut b = v_flex().w_full();
                             for (i, (lbl, ms)) in [
-                                ("-50 ms (Lead)", -50_i32),
+                                ("-50 ms", -50_i32),
                                 ("-25 ms", -25_i32),
-                                ("0 ms (Wired DAC · Exact)", 0_i32),
-                                ("+50 ms (Low-Latency Wireless)", 50_i32),
-                                ("+100 ms (Bluetooth aptX)", 100_i32),
-                                ("+150 ms (Bluetooth AAC/LDAC)", 150_i32),
-                                ("+200 ms (Bluetooth SBC)", 200_i32),
+                                ("0 ms", 0_i32),
+                                ("+50 ms", 50_i32),
+                                ("+100 ms", 100_i32),
+                                ("+150 ms", 150_i32),
+                                ("+200 ms", 200_i32),
                             ]
                             .into_iter()
                             .enumerate()
@@ -1098,7 +1098,7 @@ impl LinvernoApp {
                                     })),
                                 );
                             }
-                            (7, 0, 248.0_f32, b)
+                            (7, 0, 128.0_f32, b)
                         }
                         _ => {
                             let ef = e_menu.clone();

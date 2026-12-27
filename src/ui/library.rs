@@ -770,18 +770,14 @@ impl LinvernoApp {
                 let e_exp_flt = e_pl.clone();
                 let e_exp_sel = e_pl.clone();
 
-                let make_row = |id: &'static str,
-                                icon: IconName,
-                                title: String,
-                                desc: &'static str,
-                                enabled: bool| {
+                let make_row = |id: &'static str, icon: IconName, title: String, enabled: bool| {
                     h_flex()
                         .id(id)
                         .w_full()
                         .items_center()
                         .gap(px(9.0))
                         .px(px(9.0))
-                        .py(px(7.0))
+                        .py(px(6.0))
                         .rounded(px(6.0))
                         .when(enabled, |r| {
                             r.cursor_pointer().hover(move |s| s.bg(hover_row))
@@ -793,27 +789,17 @@ impl LinvernoApp {
                                 .text_color(if enabled { pal.accent } else { pal.muted }),
                         )
                         .child(
-                            v_flex()
-                                .gap(px(1.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.text)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(pal.muted)
-                                        .child(desc),
-                                ),
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .child(title),
                         )
                 };
 
                 let mut menu = v_flex()
-                    .w(px(268.0))
-                    .p(px(6.0))
+                    .w(px(232.0))
+                    .p(px(5.0))
                     .gap(px(2.0))
                     .bg(pal.panel)
                     .rounded(px(9.0))
@@ -821,20 +807,19 @@ impl LinvernoApp {
                     .child(
                         div()
                             .px(px(8.0))
-                            .pt(px(4.0))
-                            .pb(px(5.0))
+                            .pt(px(3.0))
+                            .pb(px(4.0))
                             .font_family(FONT_MONO)
                             .text_size(px(10.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.muted)
-                            .child("STANDARD PLAYLISTS"),
+                            .child("PLAYLIST"),
                     )
                     .child(
                         make_row(
                             "pl-act-load-replace",
                             IconName::FolderInput,
                             "New Library from Playlist…".to_string(),
-                            "Replace library from .m3u8 / .m3u / .pls / .cue",
                             true,
                         )
                         .on_click(pop_cx.listener(move |state, _, win, cx| {
@@ -849,7 +834,6 @@ impl LinvernoApp {
                             "pl-act-import-append",
                             IconName::ListPlus,
                             "Import Playlist (Append)…".to_string(),
-                            "Add playlist tracks into current library",
                             true,
                         )
                         .on_click(pop_cx.listener(move |state, _, win, cx| {
@@ -876,7 +860,6 @@ impl LinvernoApp {
                             "pl-act-export-all",
                             IconName::Save,
                             lbl,
-                            "Save as .m3u8, .m3u, or .pls",
                             can_export_all,
                         );
                         if can_export_all {
@@ -902,7 +885,6 @@ impl LinvernoApp {
                             "pl-act-export-filtered",
                             IconName::ListFilter,
                             format!("Export Filtered View ({filtered_tracks_count})…"),
-                            "Save current search results as playlist",
                             true,
                         )
                         .on_click(pop_cx.listener(move |state, _, win, cx| {
@@ -925,7 +907,6 @@ impl LinvernoApp {
                             "pl-act-export-selected",
                             IconName::FileDown,
                             format!("Export Selected ({sel_count})…"),
-                            "Save selected tracks as playlist",
                             true,
                         )
                         .on_click(pop_cx.listener(move |state, _, win, cx| {

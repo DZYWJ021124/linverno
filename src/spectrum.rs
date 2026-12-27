@@ -107,14 +107,6 @@ impl SplitSpectrumStyle {
         }
     }
 
-    #[inline]
-    pub fn slide_pos(self) -> f32 {
-        match self {
-            Self::Bars => 0.0,
-            Self::Fft => 1.0,
-        }
-    }
-
     pub fn toggle(self) -> Self {
         match self {
             Self::Bars => Self::Fft,
@@ -1169,7 +1161,12 @@ pub fn render_spectrum_canvas(
                     } else {
                         (probe_x - pill_w - 10.0).max(x0 + 2.0)
                     };
-                    let pill_y = y0 + 4.0;
+                    // Avoid colliding with the top-right `BARS / FFT` micro-chip inside the plot
+                    let pill_y = if pill_x + pill_w > x0 + area_w - 94.0 {
+                        y0 + 29.0
+                    } else {
+                        y0 + 4.0
+                    };
 
                     window.paint_quad(PaintQuad {
                         bounds: Bounds::new(

@@ -23,7 +23,7 @@ use crate::ui::{
     SegmentedToggleSpec, StudioKeyTone, StudioPopoverTrigger, cool_shadow_base, glacial_card_bg,
     glacial_card_border, glacial_card_shadows, glacial_card_top_color, glacial_popover_shadows,
     lerp_f32, mix_col, pal_darkness, recessed_bay_bg, recessed_bay_shadows,
-    sliding_segmented_toggle, sliding_segmented_toggle_3, studio_key,
+    sliding_segmented_toggle_3, studio_key,
 };
 use crate::waveform::{render_level_meter, render_waveform_canvas};
 use crate::{CoverLightbox, LinvernoApp, PlayOrder};
@@ -1056,41 +1056,7 @@ impl LinvernoApp {
                                 .child(lbl),
                         )
                 };
-                let e_style_bars = cx.entity().clone();
-                let e_style_fft = cx.entity().clone();
-                let split_style_switcher = sliding_segmented_toggle(
-                    SegmentedToggleSpec {
-                        item_w: 44.0,
-                        item_h: 21.0,
-                        gap: 3.0,
-                        pad: 3.0,
-                        outer_r: 7.0,
-                        thumb_r: 4.5,
-                        font_size: 10.0,
-                    },
-                    self.split_style_anim.pos(),
-                    pal,
-                    (
-                        "split-style-bars",
-                        SplitSpectrumStyle::Bars.short_label(),
-                        move |win, app| {
-                            e_style_bars.update(app, |this, cx| {
-                                win.focus(&this.focus_handle, cx);
-                                this.set_split_style(SplitSpectrumStyle::Bars, win, cx);
-                            });
-                        },
-                    ),
-                    (
-                        "split-style-fft",
-                        SplitSpectrumStyle::Fft.short_label(),
-                        move |win, app| {
-                            e_style_fft.update(app, |this, cx| {
-                                win.focus(&this.focus_handle, cx);
-                                this.set_split_style(SplitSpectrumStyle::Fft, win, cx);
-                            });
-                        },
-                    ),
-                );
+                // 0.0 = SPLIT, 1.0 = SPEC, 2.0 = LUFS
                 let view_slide = self.view_anim.pos();
                 let e_view_split = cx.entity().clone();
                 let e_view_spec = cx.entity().clone();
@@ -1199,8 +1165,65 @@ impl LinvernoApp {
                             .into_any_element()
                     }
                     AnalyzerViewMode::Split => {
+                        let chip_bg = mix_col(pal.bg, pal.panel, lerp_f32(0.72, 0.36, d))
+                            .alpha(lerp_f32(0.84, 0.74, d));
+                        let chip_border = pal.accent.alpha(lerp_f32(0.24, 0.28, d));
+                        let chip_active_bg = pal.accent.alpha(lerp_f32(0.14, 0.18, d));
+                        let style_chip_btn = |id: &'static str, target: SplitSpectrumStyle| {
+                            let active = split_style == target;
+                            div()
+                                .id(id)
+                                .h(px(17.0))
+                                .px(px(6.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .font_family(FONT_MONO)
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when(active, |b| b.bg(chip_active_bg).text_color(pal.accent))
+                                .when(!active, |b| {
+                                    b.text_color(pal.muted).hover(move |s| s.text_color(pal.text))
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, win, cx| {
+                                    cx.stop_propagation();
+                                    win.focus(&this.focus_handle, cx);
+                                    this.set_split_style(target, win, cx);
+                                }))
+                                .child(target.short_label())
+                        };
+                        // Level-3 translucent micro-chip nested directly in the spectrum plot's
+                        // empty top-right corner (10K–20K, just left of -00dB).
+                        let style_micro_chip = h_flex()
+                            .id("split-style-micro-chip")
+                            .absolute()
+                            .top(px(19.0))
+                            .right(px(62.0))
+                            .items_center()
+                            .p(px(2.0))
+                            .gap(px(1.5))
+                            .rounded(px(4.5))
+                            .bg(chip_bg)
+                            .border_1()
+                            .border_color(chip_border)
+                            .opacity(0.74)
+                            .hover(|s| s.opacity(1.0))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if *hovered && this.spec_hover_pos.is_some() {
+                                    this.spec_hover_pos = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                            .child(style_chip_btn("split-style-bars", SplitSpectrumStyle::Bars))
+                            .child(style_chip_btn("split-style-fft", SplitSpectrumStyle::Fft));
+
                         let spec_pane = div()
                             .id("spectrum-pane")
+                            .relative()
                             .flex_1()
                             .min_w(px(0.0))
                             .min_h(px(0.0))
@@ -1220,7 +1243,8 @@ impl LinvernoApp {
                                 split_style,
                                 self.spec_hover_pos,
                                 pal,
-                            ));
+                            ))
+                            .child(style_micro_chip);
                         let stereo_snapshot = Arc::new(self.stereo.clone());
                         let build_stereo_pane = |id: &'static str, layout: StereoLayout| {
                             div()
@@ -1401,20 +1425,7 @@ impl LinvernoApp {
                                         )
                                     }),
                             )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .when(view_mode == AnalyzerViewMode::Split, |row| {
-                                        row.child(split_style_switcher).child(
-                                            div()
-                                                .w(px(1.0))
-                                                .h(px(14.0))
-                                                .bg(pal.line.alpha(lerp_f32(0.75, 0.55, d))),
-                                        )
-                                    })
-                                    .child(view_switcher),
-                            ),
+                            .child(view_switcher),
                     )
                     // Main visualization body
                     .child(
@@ -1550,8 +1561,8 @@ impl LinvernoApp {
                                 let active_row =
                                     mix_col(pal.panel, pal.accent, lerp_f32(0.14, 0.22, d));
                                 let mut menu = v_flex()
-                                    .w(px(236.0))
-                                    .p(px(6.0))
+                                    .w(px(184.0))
+                                    .p(px(5.0))
                                     .gap(px(2.0))
                                     .bg(pal.panel)
                                     .rounded(px(9.0))
@@ -1559,8 +1570,8 @@ impl LinvernoApp {
                                     .child(
                                         div()
                                             .px(px(8.0))
-                                            .pt(px(4.0))
-                                            .pb(px(5.0))
+                                            .pt(px(3.0))
+                                            .pb(px(4.0))
                                             .font_family(FONT_MONO)
                                             .text_size(px(10.0))
                                             .font_weight(FontWeight::BOLD)
@@ -1580,7 +1591,7 @@ impl LinvernoApp {
                                             .justify_between()
                                             .gap(px(8.0))
                                             .px(px(9.0))
-                                            .py(px(7.0))
+                                            .py(px(6.0))
                                             .rounded(px(6.0))
                                             .when(is_cur, |row| row.bg(active_row))
                                             .hover(move |s| {
@@ -1606,29 +1617,19 @@ impl LinvernoApp {
                                                             }),
                                                     )
                                                     .child(
-                                                        v_flex()
-                                                            .gap(px(1.0))
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(12.0))
-                                                                    .font_weight(if is_cur {
-                                                                        FontWeight::SEMIBOLD
-                                                                    } else {
-                                                                        FontWeight::MEDIUM
-                                                                    })
-                                                                    .text_color(if is_cur {
-                                                                        pal.accent
-                                                                    } else {
-                                                                        pal.text
-                                                                    })
-                                                                    .child(mode.menu_title()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(10.5))
-                                                                    .text_color(pal.muted)
-                                                                    .child(mode.menu_desc()),
-                                                            ),
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .font_weight(if is_cur {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(if is_cur {
+                                                                pal.accent
+                                                            } else {
+                                                                pal.text
+                                                            })
+                                                            .child(mode.menu_title()),
                                                     ),
                                             )
                                             .when(is_cur, |row| {

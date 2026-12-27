@@ -183,16 +183,6 @@ impl PlayOrder {
             Self::RepeatOne => "Repeat One",
         }
     }
-
-    pub(crate) fn menu_desc(self) -> &'static str {
-        match self {
-            Self::Order => "Sequential · Stop at end",
-            Self::RepeatAll => "Loop entire playlist",
-            Self::Shuffle => "True random Fisher-Yates",
-            Self::AlbumOrder => "Play current album tracks",
-            Self::RepeatOne => "Loop current track",
-        }
-    }
 }
 
 pub(crate) struct LinvernoApp {
@@ -276,9 +266,8 @@ pub(crate) struct LinvernoApp {
     pub(crate) loudness: LoudnessState,
     pub(crate) wave_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     theme_anim: Option<ThemeTransition>,
-    pub(crate) tab_anim: SlideAnim,         // 0.0 = Analyzer, 1.0 = Library
-    pub(crate) view_anim: SlideAnim,        // 0.0 = SPLIT, 1.0 = SPEC, 2.0 = LUFS
-    pub(crate) split_style_anim: SlideAnim, // 0.0 = BARS, 1.0 = FFT
+    pub(crate) tab_anim: SlideAnim,  // 0.0 = Analyzer, 1.0 = Library
+    pub(crate) view_anim: SlideAnim, // 0.0 = SPLIT, 1.0 = SPEC, 2.0 = LUFS
     raf_running: bool,
     last_frame: Instant,
     pub(crate) fps_budget_ms: f32,
@@ -526,7 +515,6 @@ impl LinvernoApp {
             theme_anim: None,
             tab_anim: SlideAnim::new(0.0, 0.24),
             view_anim: SlideAnim::with_max(initial_view_pos, 0.22, 2.0),
-            split_style_anim: SlideAnim::new(split_style.slide_pos(), 0.20),
             raf_running: false,
             last_frame: now,
             fps_budget_ms: 0.0,
@@ -845,7 +833,6 @@ impl LinvernoApp {
             return;
         }
         self.split_style = style;
-        self.split_style_anim.animate_to(style.slide_pos());
         self.persist_settings();
         self.ensure_raf(window, cx);
         cx.notify();
@@ -920,7 +907,6 @@ mod tests {
             assert_eq!(PlayOrder::from_idx(mode.to_idx()), mode);
             assert!(!mode.label().is_empty());
             assert!(!mode.menu_title().is_empty());
-            assert!(!mode.menu_desc().is_empty());
         }
     }
 

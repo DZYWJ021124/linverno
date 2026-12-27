@@ -595,10 +595,96 @@ pub fn format_probe_freq(band_idx: usize) -> String {
     }
 }
 
-/// Extends `PathBuilder` through `pts` using C1-continuous quadratic midpoint Beziers
-/// (matching smooth analog analyzer curves cleanly at any DPI).
-pub(crate) fn trace_smooth_polyline(pb: &mut PathBuilder, pts: &[(f32, f32)], move_first: bool) {
-    if pts.is_empty() {
+/// Band-adaptive cubic Hermite curvature tightness (`0.0` = polyline, `1.0` = full Hermite):
+/// - **LOW (`20–250 Hz`)**: `0.20` — surgical pinpoint bass apexes, every band vertex clearly readable
+/// - **MID (`250 Hz–2.5 kHz`)**: `0.48` — crisp harmonic clarity with taut shoulders
+/// - **HIGH (`2.5–48 kHz`)**: `0.76` — silky high-frequency flow across dense overtones
+/// Regardless of band smoothness, monotone cubic Hermite passes through **100% of every data
+/// point with 0.0 dB peak attenuation and zero overshoot**.
+#[inline]
+pub(crate) fn band_curve_smoothness(band_idx: usize) -> f32 {
+    // Band 55 ≈ 251 Hz (LOW/MID crossover), Band 105 ≈ 2.51 kHz (MID/HIGH crossover)
+    const LO: f32 = 0.20;
+    const MID: f32 = 0.48;
+    const HI: f32 = 0.76;
+    let b = band_idx as f32;
+    if b <= 51.0 {
+        LO
+    } else if b < 59.0 {
+        lerp_f32(LO, MID, (b - 51.0) / 8.0)
+    } else if b <= 101.0 {
+        MID
+    } else if b < 109.0 {
+        lerp_f32(MID, HI, (b - 101.0) / 8.0)
+    } else {
+        HI
+    }
+}
+
+/// Computes Fritsch-Carlson monotone cubic Hermite tangents `dy/dx` for strictly increasing `xs`.
+/// Guarantees exact point interpolation (every data point is hit verbatim) with zero overshoot
+/// or peak-shaving at sharp local extrema (`m[i] = 0` at every peak and valley).
+fn compute_monotone_tangents(xs: &[f32], ys: &[f32]) -> Vec<f32> {
+    let n = xs.len();
+    if n < 2 {
+        return vec![0.0; n];
+    }
+    let mut sec = vec![0.0_f32; n - 1];
+    for i in 0..n - 1 {
+        let dx = xs[i + 1] - xs[i];
+        sec[i] = if dx.abs() > 1e-5 {
+            (ys[i + 1] - ys[i]) / dx
+        } else {
+            0.0
+        };
+    }
+
+    let mut m = vec![0.0_f32; n];
+    m[0] = sec[0];
+    m[n - 1] = sec[n - 2];
+    for i in 1..n - 1 {
+        let s0 = sec[i - 1];
+        let s1 = sec[i];
+        if s0 * s1 <= 0.0 {
+            // Exact local extremum (peak or valley): horizontal tangent -> zero overshoot!
+            m[i] = 0.0;
+        } else {
+            // Harmonic mean bounded strictly inside monotone cone
+            m[i] = (2.0 * s0 * s1) / (s0 + s1);
+        }
+    }
+
+    // Fritsch-Carlson overshoot clamp (`alpha^2 + beta^2 <= 9`)
+    for i in 0..n - 1 {
+        let s = sec[i];
+        if s.abs() < 1e-6 {
+            m[i] = 0.0;
+            m[i + 1] = 0.0;
+        } else {
+            let a = m[i] / s;
+            let b = m[i + 1] / s;
+            let r2 = a * a + b * b;
+            if r2 > 9.0 {
+                let tau = 3.0 / r2.sqrt();
+                m[i] = tau * a * s;
+                m[i + 1] = tau * b * s;
+            }
+        }
+    }
+    m
+}
+
+/// Traces an exact-interpolating monotone cubic Hermite curve for **horizontal charts**
+/// (`x` strictly increasing, `y = f(x)`), using optional per-point smoothness `smooth[i] ∈ [0, 1]`.
+pub(crate) fn trace_exact_curve_x(
+    pb: &mut PathBuilder,
+    pts: &[(f32, f32)],
+    smooth: Option<&[f32]>,
+    default_smooth: f32,
+    move_first: bool,
+) {
+    let n = pts.len();
+    if n == 0 {
         return;
     }
     if move_first {
@@ -606,22 +692,88 @@ pub(crate) fn trace_smooth_polyline(pb: &mut PathBuilder, pts: &[(f32, f32)], mo
     } else {
         pb.line_to(point(px(pts[0].0), px(pts[0].1)));
     }
-    if pts.len() == 1 {
+    if n == 1 {
         return;
     }
-    if pts.len() == 2 {
+    if n == 2 {
         pb.line_to(point(px(pts[1].0), px(pts[1].1)));
         return;
     }
-    for i in 0..pts.len() - 1 {
+
+    let xs: Vec<f32> = pts.iter().map(|p| p.0).collect();
+    let ys: Vec<f32> = pts.iter().map(|p| p.1).collect();
+    let tangents = compute_monotone_tangents(&xs, &ys);
+
+    for i in 0..n - 1 {
         let (x0, y0) = pts[i];
         let (x1, y1) = pts[i + 1];
-        let mx = (x0 + x1) * 0.5;
-        let my = (y0 + y1) * 0.5;
-        pb.curve_to(point(px(mx), px(my)), point(px(x0), px(y0)));
+        let dx = x1 - x0;
+        let k = smooth
+            .and_then(|s| s.get(i).zip(s.get(i + 1)).map(|(a, b)| 0.5 * (a + b)))
+            .unwrap_or(default_smooth)
+            .clamp(0.0, 1.0);
+        let h = (dx / 3.0) * k;
+        let c1x = x0 + h;
+        let c1y = y0 + tangents[i] * h;
+        let c2x = x1 - h;
+        let c2y = y1 - tangents[i + 1] * h;
+        pb.cubic_bezier_to(
+            point(px(x1), px(y1)),
+            point(px(c1x), px(c1y)),
+            point(px(c2x), px(c2y)),
+        );
     }
-    let last = pts[pts.len() - 1];
-    pb.line_to(point(px(last.0), px(last.1)));
+}
+
+/// Traces an exact-interpolating monotone cubic Hermite curve for **vertical charts**
+/// (`y` strictly increasing top→bottom, `x = f(y)`), used by the left seam-anchored `SPEC` view.
+pub(crate) fn trace_exact_curve_y(
+    pb: &mut PathBuilder,
+    pts: &[(f32, f32)],
+    smooth: Option<&[f32]>,
+    default_smooth: f32,
+    move_first: bool,
+) {
+    let n = pts.len();
+    if n == 0 {
+        return;
+    }
+    if move_first {
+        pb.move_to(point(px(pts[0].0), px(pts[0].1)));
+    } else {
+        pb.line_to(point(px(pts[0].0), px(pts[0].1)));
+    }
+    if n == 1 {
+        return;
+    }
+    if n == 2 {
+        pb.line_to(point(px(pts[1].0), px(pts[1].1)));
+        return;
+    }
+
+    let ys: Vec<f32> = pts.iter().map(|p| p.1).collect();
+    let xs: Vec<f32> = pts.iter().map(|p| p.0).collect();
+    let tangents = compute_monotone_tangents(&ys, &xs);
+
+    for i in 0..n - 1 {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[i + 1];
+        let dy = y1 - y0;
+        let k = smooth
+            .and_then(|s| s.get(i).zip(s.get(i + 1)).map(|(a, b)| 0.5 * (a + b)))
+            .unwrap_or(default_smooth)
+            .clamp(0.0, 1.0);
+        let h = (dy / 3.0) * k;
+        let c1x = x0 + tangents[i] * h;
+        let c1y = y0 + h;
+        let c2x = x1 - tangents[i + 1] * h;
+        let c2y = y1 - h;
+        pb.cubic_bezier_to(
+            point(px(x1), px(y1)),
+            point(px(c1x), px(c1y)),
+            point(px(c2x), px(c2y)),
+        );
+    }
 }
 
 /// Renders the Analyzer card with 155 ISO 1/15-octave GPU subpixel-anti-aliased spectrum bars
@@ -796,24 +948,29 @@ pub fn render_spectrum_canvas(
             let cap_h = 2.0_f32;
 
             if state.style == SpectrumStyle::Curve {
-                // Smooth Curve rendering mode: translucent glacier area fill + crisp luminous
-                // continuous spline + delicate Peak-Hold contour envelope (zero bar clutter).
+                // Exact 3-band monotone cubic Hermite curve: passes through 100% of every band's
+                // exact (freq, dB) coordinate with zero peak-shaving & zero overshoot, using tighter
+                // precision in LOW (20–250 Hz), balanced MID, and silky HIGH.
                 let mut live_pts = Vec::with_capacity(BAND_N + 2);
                 let mut peak_pts = Vec::with_capacity(BAND_N + 2);
+                let mut band_smooth = Vec::with_capacity(BAND_N + 2);
                 live_pts.push((x0, db_to_y(state.disp[0])));
                 peak_pts.push((x0, db_to_y(state.peak[0])));
+                band_smooth.push(band_curve_smoothness(0));
                 for i in 0..BAND_N {
                     let cx_i = grid.bar_center_x(i);
                     live_pts.push((cx_i, db_to_y(state.disp[i])));
                     peak_pts.push((cx_i, db_to_y(state.peak[i])));
+                    band_smooth.push(band_curve_smoothness(i));
                 }
                 live_pts.push((x0 + area_w, db_to_y(state.disp[BAND_N - 1])));
                 peak_pts.push((x0 + area_w, db_to_y(state.peak[BAND_N - 1])));
+                band_smooth.push(band_curve_smoothness(BAND_N - 1));
 
                 // 3a. Peak envelope wash + delicate Peak-Hold contour curve
                 if any_peak {
                     let mut env_pb = PathBuilder::fill();
-                    trace_smooth_polyline(&mut env_pb, &peak_pts, true);
+                    trace_exact_curve_x(&mut env_pb, &peak_pts, Some(&band_smooth), 0.62, true);
                     env_pb.line_to(point(px(x0 + area_w), px(base_y_snap)));
                     env_pb.line_to(point(px(x0), px(base_y_snap)));
                     env_pb.close();
@@ -822,7 +979,7 @@ pub fn render_spectrum_canvas(
                     }
 
                     let mut pk_stroke = PathBuilder::stroke(px(1.15));
-                    trace_smooth_polyline(&mut pk_stroke, &peak_pts, true);
+                    trace_exact_curve_x(&mut pk_stroke, &peak_pts, Some(&band_smooth), 0.62, true);
                     if let Ok(path) = pk_stroke.build() {
                         let pk_col = lerp_color(pal.amber, rgb(0xe8fcff).into(), d)
                             .alpha(lerp_f32(0.62, 0.56, d));
@@ -830,7 +987,7 @@ pub fn render_spectrum_canvas(
                     }
                 }
 
-                // 3b. Translucent glacier gradient fill under live smooth curve
+                // 3b. Translucent glacier gradient fill under live exact curve
                 let max_norm = ((max_disp_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
                 let top_bright = lerp_color(pal.accent, rgb(0xa8fbff).into(), d);
                 let curve_col = if max_norm > 0.65 {
@@ -842,7 +999,7 @@ pub fn render_spectrum_canvas(
 
                 let mut fill_pb = PathBuilder::fill();
                 fill_pb.move_to(point(px(x0), px(base_y_snap)));
-                trace_smooth_polyline(&mut fill_pb, &live_pts, false);
+                trace_exact_curve_x(&mut fill_pb, &live_pts, Some(&band_smooth), 0.62, false);
                 fill_pb.line_to(point(px(x0 + area_w), px(base_y_snap)));
                 fill_pb.close();
                 if let Ok(path) = fill_pb.build() {
@@ -855,8 +1012,8 @@ pub fn render_spectrum_canvas(
                 }
 
                 // 3c. Crisp main smooth spline crest
-                let mut crest_pb = PathBuilder::stroke(px(1.9));
-                trace_smooth_polyline(&mut crest_pb, &live_pts, true);
+                let mut crest_pb = PathBuilder::stroke(px(1.75));
+                trace_exact_curve_x(&mut crest_pb, &live_pts, Some(&band_smooth), 0.62, true);
                 if let Ok(path) = crest_pb.build() {
                     window.paint_path(path, curve_col);
                 }
@@ -1221,9 +1378,36 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
 #[cfg(test)]
 mod tests {
     use super::{
-        BAND_N, ClipLevel, PEAK_HOLD_SECS, SpectrumState, band_freq_bounds,
-        compute_smooth_bar_grid, freq_grid,
+        BAND_N, ClipLevel, PEAK_HOLD_SECS, SpectrumState, band_curve_smoothness, band_freq_bounds,
+        compute_monotone_tangents, compute_smooth_bar_grid, freq_grid,
     };
+
+    #[test]
+    fn monotone_hermite_preserves_exact_extrema_and_three_band_smoothness() {
+        // Sharp isolated spike [0, 0, 20, 0, 0]: local peak & valley tangents must be strictly 0
+        // so the interpolating cubic Bezier passes verbatim through y = 20 with zero overshoot.
+        let xs = [0.0_f32, 1.0, 2.0, 3.0, 4.0];
+        let ys = [0.0_f32, 0.0, 20.0, 0.0, 0.0];
+        let m = compute_monotone_tangents(&xs, &ys);
+        assert_eq!(m[1], 0.0);
+        assert_eq!(m[2], 0.0, "peak tangent must be zero to prevent overshoot");
+        assert_eq!(m[3], 0.0);
+
+        // Monotonic step must produce positive bounded tangents
+        let ys_mono = [0.0_f32, 2.0, 12.0, 14.0, 14.0];
+        let m_mono = compute_monotone_tangents(&xs, &ys_mono);
+        assert!(m_mono[1] > 0.0 && m_mono[2] > 0.0);
+        assert_eq!(m_mono[3], 0.0);
+
+        // Three-band adaptive smoothness rises cleanly LOW < MID < HIGH
+        let s_lo = band_curve_smoothness(20);  // 50 Hz
+        let s_mid = band_curve_smoothness(85); // 1 kHz
+        let s_hi = band_curve_smoothness(135); // 10 kHz
+        assert!(s_lo < s_mid && s_mid < s_hi);
+        assert!((s_lo - 0.20).abs() < 1e-4);
+        assert!((s_mid - 0.48).abs() < 1e-4);
+        assert!((s_hi - 0.76).abs() < 1e-4);
+    }
 
     #[test]
     fn freq_grid_marks_align_to_exact_iso_band_centers() {

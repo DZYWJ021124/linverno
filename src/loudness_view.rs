@@ -2,7 +2,7 @@ use gpui_kit::*;
 
 use crate::audio::loudness::{LUFS_HISTORY_LEN, LiveLoudnessSnapshot};
 use crate::fonts::FONT_MONO;
-use crate::spectrum::trace_smooth_polyline;
+use crate::spectrum::trace_exact_curve_x;
 use crate::stereo::high_band_color;
 use crate::theme::{Palette, lerp_color};
 use crate::ui::{lerp_f32, paint_3d_unipolar_meter, pal_darkness};
@@ -224,7 +224,7 @@ pub fn render_loudness_canvas(
 
                 // 4a. True Peak top ridge (subtle warm amber) + red danger markers > -1.0 dBTP
                 let mut tp_pb = PathBuilder::stroke(px(1.15));
-                trace_smooth_polyline(&mut tp_pb, &tp_pts, true);
+                trace_exact_curve_x(&mut tp_pb, &tp_pts, None, 0.68, true);
                 if let Ok(path) = tp_pb.build() {
                     window.paint_path(path, pal.amber.alpha(lerp_f32(0.45, 0.48, d)));
                 }
@@ -241,7 +241,7 @@ pub fn render_loudness_canvas(
                 // 4b. Short-Term translucent glacial glacier-fill
                 let mut area_pb = PathBuilder::fill();
                 area_pb.move_to(point(px(st_pts[0].0), px(g_bot)));
-                trace_smooth_polyline(&mut area_pb, &st_pts, false);
+                trace_exact_curve_x(&mut area_pb, &st_pts, None, 0.72, false);
                 area_pb.line_to(point(px(st_pts[n_pts - 1].0), px(g_bot)));
                 area_pb.close();
                 if let Ok(path) = area_pb.build() {
@@ -255,14 +255,14 @@ pub fn render_loudness_canvas(
 
                 // 4c. Momentary agile trace (400 ms)
                 let mut mom_pb = PathBuilder::stroke(px(1.25));
-                trace_smooth_polyline(&mut mom_pb, &mom_pts, true);
+                trace_exact_curve_x(&mut mom_pb, &mom_pts, None, 0.60, true);
                 if let Ok(path) = mom_pb.build() {
                     window.paint_path(path, high_col.alpha(lerp_f32(0.62, 0.56, d)));
                 }
 
                 // 4d. Short-Term crisp primary curve (3.0 s)
                 let mut st_pb = PathBuilder::stroke(px(2.0));
-                trace_smooth_polyline(&mut st_pb, &st_pts, true);
+                trace_exact_curve_x(&mut st_pb, &st_pts, None, 0.72, true);
                 if let Ok(path) = st_pb.build() {
                     window.paint_path(path, pal.accent);
                 }

@@ -6,8 +6,8 @@ use gpui_kit::*;
 
 use crate::fonts::FONT_MONO;
 use crate::spectrum::{
-    BAND_HIRES_N, BAND_N, DB_CEIL, SpectrumState, SpectrumStyle,
-    format_probe_freq, freq_grid, trace_smooth_polyline,
+    BAND_HIRES_N, BAND_N, DB_CEIL, SpectrumState, SpectrumStyle, band_curve_smoothness,
+    format_probe_freq, freq_grid, trace_exact_curve_y,
 };
 use crate::theme::{Palette, lerp_color};
 use crate::ui::{lerp_f32, mix_col, pal_darkness};
@@ -373,21 +373,24 @@ pub fn render_fused_spec_canvas(
             };
 
             if spectrum.style == SpectrumStyle::Curve {
-                // Vertical Smooth Curve anchored FLUSH along `seam_x`, peaks reaching LEFT toward `0 dB`
+                // Exact 3-band monotone cubic Hermite vertical curve anchored FLUSH along `seam_x`,
+                // hitting 100% of every band's exact dB point with zero peak-shaving & zero overshoot.
                 let mut live_pts = Vec::with_capacity(n_bands);
                 let mut peak_pts = Vec::with_capacity(n_bands);
+                let mut band_smooth = Vec::with_capacity(n_bands);
                 for r in 0..n_bands {
                     let b = n_bands - 1 - r;
                     let cy = band_to_y(b);
                     live_pts.push((db_to_left_x(spectrum.band_disp(b)), cy));
                     peak_pts.push((db_to_left_x(spectrum.band_peak(b)), cy));
+                    band_smooth.push(band_curve_smoothness(b));
                 }
 
                 // Peak envelope subtle wash & thin contour to the left
                 if any_peak {
                     let mut pk_fill = PathBuilder::fill();
                     pk_fill.move_to(point(px(seam_x), px(y0)));
-                    trace_smooth_polyline(&mut pk_fill, &peak_pts, false);
+                    trace_exact_curve_y(&mut pk_fill, &peak_pts, Some(&band_smooth), 0.62, false);
                     pk_fill.line_to(point(px(seam_x), px(base_y)));
                     pk_fill.close();
                     if let Ok(path) = pk_fill.build() {
@@ -395,7 +398,7 @@ pub fn render_fused_spec_canvas(
                     }
 
                     let mut pk_stroke = PathBuilder::stroke(px(1.1));
-                    trace_smooth_polyline(&mut pk_stroke, &peak_pts, true);
+                    trace_exact_curve_y(&mut pk_stroke, &peak_pts, Some(&band_smooth), 0.62, true);
                     if let Ok(path) = pk_stroke.build() {
                         let pk_col = lerp_color(pal.amber, rgb(0xe8fcff).into(), d)
                             .alpha(lerp_f32(0.58, 0.54, d));
@@ -406,7 +409,7 @@ pub fn render_fused_spec_canvas(
                 // Solid-bonded glacier gradient fill from seam (right) to leftward crest (left)
                 let mut fill_pb = PathBuilder::fill();
                 fill_pb.move_to(point(px(seam_x), px(y0)));
-                trace_smooth_polyline(&mut fill_pb, &live_pts, false);
+                trace_exact_curve_y(&mut fill_pb, &live_pts, Some(&band_smooth), 0.62, false);
                 fill_pb.line_to(point(px(seam_x), px(base_y)));
                 fill_pb.close();
                 if let Ok(path) = fill_pb.build() {
@@ -418,9 +421,9 @@ pub fn render_fused_spec_canvas(
                     window.paint_path(path, grad);
                 }
 
-                // Crisp vertical smooth curve edge
-                let mut crest_pb = PathBuilder::stroke(px(1.85));
-                trace_smooth_polyline(&mut crest_pb, &live_pts, true);
+                // Crisp vertical exact-interpolating curve edge
+                let mut crest_pb = PathBuilder::stroke(px(1.75));
+                trace_exact_curve_y(&mut crest_pb, &live_pts, Some(&band_smooth), 0.62, true);
                 if let Ok(path) = crest_pb.build() {
                     window.paint_path(path, live_col);
                 }

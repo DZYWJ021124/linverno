@@ -1662,33 +1662,21 @@ impl LinvernoApp {
                                 },
                                 pal,
                             )
+                            .w(px(50.0))
                             .h(px(33.0))
-                            .min_w(px(114.0))
-                            .px(px(13.0))
                             .child(
                                 h_flex()
                                     .items_center()
                                     .justify_center()
-                                    .gap(px(6.0))
+                                    .gap(px(4.0))
                                     .child(
                                         Icon::new(order_icon(cur_order))
-                                            .size(px(12.5))
+                                            .size(px(14.0))
                                             .text_color(if cur_order != PlayOrder::Order {
                                                 pal.accent
                                             } else {
-                                                pal.muted
+                                                pal.text.alpha(0.84)
                                             }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if cur_order != PlayOrder::Order {
-                                                pal.accent
-                                            } else {
-                                                pal.text
-                                            })
-                                            .child(cur_order.label_for(lang)),
                                     )
                                     .child(
                                         Icon::new(if is_open {
@@ -1696,7 +1684,7 @@ impl LinvernoApp {
                                         } else {
                                             IconName::ChevronDown
                                         })
-                                        .size(px(11.5))
+                                        .size(px(11.0))
                                         .text_color(if is_open { pal.accent } else { pal.muted }),
                                     ),
                             )
@@ -1801,69 +1789,45 @@ impl LinvernoApp {
                             .items_center()
                             .gap(px(14.0))
                             .pt(px(2.0))
-                            // Protruding 3D Transport Keys directly on frosted card (no sunken trench)
+                            // Protruding 3D icon-only hardware transport keys directly on frosted card
                             .child(
                                 h_flex()
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
                                         studio_key("btn-prev", StudioKeyTone::Neutral, pal)
+                                            .w(px(42.0))
                                             .h(px(33.0))
-                                            .px(px(13.0))
                                             .on_click(cx.listener(|this, _, win, cx| {
                                                 this.step_track(-1, win, cx);
                                             }))
                                             .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        Icon::new(IconName::SkipBack)
-                                                            .size(px(12.5))
-                                                            .text_color(pal.muted),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(pal.text)
-                                                            .child(lang.pick("Prev", "上一曲")),
-                                                    ),
+                                                Icon::new(IconName::SkipBack)
+                                                    .size(px(14.5))
+                                                    .text_color(pal.text.alpha(0.84)),
                                             ),
                                     )
                                     .child(
                                         studio_key("btn-play", play_tone, pal)
+                                            .w(px(66.0))
                                             .h(px(33.0))
-                                            .min_w(px(108.0))
-                                            .px(px(16.0))
                                             .on_click(cx.listener(|this, _, win, cx| {
                                                 this.toggle_play(win, cx);
                                             }))
                                             .child(
-                                                h_flex()
+                                                div()
+                                                    .pb(px(2.0))
+                                                    .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .gap(px(6.5))
-                                                    .pb(px(1.5))
                                                     .child(
                                                         Icon::new(if self.snap.is_playing {
                                                             IconName::Pause
                                                         } else {
                                                             IconName::Play
                                                         })
-                                                        .size(px(13.0))
+                                                        .size(px(15.5))
                                                         .text_color(play_fg),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(play_fg)
-                                                            .child(if self.snap.is_playing {
-                                                                lang.pick("Pause", "暂停")
-                                                            } else {
-                                                                lang.pick("Play", "播放")
-                                                            }),
                                                     ),
                                             )
                                             .child(
@@ -1876,7 +1840,7 @@ impl LinvernoApp {
                                                     .justify_center()
                                                     .child(
                                                         div()
-                                                            .w(px(22.0))
+                                                            .w(px(24.0))
                                                             .h(px(2.0))
                                                             .rounded_full()
                                                             .bg(play_led_bar_col)
@@ -1893,52 +1857,28 @@ impl LinvernoApp {
                                     )
                                     .child(
                                         studio_key("btn-next", StudioKeyTone::Neutral, pal)
+                                            .w(px(42.0))
                                             .h(px(33.0))
-                                            .px(px(13.0))
                                             .on_click(cx.listener(|this, _, win, cx| {
                                                 this.step_track(1, win, cx);
                                             }))
                                             .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(pal.text)
-                                                            .child(lang.pick("Next", "下一曲")),
-                                                    )
-                                                    .child(
-                                                        Icon::new(IconName::SkipForward)
-                                                            .size(px(12.5))
-                                                            .text_color(pal.muted),
-                                                    ),
+                                                Icon::new(IconName::SkipForward)
+                                                    .size(px(14.5))
+                                                    .text_color(pal.text.alpha(0.84)),
                                             ),
                                     )
                                     .child(
                                         studio_key("btn-stop", StudioKeyTone::Neutral, pal)
+                                            .w(px(42.0))
                                             .h(px(33.0))
-                                            .px(px(13.0))
                                             .on_click(cx.listener(|this, _, win, cx| {
                                                 this.stop(win, cx);
                                             }))
                                             .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        Icon::new(IconName::Square)
-                                                            .size(px(11.0))
-                                                            .text_color(pal.muted),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(pal.text)
-                                                            .child(lang.pick("Stop", "停止")),
-                                                    ),
+                                                Icon::new(IconName::Square)
+                                                    .size(px(12.0))
+                                                    .text_color(pal.text.alpha(0.80)),
                                             ),
                                     ),
                             )

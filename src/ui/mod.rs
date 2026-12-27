@@ -366,18 +366,7 @@ pub(crate) fn paint_mono_text(
     y: f32,
     align: MonoAlign,
 ) {
-    let s: SharedString = text.into();
-    let run = TextRun {
-        len: s.len(),
-        font: font.clone(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let shaped = window
-        .text_system()
-        .shape_line(s, px(size_px), &[run], None);
+    let shaped = crate::fonts::shape_canvas_line(window, text, size_px, font, color);
     let tw: f32 = shaped.width.into();
     let draw_x = match align {
         MonoAlign::Left => x,

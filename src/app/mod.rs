@@ -165,21 +165,6 @@ impl PlayOrder {
         }
     }
 
-    pub(crate) fn label_for(self, lang: Lang) -> &'static str {
-        match (lang, self) {
-            (Lang::En, Self::Order) => "Order",
-            (Lang::En, Self::RepeatAll) => "Repeat All",
-            (Lang::En, Self::Shuffle) => "Shuffle",
-            (Lang::En, Self::AlbumOrder) => "Alb Order",
-            (Lang::En, Self::RepeatOne) => "Repeat 1",
-            (Lang::Zh, Self::Order) => "顺序",
-            (Lang::Zh, Self::RepeatAll) => "列表循环",
-            (Lang::Zh, Self::Shuffle) => "随机",
-            (Lang::Zh, Self::AlbumOrder) => "专辑顺序",
-            (Lang::Zh, Self::RepeatOne) => "单曲循环",
-        }
-    }
-
     pub(crate) fn menu_title_for(self, lang: Lang) -> &'static str {
         match (lang, self) {
             (Lang::En, Self::Order) => "Order",
@@ -938,7 +923,6 @@ mod tests {
         for &mode in &PlayOrder::ALL {
             assert_eq!(PlayOrder::from_idx(mode.to_idx()), mode);
             for &lang in &crate::i18n::Lang::ALL {
-                assert!(!mode.label_for(lang).is_empty());
                 assert!(!mode.menu_title_for(lang).is_empty());
             }
         }

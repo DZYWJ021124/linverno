@@ -1,7 +1,7 @@
 use gpui_kit::*;
 use std::sync::Arc;
 
-use crate::fonts::mono_canvas_font;
+use crate::fonts::{mono_canvas_font, shape_canvas_line};
 use crate::i18n::Lang;
 use crate::theme::{Palette, lerp_color};
 use crate::ui::{lerp_f32, pal_darkness};
@@ -1092,17 +1092,7 @@ pub fn render_spectrum_canvas(
             // 6. Idle watermark when no track is loaded
             if !state.has_content {
                 let txt = lang.awaiting_signal_watermark();
-                let run = TextRun {
-                    len: txt.len(),
-                    font: font.clone(),
-                    color: pal.muted.alpha(0.65),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window
-                    .text_system()
-                    .shape_line(txt.into(), px(12.0), &[run], None);
+                let shaped = shape_canvas_line(window, txt, 12.0, &font, pal.muted.alpha(0.65));
                 let tw: f32 = shaped.width.into();
                 let cx_pos = grid.bar_center_x(freq_to_band_index(1000.0)) - tw * 0.5;
                 let cy_pos = y0 + area_h * 0.5 - 7.0;
@@ -1183,18 +1173,7 @@ pub fn render_spectrum_canvas(
 
                     let mut pfont = font.clone();
                     pfont.weight = FontWeight::BOLD;
-                    let run = TextRun {
-                        len: readout.len(),
-                        font: pfont,
-                        color: pal.text,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let shaped =
-                        window
-                            .text_system()
-                            .shape_line(readout.into(), px(10.5), &[run], None);
+                    let shaped = shape_canvas_line(window, readout, 10.5, &pfont, pal.text);
                     let tw: f32 = shaped.width.into();
                     let pill_w = tw + 14.0;
                     let pill_h = 20.0_f32;

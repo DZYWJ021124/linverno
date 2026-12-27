@@ -2,7 +2,9 @@ use std::borrow::Cow;
 use std::io::Read;
 
 use flate2::read::DeflateDecoder;
-use gpui_kit::{App, Font, FontFallbacks, FontWeight, Window};
+use gpui_kit::{
+    App, Font, FontFallbacks, FontWeight, Hsla, ShapedLine, SharedString, TextRun, Window, px,
+};
 
 /// App brand wordmark ("L'inverno"): Cormorant Garamond Bold Italic.
 pub const FONT_BRAND: &str = "Cormorant Garamond";
@@ -13,24 +15,110 @@ pub const FONT_UI: &str = "Noto Sans SC";
 /// Crisp tabular monospace telemetry (dB volume, timecodes, NORM gain badge, SPEC column): Roboto Mono.
 pub const FONT_MONO: &str = "Roboto Mono";
 
-/// Sans-serif CJK fallback chain for `FONT_MONO` (`Roboto Mono` is an ASCII/Latin subset) so any
-/// mixed telemetry/canvas string containing Chinese characters renders in bundled `Noto Sans SC`
-/// instead of falling back to Windows system `SimSun` / `Microsoft YaHei`.
-pub fn mono_font_fallbacks() -> FontFallbacks {
-    static FALLBACKS: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
-    FALLBACKS
-        .get_or_init(|| FontFallbacks::from_fonts(vec![FONT_UI.to_string()]))
-        .clone()
+/// Returns `true` if `c` is directly covered by our bundled 102-glyph `Roboto Mono` subset
+/// (printable ASCII `0x20..=0x7E` + `NBSP ° × – — − ∞`).
+#[inline]
+pub fn is_in_bundled_mono(c: char) -> bool {
+    c.is_ascii() || matches!(c, '\u{00A0}' | '°' | '×' | '–' | '—' | '−' | '∞')
 }
 
-/// Builds a `FONT_MONO` (`Roboto Mono`) canvas `Font` pre-configured with `mono_font_fallbacks()`
-/// (`Noto Sans SC`) so ASCII digits/units remain tabular monospace while CJK glyphs stay crisp.
+#[inline]
+fn has_cjk(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c as u32, 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF))
+}
+
+/// Builds a `FONT_MONO` (`Roboto Mono`) canvas `Font` with `fallbacks: None`.
+///
+/// NOTE: Do NOT attach a DirectWrite `FontFallbacks` entry pointing to `"Noto Sans SC"`:
+/// `gpui-pre-windows`'s `generate_font_fallbacks` only resolves fallback faces from the Windows
+/// *system* font collection, whereas `DrawGlyphRun` maps the family name `"Noto Sans SC"` back
+/// to our *bundled* in-memory `Noto Sans SC` `FontId`, causing glyph-ID table collisions if a
+/// different version of `Noto Sans SC` is installed on the host OS. Use `shape_canvas_line`
+/// instead so CJK / non-mono runs explicitly target our bundled `FONT_UI` face directly.
 pub fn mono_canvas_font(window: &Window, weight: FontWeight) -> Font {
     let mut font = window.text_style().font();
     font.family = FONT_MONO.into();
     font.weight = weight;
-    font.fallbacks = Some(mono_font_fallbacks());
+    font.fallbacks = None;
     font
+}
+
+fn build_canvas_text_runs(text: &str, mono_font: &Font, color: Hsla) -> Vec<TextRun> {
+    let make_ui_font = || {
+        let mut f = mono_font.clone();
+        f.family = FONT_UI.into();
+        f.fallbacks = None;
+        f
+    };
+    let make_run = |len: usize, font: Font| TextRun {
+        len,
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if has_cjk(text) {
+        return vec![make_run(text.len(), make_ui_font())];
+    }
+    if text.chars().all(is_in_bundled_mono) {
+        return vec![make_run(text.len(), mono_font.clone())];
+    }
+
+    // Split non-CJK telemetry lines containing symbols absent from Roboto Mono (e.g. `·`, `→`, `Φ`, `…`)
+    // into contiguous `FONT_MONO` / `FONT_UI` runs so every glyph comes directly from bundled fonts.
+    let ui_font = make_ui_font();
+    let mut runs = Vec::with_capacity(4);
+    let mut run_start = 0_usize;
+    let mut cur_is_mono: Option<bool> = None;
+
+    for (idx, ch) in text.char_indices() {
+        let is_mono = is_in_bundled_mono(ch);
+        if let Some(prev) = cur_is_mono {
+            if prev != is_mono {
+                runs.push(make_run(
+                    idx - run_start,
+                    if prev { mono_font.clone() } else { ui_font.clone() },
+                ));
+                run_start = idx;
+                cur_is_mono = Some(is_mono);
+            }
+        } else {
+            cur_is_mono = Some(is_mono);
+        }
+    }
+    if let Some(prev) = cur_is_mono {
+        let tail = text.len() - run_start;
+        if tail > 0 {
+            runs.push(make_run(
+                tail,
+                if prev { mono_font.clone() } else { ui_font },
+            ));
+        }
+    }
+    runs
+}
+
+/// Shapes a canvas label cleanly using bundled `FONT_MONO` (`Roboto Mono`) for pure numeric/ASCII
+/// telemetry and bundled `FONT_UI` (`Noto Sans SC`) for CJK labels and non-mono symbols (`·`, `→`,
+/// `Φ`, `…`) with zero DirectWrite fallback collision.
+pub fn shape_canvas_line(
+    window: &Window,
+    text: impl Into<SharedString>,
+    size_px: f32,
+    mono_font: &Font,
+    color: Hsla,
+) -> ShapedLine {
+    let s: SharedString = text.into();
+    let runs = build_canvas_text_runs(s.as_ref(), mono_font, color);
+    window
+        .text_system()
+        .shape_line(s, px(size_px), &runs, None)
 }
 
 /// Serif fallback chain for `FONT_TITLE` (`Pa1 Serif SC`) so characters outside the CJK/ASCII
@@ -90,5 +178,52 @@ pub fn register_bundled_fonts(cx: &App) {
 
     if !fonts.is_empty() {
         let _ = cx.text_system().add_fonts(fonts);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FONT_MONO, FONT_UI, build_canvas_text_runs};
+    use gpui_kit::{Font, Hsla};
+
+    fn test_mono_font() -> Font {
+        Font {
+            family: FONT_MONO.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn canvas_text_runs_route_cjk_and_missing_symbols_to_bundled_ui_font_without_fallbacks() {
+        let mono = test_mono_font();
+        let col = Hsla::white();
+
+        // Pure numeric / bundled-mono symbols stay single FONT_MONO run
+        for s in ["-56.6 LUFS", "-00dB", "L 14°", "—", "20–250 Hz"] {
+            let runs = build_canvas_text_runs(s, &mono, col);
+            assert_eq!(runs.len(), 1, "{s}");
+            assert_eq!(runs[0].len, s.len());
+            assert_eq!(runs[0].font.family.as_ref(), FONT_MONO);
+            assert!(runs[0].font.fallbacks.is_none());
+        }
+
+        // Chinese strings stay single bundled FONT_UI run (zero DirectWrite system fallback!)
+        for s in ["短期响度 (3s)", "当前 →", "过去 (-12s)", "0.1 LU 偏紧", "目标 -18 LUFS"] {
+            let runs = build_canvas_text_runs(s, &mono, col);
+            assert_eq!(runs.len(), 1, "{s}");
+            assert_eq!(runs[0].len, s.len());
+            assert_eq!(runs[0].font.family.as_ref(), FONT_UI);
+            assert!(runs[0].font.fallbacks.is_none());
+        }
+
+        // Mixed ASCII + non-mono symbols split cleanly while summing to exact UTF-8 byte length
+        for s in ["NOW →", "Φ +0.85", "1.00 kHz  ·  -12.3 dB"] {
+            let runs = build_canvas_text_runs(s, &mono, col);
+            assert!(runs.len() >= 2, "{s}");
+            assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), s.len());
+            for r in &runs {
+                assert!(r.font.fallbacks.is_none());
+            }
+        }
     }
 }

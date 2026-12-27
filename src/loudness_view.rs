@@ -5,7 +5,7 @@ use gpui_kit::*;
 use crate::audio::loudness::{
     LUFS_HISTORY_LEN, LUFS_POINT_SECS, LiveLoudnessSnapshot, LoudnessPoint,
 };
-use crate::fonts::mono_canvas_font;
+use crate::fonts::{mono_canvas_font, shape_canvas_line};
 use crate::i18n::Lang;
 use crate::spectrum::{compute_monotone_tangents_into, trace_exact_curve_with_tangents};
 use crate::stereo::high_band_color;
@@ -458,20 +458,7 @@ pub fn render_loudness_canvas(
                                     "-{age_s:.1}s  ·  ST {:.1}  ·  MOM {:.1}  ·  TP {:+.1}  ·  PSR {:.1} LU",
                                     pt.st_lufs, pt.mom_lufs, pt.tp_dbtp, pt.psr_lu
                                 );
-                                let run = TextRun {
-                                    len: readout.len(),
-                                    font: font_bold.clone(),
-                                    color: pal.text,
-                                    background_color: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                };
-                                let shaped = window.text_system().shape_line(
-                                    readout.into(),
-                                    px(10.0),
-                                    &[run],
-                                    None,
-                                );
+                                let shaped = shape_canvas_line(window, readout, 10.0, &font_bold, pal.text);
                                 let tw: f32 = shaped.width.into();
                                 let pill_w = tw + 14.0;
                                 let pill_h = 19.0_f32;

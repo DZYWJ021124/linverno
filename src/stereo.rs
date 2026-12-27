@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use gpui_kit::*;
 
-use crate::fonts::mono_canvas_font;
+use crate::fonts::{mono_canvas_font, shape_canvas_line};
 use crate::i18n::Lang;
 use crate::spectrum::normalize_db_floor;
 use crate::theme::{Palette, lerp_color};
@@ -1005,18 +1005,7 @@ impl<'a, 'w, 'c> StereoPainter<'a, 'w, 'c> {
                     format!("{az_str}  ·  — dB")
                 };
 
-                let run = TextRun {
-                    len: readout.len(),
-                    font: self.font_bold.clone(),
-                    color: pal.text,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = self
-                    .window
-                    .text_system()
-                    .shape_line(readout.into(), px(10.0), &[run], None);
+                let shaped = shape_canvas_line(self.window, readout, 10.0, self.font_bold, pal.text);
                 let tw: f32 = shaped.width.into();
                 let pill_w = tw + 14.0;
                 let pill_h = 19.0_f32;

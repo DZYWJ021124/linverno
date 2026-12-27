@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gpui_kit::*;
 
-use crate::fonts::mono_canvas_font;
+use crate::fonts::{mono_canvas_font, shape_canvas_line};
 use crate::i18n::Lang;
 use crate::spectrum::{
     DB_CEIL, HIRES_TOTAL, SpectrumState, fft_hairline_px, format_freq_hz, freq_grid,
@@ -565,18 +565,7 @@ pub fn render_fused_spec_canvas(
 
                     let mut pfont = font.clone();
                     pfont.weight = FontWeight::BOLD;
-                    let run = TextRun {
-                        len: readout.len(),
-                        font: pfont,
-                        color: pal.text,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let shaped =
-                        window
-                            .text_system()
-                            .shape_line(readout.into(), px(10.5), &[run], None);
+                    let shaped = shape_canvas_line(window, readout, 10.5, &pfont, pal.text);
                     let tw: f32 = shaped.width.into();
                     let pill_w = tw + 14.0;
                     let pill_h = 20.0_f32;

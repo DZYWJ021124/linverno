@@ -201,161 +201,206 @@ pub fn render_loudness_canvas(
                 TextAlignH::Left,
             );
 
-            // 4. Rolling EBU R128 curves (`history[last]` pinned to right edge `NOW`)
+            // 4. Rolling EBU R128 curves (`history` committed at 100 ms, smoothly shifted left by
+            //    `snap.sub_phase` at ~166 Hz, with live 60 Hz head pinned right at `NOW`)
             let hist = &snap.history;
             let high_col = high_band_color(pal);
-            let n_pts = hist.len();
-            if n_pts >= 2 {
+            let n_hist = hist.len();
+            if n_hist >= 1 {
                 let max_slots = (LUFS_HISTORY_LEN - 1) as f32;
-                let x_for_hist_idx = |idx: usize| -> f32 {
-                    let age = (n_pts - 1 - idx) as f32;
-                    gx0 + gw * (1.0 - age / max_slots)
-                };
+                let phase = snap.sub_phase.clamp(0.0, 0.999);
+                let has_live_head = phase > 0.02;
 
-                let mut st_pts = Vec::with_capacity(n_pts);
-                let mut mom_pts = Vec::with_capacity(n_pts);
-                let mut tp_pts = Vec::with_capacity(n_pts);
+                let mut st_pts = Vec::with_capacity(n_hist + 1);
+                let mut mom_pts = Vec::with_capacity(n_hist + 1);
+                let mut tp_pts = Vec::with_capacity(n_hist + 1);
+                let mut tp_over_flags = Vec::with_capacity(n_hist + 1);
+
                 for (i, pt) in hist.iter().enumerate() {
-                    let x = x_for_hist_idx(i);
+                    let age = (n_hist - 1 - i) as f32 + phase;
+                    if age > max_slots {
+                        // Interpolate exact clip crossing at the left boundary (`x = gx0`) so
+                        // the curve glides smoothly out the left wall with zero 100 ms jitter.
+                        if let Some(next_pt) = hist.get(i + 1) {
+                            let next_age = (n_hist - 1 - (i + 1)) as f32 + phase;
+                            if next_age <= max_slots {
+                                let t = ((age - max_slots) / (age - next_age).max(1e-4)).clamp(0.0, 1.0);
+                                let st_c = pt.st_lufs + (next_pt.st_lufs - pt.st_lufs) * t;
+                                let mom_c = pt.mom_lufs + (next_pt.mom_lufs - pt.mom_lufs) * t;
+                                let tp_c = pt.tp_dbtp + (next_pt.tp_dbtp - pt.tp_dbtp) * t;
+                                st_pts.push((gx0, y_for_db(st_c)));
+                                mom_pts.push((gx0, y_for_db(mom_c)));
+                                tp_pts.push((gx0, y_for_db(tp_c)));
+                                tp_over_flags.push(tp_c > -1.0);
+                            }
+                        }
+                        continue;
+                    }
+                    let x = gx0 + gw * (1.0 - age / max_slots);
                     st_pts.push((x, y_for_db(pt.st_lufs)));
                     mom_pts.push((x, y_for_db(pt.mom_lufs)));
                     tp_pts.push((x, y_for_db(pt.tp_dbtp)));
+                    tp_over_flags.push(pt.tp_dbtp > -1.0);
+                }
+                if has_live_head {
+                    let x_now = gx0 + gw;
+                    st_pts.push((x_now, y_for_db(snap.st_lufs)));
+                    mom_pts.push((x_now, y_for_db(snap.mom_lufs)));
+                    tp_pts.push((x_now, y_for_db(snap.cur_tp_dbtp)));
+                    tp_over_flags.push(snap.cur_tp_dbtp > -1.0);
                 }
 
-                // 4a. True Peak top ridge (subtle warm amber) + red danger markers > -1.0 dBTP
-                let mut tp_pb = PathBuilder::stroke(px(1.15));
-                trace_exact_curve_x(&mut tp_pb, &tp_pts, None, 0.68, true);
-                if let Ok(path) = tp_pb.build() {
-                    window.paint_path(path, pal.amber.alpha(lerp_f32(0.45, 0.48, d)));
-                }
-                for (i, pt) in hist.iter().enumerate() {
-                    if pt.tp_dbtp > -1.0 {
-                        let (px_x, px_y) = tp_pts[i];
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(px_x - 1.25), px(px_y - 1.5)), size(px(2.5), px(3.0))),
-                            pal.danger.alpha(0.92),
-                        ));
+                let n_pts = st_pts.len();
+                if n_pts >= 2 {
+                    // 4a. True Peak top ridge (subtle warm amber) + red danger markers > -1.0 dBTP
+                    let mut tp_pb = PathBuilder::stroke(px(1.15));
+                    trace_exact_curve_x(&mut tp_pb, &tp_pts, None, 0.68, true);
+                    if let Ok(path) = tp_pb.build() {
+                        window.paint_path(path, pal.amber.alpha(lerp_f32(0.45, 0.48, d)));
                     }
-                }
-
-                // 4b. Short-Term translucent glacial glacier-fill
-                let mut area_pb = PathBuilder::fill();
-                area_pb.move_to(point(px(st_pts[0].0), px(g_bot)));
-                trace_exact_curve_x(&mut area_pb, &st_pts, None, 0.72, false);
-                area_pb.line_to(point(px(st_pts[n_pts - 1].0), px(g_bot)));
-                area_pb.close();
-                if let Ok(path) = area_pb.build() {
-                    let grad = linear_gradient(
-                        180.0,
-                        linear_color_stop(pal.accent.alpha(lerp_f32(0.24, 0.28, d)), 0.0),
-                        linear_color_stop(pal.accent_dim.alpha(0.02), 1.0),
-                    );
-                    window.paint_path(path, grad);
-                }
-
-                // 4c. Momentary agile trace (400 ms)
-                let mut mom_pb = PathBuilder::stroke(px(1.25));
-                trace_exact_curve_x(&mut mom_pb, &mom_pts, None, 0.60, true);
-                if let Ok(path) = mom_pb.build() {
-                    window.paint_path(path, high_col.alpha(lerp_f32(0.62, 0.56, d)));
-                }
-
-                // 4d. Short-Term crisp primary curve (3.0 s)
-                let mut st_pb = PathBuilder::stroke(px(2.0));
-                trace_exact_curve_x(&mut st_pb, &st_pts, None, 0.72, true);
-                if let Ok(path) = st_pb.build() {
-                    window.paint_path(path, pal.accent);
-                }
-
-                // Live head dot at `NOW`
-                let (hx, hy) = st_pts[n_pts - 1];
-                let head_col = if snap.st_lufs > -9.0 {
-                    pal.amber
-                } else {
-                    pal.accent
-                };
-                window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(point(px(hx - 3.2), px(hy - 3.2)), size(px(6.4), px(6.4))),
-                    corner_radii: Corners::all(px(3.2)),
-                    background: lerp_color(head_col, Hsla::white(), lerp_f32(0.15, 0.35, d)).into(),
-                    border_widths: Edges::default(),
-                    border_color: transparent_black(),
-                    border_style: BorderStyle::Solid,
-                });
-
-                // 4e. Studio timeline hover probe
-                if let Some(hp) = hover_pos {
-                    let mx: f32 = hp.x.into();
-                    let my: f32 = hp.y.into();
-                    if mx >= gx0 - 2.0 && mx <= gx0 + gw + 2.0 && my >= gy0 - 2.0 && my <= g_bot + 2.0 {
-                        let frac_from_right = ((gx0 + gw - mx) / gw).clamp(0.0, 1.0);
-                        let age_slots = (frac_from_right * max_slots).round() as usize;
-                        if age_slots < n_pts {
-                            let idx = n_pts - 1 - age_slots;
-                            let pt = hist[idx];
-                            let (px_x, px_y) = st_pts[idx];
-                            let gx = (px_x * scale).round() / scale;
+                    for (i, &over) in tp_over_flags.iter().enumerate() {
+                        if over {
+                            let (px_x, px_y) = tp_pts[i];
                             window.paint_quad(fill(
-                                Bounds::new(point(px(gx), px(gy0)), size(px(line_w), px(gh))),
-                                pal.accent.alpha(lerp_f32(0.48, 0.62, d)),
+                                Bounds::new(
+                                    point(px(px_x - 1.25), px(px_y - 1.5)),
+                                    size(px(2.5), px(3.0)),
+                                ),
+                                pal.danger.alpha(0.92),
                             ));
-                            window.paint_quad(PaintQuad {
-                                bounds: Bounds::new(
-                                    point(px(px_x - 2.8), px(px_y - 2.8)),
-                                    size(px(5.6), px(5.6)),
-                                ),
-                                corner_radii: Corners::all(px(2.8)),
-                                background: pal.accent.into(),
-                                border_widths: Edges::default(),
-                                border_color: transparent_black(),
-                                border_style: BorderStyle::Solid,
-                            });
+                        }
+                    }
 
-                            let age_s = age_slots as f32 * 0.1;
-                            let readout = format!(
-                                "-{age_s:.1}s  ·  ST {:.1}  ·  MOM {:.1}  ·  TP {:+.1}  ·  PSR {:.1} LU",
-                                pt.st_lufs, pt.mom_lufs, pt.tp_dbtp, pt.psr_lu
-                            );
-                            let run = TextRun {
-                                len: readout.len(),
-                                font: font_bold.clone(),
-                                color: pal.text,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            };
-                            let shaped = window.text_system().shape_line(
-                                readout.into(),
-                                px(10.0),
-                                &[run],
-                                None,
-                            );
-                            let tw: f32 = shaped.width.into();
-                            let pill_w = tw + 14.0;
-                            let pill_h = 19.0_f32;
-                            let pill_x = (px_x - pill_w * 0.5)
-                                .clamp(gx0 + 4.0, (gx0 + gw - pill_w - 4.0).max(gx0 + 4.0));
-                            let pill_y = gy0 + 4.0;
+                    // 4b. Short-Term translucent glacial glacier-fill
+                    let mut area_pb = PathBuilder::fill();
+                    area_pb.move_to(point(px(st_pts[0].0), px(g_bot)));
+                    trace_exact_curve_x(&mut area_pb, &st_pts, None, 0.72, false);
+                    area_pb.line_to(point(px(st_pts[n_pts - 1].0), px(g_bot)));
+                    area_pb.close();
+                    if let Ok(path) = area_pb.build() {
+                        let grad = linear_gradient(
+                            180.0,
+                            linear_color_stop(pal.accent.alpha(lerp_f32(0.24, 0.28, d)), 0.0),
+                            linear_color_stop(pal.accent_dim.alpha(0.02), 1.0),
+                        );
+                        window.paint_path(path, grad);
+                    }
 
-                            window.paint_quad(PaintQuad {
-                                bounds: Bounds::new(
-                                    point(px(pill_x), px(pill_y)),
-                                    size(px(pill_w), px(pill_h)),
-                                ),
-                                corner_radii: Corners::all(px(4.5)),
-                                background: pal.panel.alpha(lerp_f32(0.95, 0.93, d)).into(),
-                                border_widths: Edges::all(px(1.0)),
-                                border_color: pal.accent.alpha(lerp_f32(0.42, 0.52, d)),
-                                border_style: BorderStyle::Solid,
-                            });
-                            let _ = shaped.paint(
-                                point(px(pill_x + 7.0), px(pill_y + 3.0)),
-                                px(13.0),
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
+                    // 4c. Momentary agile trace (400 ms)
+                    let mut mom_pb = PathBuilder::stroke(px(1.25));
+                    trace_exact_curve_x(&mut mom_pb, &mom_pts, None, 0.60, true);
+                    if let Ok(path) = mom_pb.build() {
+                        window.paint_path(path, high_col.alpha(lerp_f32(0.62, 0.56, d)));
+                    }
+
+                    // 4d. Short-Term crisp primary curve (3.0 s)
+                    let mut st_pb = PathBuilder::stroke(px(2.0));
+                    trace_exact_curve_x(&mut st_pb, &st_pts, None, 0.72, true);
+                    if let Ok(path) = st_pb.build() {
+                        window.paint_path(path, pal.accent);
+                    }
+
+                    // Live head dot at `NOW`
+                    let (hx, hy) = st_pts[n_pts - 1];
+                    let head_col = if snap.st_lufs > -9.0 {
+                        pal.amber
+                    } else {
+                        pal.accent
+                    };
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds::new(
+                            point(px(hx - 3.2), px(hy - 3.2)),
+                            size(px(6.4), px(6.4)),
+                        ),
+                        corner_radii: Corners::all(px(3.2)),
+                        background: lerp_color(head_col, Hsla::white(), lerp_f32(0.15, 0.35, d))
+                            .into(),
+                        border_widths: Edges::default(),
+                        border_color: transparent_black(),
+                        border_style: BorderStyle::Solid,
+                    });
+
+                    // 4e. Studio timeline hover probe
+                    if let Some(hp) = hover_pos {
+                        let mx: f32 = hp.x.into();
+                        let my: f32 = hp.y.into();
+                        if mx >= gx0 - 2.0
+                            && mx <= gx0 + gw + 2.0
+                            && my >= gy0 - 2.0
+                            && my <= g_bot + 2.0
+                        {
+                            let frac_from_right = ((gx0 + gw - mx) / gw).clamp(0.0, 1.0);
+                            let age_f = frac_from_right * max_slots;
+                            let age_slots = (age_f - phase).round().max(0.0) as usize;
+                            if age_slots < n_hist {
+                                let idx = n_hist - 1 - age_slots;
+                                let pt = hist[idx];
+                                let px_x = (gx0 + gw * (1.0 - (age_slots as f32 + phase) / max_slots))
+                                    .clamp(gx0, gx0 + gw);
+                                let px_y = y_for_db(pt.st_lufs);
+                                let gx = (px_x * scale).round() / scale;
+                                window.paint_quad(fill(
+                                    Bounds::new(point(px(gx), px(gy0)), size(px(line_w), px(gh))),
+                                    pal.accent.alpha(lerp_f32(0.48, 0.62, d)),
+                                ));
+                                window.paint_quad(PaintQuad {
+                                    bounds: Bounds::new(
+                                        point(px(px_x - 2.8), px(px_y - 2.8)),
+                                        size(px(5.6), px(5.6)),
+                                    ),
+                                    corner_radii: Corners::all(px(2.8)),
+                                    background: pal.accent.into(),
+                                    border_widths: Edges::default(),
+                                    border_color: transparent_black(),
+                                    border_style: BorderStyle::Solid,
+                                });
+
+                                let age_s = (age_slots as f32 + phase) * 0.1;
+                                let readout = format!(
+                                    "-{age_s:.1}s  ·  ST {:.1}  ·  MOM {:.1}  ·  TP {:+.1}  ·  PSR {:.1} LU",
+                                    pt.st_lufs, pt.mom_lufs, pt.tp_dbtp, pt.psr_lu
+                                );
+                                let run = TextRun {
+                                    len: readout.len(),
+                                    font: font_bold.clone(),
+                                    color: pal.text,
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                };
+                                let shaped = window.text_system().shape_line(
+                                    readout.into(),
+                                    px(10.0),
+                                    &[run],
+                                    None,
+                                );
+                                let tw: f32 = shaped.width.into();
+                                let pill_w = tw + 14.0;
+                                let pill_h = 19.0_f32;
+                                let pill_x = (px_x - pill_w * 0.5)
+                                    .clamp(gx0 + 4.0, (gx0 + gw - pill_w - 4.0).max(gx0 + 4.0));
+                                let pill_y = gy0 + 4.0;
+
+                                window.paint_quad(PaintQuad {
+                                    bounds: Bounds::new(
+                                        point(px(pill_x), px(pill_y)),
+                                        size(px(pill_w), px(pill_h)),
+                                    ),
+                                    corner_radii: Corners::all(px(4.5)),
+                                    background: pal.panel.alpha(lerp_f32(0.95, 0.93, d)).into(),
+                                    border_widths: Edges::all(px(1.0)),
+                                    border_color: pal.accent.alpha(lerp_f32(0.42, 0.52, d)),
+                                    border_style: BorderStyle::Solid,
+                                });
+                                let _ = shaped.paint(
+                                    point(px(pill_x + 7.0), px(pill_y + 3.0)),
+                                    px(13.0),
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
                         }
                     }
                 }

@@ -576,6 +576,7 @@ impl FftAnalyzer {
             let [vl, vr] = self.lr_ring[(idx as usize) & mask];
             self.live_loudness.push_stereo(vl, vr);
         }
+        self.live_loudness.refresh_phase();
         self.last_lufs_pos = center;
 
         // Brief ~62 ms latch so 30/60 FPS UI snapshots never miss a transient over

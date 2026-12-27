@@ -353,12 +353,8 @@ pub fn render_fused_spec_canvas(
             );
 
             // 3. Left Seam-Anchored Vertical Spectrum (1:1 frequency row-aligned, growing LEFTWARD)
-            let mut any_peak = false;
             let mut max_disp_db = db_floor;
             for i in 0..n_bands {
-                if spectrum.band_peak(i) > db_floor + 0.1 {
-                    any_peak = true;
-                }
                 if spectrum.band_disp(i) > max_disp_db {
                     max_disp_db = spectrum.band_disp(i);
                 }
@@ -373,37 +369,15 @@ pub fn render_fused_spec_canvas(
             };
 
             if spectrum.style == SpectrumStyle::Curve {
-                // Exact 3-band monotone cubic Hermite vertical curve anchored FLUSH along `seam_x`,
-                // hitting 100% of every band's exact dB point with zero peak-shaving & zero overshoot.
+                // Pure live exact 3-band monotone cubic Hermite vertical curve anchored FLUSH along
+                // `seam_x` (no peak-hold envelope clutter so live curve & emitting seam read cleanly).
                 let mut live_pts = Vec::with_capacity(n_bands);
-                let mut peak_pts = Vec::with_capacity(n_bands);
                 let mut band_smooth = Vec::with_capacity(n_bands);
                 for r in 0..n_bands {
                     let b = n_bands - 1 - r;
                     let cy = band_to_y(b);
                     live_pts.push((db_to_left_x(spectrum.band_disp(b)), cy));
-                    peak_pts.push((db_to_left_x(spectrum.band_peak(b)), cy));
                     band_smooth.push(band_curve_smoothness(b));
-                }
-
-                // Peak envelope subtle wash & thin contour to the left
-                if any_peak {
-                    let mut pk_fill = PathBuilder::fill();
-                    pk_fill.move_to(point(px(seam_x), px(y0)));
-                    trace_exact_curve_y(&mut pk_fill, &peak_pts, Some(&band_smooth), 0.62, false);
-                    pk_fill.line_to(point(px(seam_x), px(base_y)));
-                    pk_fill.close();
-                    if let Ok(path) = pk_fill.build() {
-                        window.paint_path(path, pal.accent.alpha(lerp_f32(0.055, 0.075, d)));
-                    }
-
-                    let mut pk_stroke = PathBuilder::stroke(px(0.8));
-                    trace_exact_curve_y(&mut pk_stroke, &peak_pts, Some(&band_smooth), 0.22, true);
-                    if let Ok(path) = pk_stroke.build() {
-                        let pk_col = lerp_color(pal.amber, rgb(0xe8fcff).into(), d)
-                            .alpha(lerp_f32(0.56, 0.50, d));
-                        window.paint_path(path, pk_col);
-                    }
                 }
 
                 // Solid-bonded glacier gradient fill from seam (right) to leftward crest (left)
@@ -729,7 +703,10 @@ pub fn render_fused_spec_canvas(
                             border_color: transparent_black(),
                             border_style: BorderStyle::Solid,
                         });
-                        if pk_db > disp_db + 0.45 && pk_db > db_floor + 0.25 {
+                        if spectrum.style == SpectrumStyle::Bars
+                            && pk_db > disp_db + 0.45
+                            && pk_db > db_floor + 0.25
+                        {
                             format!("{freq_str}  ·  {disp_db:.1} dB  ·  PK {pk_db:.1} dB")
                         } else {
                             format!("{freq_str}  ·  {disp_db:.1} dB")

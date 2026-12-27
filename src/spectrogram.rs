@@ -397,11 +397,11 @@ pub fn render_fused_spec_canvas(
                         window.paint_path(path, pal.accent.alpha(lerp_f32(0.055, 0.075, d)));
                     }
 
-                    let mut pk_stroke = PathBuilder::stroke(px(1.1));
-                    trace_exact_curve_y(&mut pk_stroke, &peak_pts, Some(&band_smooth), 0.62, true);
+                    let mut pk_stroke = PathBuilder::stroke(px(0.8));
+                    trace_exact_curve_y(&mut pk_stroke, &peak_pts, Some(&band_smooth), 0.22, true);
                     if let Ok(path) = pk_stroke.build() {
                         let pk_col = lerp_color(pal.amber, rgb(0xe8fcff).into(), d)
-                            .alpha(lerp_f32(0.58, 0.54, d));
+                            .alpha(lerp_f32(0.56, 0.50, d));
                         window.paint_path(path, pk_col);
                     }
                 }
@@ -409,7 +409,7 @@ pub fn render_fused_spec_canvas(
                 // Solid-bonded glacier gradient fill from seam (right) to leftward crest (left)
                 let mut fill_pb = PathBuilder::fill();
                 fill_pb.move_to(point(px(seam_x), px(y0)));
-                trace_exact_curve_y(&mut fill_pb, &live_pts, Some(&band_smooth), 0.62, false);
+                trace_exact_curve_y(&mut fill_pb, &live_pts, Some(&band_smooth), 0.22, false);
                 fill_pb.line_to(point(px(seam_x), px(base_y)));
                 fill_pb.close();
                 if let Ok(path) = fill_pb.build() {
@@ -421,9 +421,9 @@ pub fn render_fused_spec_canvas(
                     window.paint_path(path, grad);
                 }
 
-                // Crisp vertical exact-interpolating curve edge
-                let mut crest_pb = PathBuilder::stroke(px(1.75));
-                trace_exact_curve_y(&mut crest_pb, &live_pts, Some(&band_smooth), 0.62, true);
+                // Razor-fine 1.0 px live vertical curve edge so high-frequency spikes stay sharp
+                let mut crest_pb = PathBuilder::stroke(px(1.0));
+                trace_exact_curve_y(&mut crest_pb, &live_pts, Some(&band_smooth), 0.22, true);
                 if let Ok(path) = crest_pb.build() {
                     window.paint_path(path, live_col);
                 }

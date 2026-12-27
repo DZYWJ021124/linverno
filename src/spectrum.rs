@@ -595,18 +595,18 @@ pub fn format_probe_freq(band_idx: usize) -> String {
     }
 }
 
-/// Band-adaptive cubic Hermite curvature tightness (`0.0` = polyline, `1.0` = full Hermite):
-/// - **LOW (`20–250 Hz`)**: `0.20` — surgical pinpoint bass apexes, every band vertex clearly readable
-/// - **MID (`250 Hz–2.5 kHz`)**: `0.48` — crisp harmonic clarity with taut shoulders
-/// - **HIGH (`2.5–48 kHz`)**: `0.76` — silky high-frequency flow across dense overtones
+/// Band-adaptive cubic Hermite curvature tightness (`0.0` = pinpoint polyline, `1.0` = full Hermite):
+/// - **LOW (`20–250 Hz`)**: `0.48` — smooth, organic bass contours across wide FFT lobes
+/// - **MID (`250 Hz–2.5 kHz`)**: `0.22` — crisp harmonic articulation with tight vertices
+/// - **HIGH (`2.5–48 kHz`)**: `0.06` — surgical pinpoint high-frequency peaks & valleys (zero blobby rounding)
 /// Regardless of band smoothness, monotone cubic Hermite passes through **100% of every data
 /// point with 0.0 dB peak attenuation and zero overshoot**.
 #[inline]
 pub(crate) fn band_curve_smoothness(band_idx: usize) -> f32 {
     // Band 55 ≈ 251 Hz (LOW/MID crossover), Band 105 ≈ 2.51 kHz (MID/HIGH crossover)
-    const LO: f32 = 0.20;
-    const MID: f32 = 0.48;
-    const HI: f32 = 0.76;
+    const LO: f32 = 0.48;
+    const MID: f32 = 0.22;
+    const HI: f32 = 0.06;
     let b = band_idx as f32;
     if b <= 51.0 {
         LO
@@ -978,11 +978,11 @@ pub fn render_spectrum_canvas(
                         window.paint_path(path, pal.accent.alpha(lerp_f32(0.055, 0.075, d)));
                     }
 
-                    let mut pk_stroke = PathBuilder::stroke(px(1.15));
-                    trace_exact_curve_x(&mut pk_stroke, &peak_pts, Some(&band_smooth), 0.62, true);
+                    let mut pk_stroke = PathBuilder::stroke(px(0.8));
+                    trace_exact_curve_x(&mut pk_stroke, &peak_pts, Some(&band_smooth), 0.22, true);
                     if let Ok(path) = pk_stroke.build() {
                         let pk_col = lerp_color(pal.amber, rgb(0xe8fcff).into(), d)
-                            .alpha(lerp_f32(0.62, 0.56, d));
+                            .alpha(lerp_f32(0.58, 0.52, d));
                         window.paint_path(path, pk_col);
                     }
                 }
@@ -999,7 +999,7 @@ pub fn render_spectrum_canvas(
 
                 let mut fill_pb = PathBuilder::fill();
                 fill_pb.move_to(point(px(x0), px(base_y_snap)));
-                trace_exact_curve_x(&mut fill_pb, &live_pts, Some(&band_smooth), 0.62, false);
+                trace_exact_curve_x(&mut fill_pb, &live_pts, Some(&band_smooth), 0.22, false);
                 fill_pb.line_to(point(px(x0 + area_w), px(base_y_snap)));
                 fill_pb.close();
                 if let Ok(path) = fill_pb.build() {
@@ -1011,9 +1011,9 @@ pub fn render_spectrum_canvas(
                     window.paint_path(path, fill_grad);
                 }
 
-                // 3c. Crisp main smooth spline crest
-                let mut crest_pb = PathBuilder::stroke(px(1.75));
-                trace_exact_curve_x(&mut crest_pb, &live_pts, Some(&band_smooth), 0.62, true);
+                // 3c. Razor-fine 1.0 px live spectrum spline crest so dense high peaks never merge
+                let mut crest_pb = PathBuilder::stroke(px(1.0));
+                trace_exact_curve_x(&mut crest_pb, &live_pts, Some(&band_smooth), 0.22, true);
                 if let Ok(path) = crest_pb.build() {
                     window.paint_path(path, curve_col);
                 }
@@ -1399,14 +1399,14 @@ mod tests {
         assert!(m_mono[1] > 0.0 && m_mono[2] > 0.0);
         assert_eq!(m_mono[3], 0.0);
 
-        // Three-band adaptive smoothness rises cleanly LOW < MID < HIGH
+        // Three-band adaptive smoothness tightens cleanly LOW > MID > HIGH for pinpoint highs
         let s_lo = band_curve_smoothness(20);  // 50 Hz
         let s_mid = band_curve_smoothness(85); // 1 kHz
         let s_hi = band_curve_smoothness(135); // 10 kHz
-        assert!(s_lo < s_mid && s_mid < s_hi);
-        assert!((s_lo - 0.20).abs() < 1e-4);
-        assert!((s_mid - 0.48).abs() < 1e-4);
-        assert!((s_hi - 0.76).abs() < 1e-4);
+        assert!(s_lo > s_mid && s_mid > s_hi);
+        assert!((s_lo - 0.48).abs() < 1e-4);
+        assert!((s_mid - 0.22).abs() < 1e-4);
+        assert!((s_hi - 0.06).abs() < 1e-4);
     }
 
     #[test]

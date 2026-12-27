@@ -102,6 +102,7 @@ impl LinvernoApp {
         self.engine.seek(target);
         self.snap.position_secs = target as f32;
         self.preloaded_for_seq = None;
+        self.spectrogram.borrow_mut().clear();
         self.sync_smtc_timeline(true);
         self.sync_taskbar_progress(true);
         cx.notify();
@@ -450,6 +451,7 @@ impl LinvernoApp {
         self.preloaded_for_seq = None;
         self.title_marquee_secs = 0.0;
         self.status_hint = None;
+        self.spectrogram.borrow_mut().clear();
         self.spawn_cover_load(track.meta.path.clone(), cx);
         self.sync_smtc();
         self.persist_settings();
@@ -585,6 +587,7 @@ impl LinvernoApp {
         self.snap.position_secs = initial_pos_secs as f32;
         self.spectrum.has_content = true;
         self.spectrum.settled = false;
+        self.spectrogram.borrow_mut().clear();
         self.ensure_raf(window, cx);
         self.spawn_cover_load(track.meta.path, cx);
         self.sync_smtc();
@@ -686,6 +689,7 @@ impl LinvernoApp {
         self.snap.position_secs = 0.0;
         self.preloaded_for_seq = None;
         self.spectrum.settled = false;
+        self.spectrogram.borrow_mut().clear();
         self.sync_smtc();
         self.persist_settings();
         self.ensure_raf(window, cx);

@@ -282,13 +282,17 @@ impl PlaybackWorker {
             g.clipped = reported_playing && self.fft.clipped;
             g.source_clip_events = self.fft.source_clip_events;
             g.output_clip_events = self.fft.output_clip_events;
+            g.fft_sample_rate = self.fft.sample_rate;
             if reported_playing {
                 g.bands_db = self.fft.bands_db;
+                g.bands_hi_db = self.fft.bands_hi_db;
                 g.stereo = self.fft.stereo;
             } else {
                 g.bands_db.fill(-120.0);
+                g.bands_hi_db.fill(-120.0);
                 g.stereo = crate::stereo::StereoFrame::default();
             }
+            g.loudness = self.fft.live_loudness.snapshot.clone();
             g.chain_label = Arc::clone(&self.last_chain);
             g.signal_path = self.cached_signal_path.clone();
             g.is_bit_perfect = self.last_bit_perfect;
@@ -403,6 +407,7 @@ impl PlaybackWorker {
         self.cur_rg_peak = pg.rg_peak;
         self.cur_scanned_lufs = pg.scanned_lufs;
         self.fft.reset_clip_counts();
+        self.fft.reset_loudness();
         self.refresh_signal_path();
         // Gain has already transitioned sample-accurately inside `fill_and_write`;
         // keep any subsequent refinement slewing smoothly.
@@ -466,6 +471,7 @@ impl PlaybackWorker {
                 }
                 self.fft.clear();
                 self.fft.reset_clip_counts();
+                self.fft.reset_loudness();
             }
         }
     }
@@ -752,6 +758,7 @@ impl PlaybackWorker {
                 self.volume_cur = self.volume;
                 self.fft.clear();
                 self.fft.reset_clip_counts();
+                self.fft.reset_loudness();
                 self.norm_on = want_norm;
                 self.cur_rg_gain = rg_gain_db;
                 self.cur_rg_peak = rg_peak;
@@ -910,6 +917,7 @@ impl PlaybackWorker {
                 }
                 self.fft.clear();
                 self.fft.reset_clip_counts();
+                self.fft.reset_loudness();
                 self.publish(false, None);
             }
             Cmd::Seek(seq, secs) => {
@@ -929,6 +937,7 @@ impl PlaybackWorker {
                     }
                     self.fade_in_rem = 256;
                     self.fft.clear();
+                    self.fft.reset_loudness();
                 }
                 self.publish(false, None);
             }

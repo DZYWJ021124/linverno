@@ -6,7 +6,9 @@ use gpui_kit::*;
 use crate::fonts::FONT_MONO;
 use crate::spectrum::normalize_db_floor;
 use crate::theme::{Palette, lerp_color};
-use crate::ui::{lerp_f32, pal_darkness};
+use crate::ui::{
+    lerp_f32, paint_3d_bipolar_meter, paint_3d_unipolar_meter, pal_darkness,
+};
 
 /// 65 angular sectors spanning `-90°` (index 0, `-S` anti-phase) through `-45°` (index 16, `L`),
 /// `0°` (index 32, `C`), `+45°` (index 48, `R`) to `+90°` (index 64, `+S` anti-phase).
@@ -28,46 +30,61 @@ const POLAR_PEAK_MAX_VEL: f32 = 185.0;
 /// Analyzer card display mode (persisted in `settings.json`, toggled via card pill, Settings, or `V`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AnalyzerViewMode {
+    Split,
     #[default]
     Spectrum,
-    Split,
+    Loudness,
 }
 
 impl AnalyzerViewMode {
-    pub const ALL: [Self; 2] = [Self::Split, Self::Spectrum];
+    pub const ALL: [Self; 3] = [Self::Split, Self::Spectrum, Self::Loudness];
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "split" | "stereo" | "field" => Self::Split,
+            "lufs" | "loudness" | "dynamics" => Self::Loudness,
             _ => Self::Spectrum,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Spectrum => "spectrum",
             Self::Split => "split",
+            Self::Spectrum => "spectrum",
+            Self::Loudness => "loudness",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Spectrum => "Spectrum Only",
             Self::Split => "Split (Spectrum + Field)",
+            Self::Spectrum => "Spectrum + Spectrogram",
+            Self::Loudness => "Loudness & Dynamics (LUFS)",
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::Spectrum => "SPEC",
             Self::Split => "SPLIT",
+            Self::Spectrum => "SPEC",
+            Self::Loudness => "LUFS",
+        }
+    }
+
+    #[inline]
+    pub fn slide_pos(self) -> f32 {
+        match self {
+            Self::Split => 0.0,
+            Self::Spectrum => 1.0,
+            Self::Loudness => 2.0,
         }
     }
 
     pub fn next(self) -> Self {
         match self {
-            Self::Spectrum => Self::Split,
             Self::Split => Self::Spectrum,
+            Self::Spectrum => Self::Loudness,
+            Self::Loudness => Self::Split,
         }
     }
 
@@ -603,84 +620,19 @@ impl<'a, 'w, 'c> StereoPainter<'a, 'w, 'c> {
         );
     }
 
-    fn paint_bar_trough(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        let trough_top = lerp_color(
-            lerp_color(self.pal.bg, self.pal.line, 0.34),
-            lerp_color(self.pal.bg, Hsla::black(), 0.36),
-            self.d,
-        );
-        let trough_bot = lerp_color(
-            lerp_color(self.pal.panel_alt, self.pal.bg, 0.25),
-            lerp_color(self.pal.panel, self.pal.bg, 0.45),
-            self.d,
-        );
-        self.window.paint_quad(PaintQuad {
-            bounds: Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
-            corner_radii: Corners::all(px(h * 0.48)),
-            background: linear_gradient(
-                180.0,
-                linear_color_stop(trough_top, 0.0),
-                linear_color_stop(trough_bot, 1.0),
-            ),
-            border_widths: Edges::default(),
-            border_color: transparent_black(),
-            border_style: BorderStyle::Solid,
-        });
-    }
-
     fn paint_bipolar_bar(&mut self, x: f32, y: f32, w: f32, h: f32, value: f32, fill_col: Hsla) {
-        self.paint_bar_trough(x, y, w, h);
-
-        let inner_x = x + 1.0;
-        let inner_y = y + 1.0;
-        let inner_w = (w - 2.0).max(2.0);
-        let inner_h = (h - 2.0).max(2.0);
-        let mid_x = inner_x + inner_w * 0.5;
-
-        let tick_col = self.pal.muted.alpha(lerp_f32(0.35, 0.30, self.d));
-        for frac in [0.25_f32, 0.50, 0.75] {
-            let tx = (inner_x + inner_w * frac).round();
-            let tw = if (frac - 0.5).abs() < 0.01 { 1.5 } else { 1.0 };
-            self.window.paint_quad(fill(
-                Bounds::new(point(px(tx - tw * 0.5), px(inner_y)), size(px(tw), px(inner_h))),
-                if (frac - 0.5).abs() < 0.01 {
-                    self.pal.muted.alpha(0.55)
-                } else {
-                    tick_col
-                },
-            ));
-        }
-
-        if self.sig_active {
-            let v = value.clamp(-1.0, 1.0);
-            let cur_x = mid_x + v * (inner_w * 0.5);
-            let fx0 = mid_x.min(cur_x);
-            let fw = (cur_x - mid_x).abs();
-            if fw > 0.8 {
-                self.window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(point(px(fx0), px(inner_y)), size(px(fw), px(inner_h))),
-                    corner_radii: Corners::all(px(inner_h * 0.45)),
-                    background: fill_col.alpha(lerp_f32(0.76, 0.84, self.d)).into(),
-                    border_widths: Edges::default(),
-                    border_color: transparent_black(),
-                    border_style: BorderStyle::Solid,
-                });
-            }
-            let bead_w = 3.0_f32;
-            let bx = (cur_x - bead_w * 0.5).clamp(inner_x, inner_x + inner_w - bead_w);
-            let bead_col = lerp_color(fill_col, Hsla::white(), lerp_f32(0.18, 0.50, self.d));
-            self.window.paint_quad(PaintQuad {
-                bounds: Bounds::new(
-                    point(px(bx), px(inner_y - 0.5)),
-                    size(px(bead_w), px(inner_h + 1.0)),
-                ),
-                corner_radii: Corners::all(px(1.5)),
-                background: bead_col.into(),
-                border_widths: Edges::default(),
-                border_color: transparent_black(),
-                border_style: BorderStyle::Solid,
-            });
-        }
+        paint_3d_bipolar_meter(
+            self.window,
+            self.pal,
+            self.d,
+            x,
+            y,
+            w,
+            h,
+            value,
+            fill_col,
+            self.sig_active,
+        );
     }
 
     fn paint_unipolar_bar(
@@ -693,26 +645,18 @@ impl<'a, 'w, 'c> StereoPainter<'a, 'w, 'c> {
         fill_start: Hsla,
         fill_end: Hsla,
     ) {
-        self.paint_bar_trough(x, y, w, h);
-
-        let inner_w = (w - 2.0).max(0.0);
-        let inner_h = (h - 2.0).max(1.5);
-        let f = frac.clamp(0.0, 1.0);
-        if f > 0.004 && inner_w > 2.0 {
-            let fw = (inner_w * f).max(inner_h * 0.7).min(inner_w);
-            self.window.paint_quad(PaintQuad {
-                bounds: Bounds::new(point(px(x + 1.0), px(y + 1.0)), size(px(fw), px(inner_h))),
-                corner_radii: Corners::all(px(inner_h * 0.48)),
-                background: linear_gradient(
-                    90.0,
-                    linear_color_stop(fill_start, 0.0),
-                    linear_color_stop(fill_end, 1.0),
-                ),
-                border_widths: Edges::default(),
-                border_color: transparent_black(),
-                border_style: BorderStyle::Solid,
-            });
-        }
+        paint_3d_unipolar_meter(
+            self.window,
+            self.pal,
+            self.d,
+            x,
+            y,
+            w,
+            h,
+            frac,
+            fill_start,
+            fill_end,
+        );
     }
 
     /// Paints the semicircular Polar Stereo Field radar with crystal-clear glacial single-fill body
@@ -1543,14 +1487,18 @@ mod tests {
         assert_eq!(AnalyzerViewMode::from_str("unknown"), AnalyzerViewMode::Spectrum);
         assert_eq!(AnalyzerViewMode::from_str("stereo"), AnalyzerViewMode::Split);
         assert_eq!(AnalyzerViewMode::from_str("field"), AnalyzerViewMode::Split);
+        assert_eq!(AnalyzerViewMode::from_str("lufs"), AnalyzerViewMode::Loudness);
+        assert_eq!(AnalyzerViewMode::from_str("dynamics"), AnalyzerViewMode::Loudness);
         for &mode in &AnalyzerViewMode::ALL {
             assert_eq!(AnalyzerViewMode::from_str(mode.as_str()), mode);
             assert!(!mode.label().is_empty());
             assert!(!mode.short_label().is_empty());
         }
-        assert_eq!(AnalyzerViewMode::Spectrum.next(), AnalyzerViewMode::Split);
         assert_eq!(AnalyzerViewMode::Split.next(), AnalyzerViewMode::Spectrum);
+        assert_eq!(AnalyzerViewMode::Spectrum.next(), AnalyzerViewMode::Loudness);
+        assert_eq!(AnalyzerViewMode::Loudness.next(), AnalyzerViewMode::Split);
         assert!(!AnalyzerViewMode::Spectrum.shows_stereo());
+        assert!(!AnalyzerViewMode::Loudness.shows_stereo());
         assert!(AnalyzerViewMode::Split.shows_stereo());
     }
 

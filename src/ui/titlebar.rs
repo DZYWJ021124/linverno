@@ -12,7 +12,7 @@ use gpui_kit::*;
 use crate::audio::{DsdMode, NormSource, format_gain_db};
 use crate::fonts::{FONT_BRAND, FONT_MONO};
 use crate::library::PlaylistExportScope;
-use crate::spectrum::ClipLevel;
+use crate::spectrum::{ClipLevel, SpectrumStyle};
 use crate::stereo::AnalyzerViewMode;
 use crate::theme::{Palette, lerp_color};
 use crate::ui::{
@@ -423,6 +423,7 @@ impl LinvernoApp {
                     selected_dev_id,
                     fps_cap,
                     db_floor,
+                    spectrum_style,
                     analyzer_view,
                     exclusive,
                     dsd_mode,
@@ -451,6 +452,7 @@ impl LinvernoApp {
                         s.selected_device_id.clone(),
                         s.fps_cap,
                         s.spectrum.db_floor,
+                        s.spectrum.style,
                         s.analyzer_view,
                         s.exclusive,
                         s.dsd_mode,
@@ -513,8 +515,8 @@ impl LinvernoApp {
                     ),
                     (
                         4,
-                        "Spectrum Range",
-                        Some(format!("{} dB", db_floor as i32)),
+                        "Spectrum",
+                        Some(format!("{} dB · {}", db_floor as i32, spectrum_style.short_label())),
                     ),
                     (5, "Refresh Rate", Some(fps_summary)),
                     (6, "Loudness Norm", Some(norm_menu_val)),
@@ -857,7 +859,7 @@ impl LinvernoApp {
                                     })),
                                 );
                             }
-                            (AnalyzerViewMode::ALL.len(), 0, 210.0_f32, b)
+                            (AnalyzerViewMode::ALL.len(), 0, 236.0_f32, b)
                         }
                         4 => {
                             let mut b = v_flex().w_full();
@@ -891,7 +893,30 @@ impl LinvernoApp {
                                     })),
                                 );
                             }
-                            (3, 0, 128.0_f32, b)
+                            b = b.child(sep_line());
+                            for (i, &st) in SpectrumStyle::ALL.iter().enumerate() {
+                                let es = e_menu.clone();
+                                b = b.child(
+                                    sub_row(
+                                        ("set-style", i),
+                                        st.label().to_string(),
+                                        None,
+                                        spectrum_style == st,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        es.update(cx, |t, cx| {
+                                            t.spectrum.style = st;
+                                            t.settings_submenu = None;
+                                            t.persist_settings();
+                                            t.ensure_raf(win, cx);
+                                            cx.notify();
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
+                                );
+                            }
+                            (5, 1, 184.0_f32, b)
                         }
                         5 => {
                             let mut b = v_flex().w_full();
@@ -1526,8 +1551,8 @@ mod tests {
             (0, 16, 1), // Output Device (14 devices -> clamped + scrollable)
             (1, 2, 0),  // WASAPI Mode
             (2, 3, 0),  // DSD Output
-            (3, 2, 0),  // Analyzer View
-            (4, 3, 0),  // Spectrum Range
+            (3, 3, 0),  // Analyzer View (SPLIT / SPEC / LUFS)
+            (4, 5, 1),  // Spectrum (-60/-72/-96 dB + Bars/Curve)
             (5, 5, 0),  // Refresh Rate
             (6, 6, 2),  // Loudness Norm
             (7, 7, 0),  // A/V Sync Offset

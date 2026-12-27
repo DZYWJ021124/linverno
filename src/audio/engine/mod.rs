@@ -11,8 +11,8 @@ use std::thread;
 
 use crate::audio::decoder::AudioSource;
 use crate::audio::dsd::DsdMode;
-use crate::audio::loudness::{NormSource, ProvisionalLoudnessGuard};
-use crate::spectrum::BAND_N;
+use crate::audio::loudness::{LiveLoudnessSnapshot, NormSource, ProvisionalLoudnessGuard};
+use crate::spectrum::{BAND_HIRES_EXTRA, BAND_N};
 use crate::stereo::StereoFrame;
 use crate::waveform::WaveformData;
 
@@ -61,7 +61,10 @@ pub struct AudioSnapshot {
     pub source_clip_events: u64,
     pub output_clip_events: u64,
     pub bands_db: [f32; BAND_N],
+    pub bands_hi_db: [f32; BAND_HIRES_EXTRA],
+    pub fft_sample_rate: u32,
     pub stereo: StereoFrame,
+    pub loudness: LiveLoudnessSnapshot,
     pub chain_label: Arc<str>,
     pub signal_path: Option<Arc<SignalPathInfo>>,
     pub is_bit_perfect: bool,
@@ -92,7 +95,10 @@ impl Default for AudioSnapshot {
             source_clip_events: 0,
             output_clip_events: 0,
             bands_db: [-120.0; BAND_N],
+            bands_hi_db: [-120.0; BAND_HIRES_EXTRA],
+            fft_sample_rate: 48_000,
             stereo: StereoFrame::default(),
+            loudness: LiveLoudnessSnapshot::default(),
             chain_label: Arc::from("SHARED · DEFAULT"),
             signal_path: None,
             is_bit_perfect: false,

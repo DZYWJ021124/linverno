@@ -204,17 +204,22 @@ impl LinvernoApp {
 
         let has_content = self.snap.is_loaded || self.current_seq.is_some();
         if !self.was_hidden {
-            self.spectrum.step(
+            self.spectrum.step_with_hires(
                 dt,
                 self.snap.is_playing,
                 has_content,
                 &self.snap.bands_db,
+                &self.snap.bands_hi_db,
+                self.snap.fft_sample_rate,
                 self.snap.rms,
                 self.snap.rms_l,
                 self.snap.rms_r,
                 self.snap.clipped,
             );
-            if self.analyzer_view.shows_stereo() || self.view_anim.is_active() {
+            self.spectrogram
+                .borrow_mut()
+                .step(dt, self.snap.is_playing, &self.spectrum);
+            if self.analyzer_view.shows_stereo() {
                 self.stereo.step(
                     dt,
                     self.snap.is_playing,
@@ -509,7 +514,7 @@ impl Render for LinvernoApp {
                                                     .child(row("I", "Track Information"))
                                                     .child(row("T", "Toggle Dark / Light"))
                                                     .child(row("R", "Cycle Spectrum Range"))
-                                                    .child(row("V", "Toggle Stereo Field Split"))
+                                                    .child(row("V", "Cycle SPLIT / SPEC / LUFS"))
                                                     .child(row("N", "Toggle Loudness Norm"))
                                             }),
                                     ),

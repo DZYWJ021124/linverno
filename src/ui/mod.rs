@@ -112,21 +112,33 @@ pub(crate) fn glacial_popover_shadows(pal: Palette) -> Vec<BoxShadow> {
 pub(crate) fn recessed_bay_bg(pal: Palette) -> Background {
     let d = pal_darkness(pal);
     let top = mix_col(
-        mix_col(pal.bg, pal.line, 0.22),
-        mix_col(pal.bg, rgb(0x040b14).into(), 0.32),
+        mix_col(pal.bg, pal.line, 0.24),
+        mix_col(pal.bg, rgb(0x02070f).into(), 0.52),
         d,
     )
-    .alpha(lerp_f32(0.86, 0.90, d));
+    .alpha(lerp_f32(0.88, 0.94, d));
     let bot = mix_col(
         mix_col(pal.bg, pal.panel, 0.52),
-        mix_col(pal.bg, pal.panel, 0.28),
+        mix_col(pal.bg, rgb(0x081322).into(), 0.44),
         d,
     )
-    .alpha(lerp_f32(0.82, 0.86, d));
+    .alpha(lerp_f32(0.84, 0.90, d));
     linear_gradient(
         180.0,
         linear_color_stop(top, 0.0),
         linear_color_stop(bot, 1.0),
+    )
+}
+
+/// Crisp machined bevel perimeter for recessed bays so the sunken trough boundary remains clearly
+/// legible in Dark mode even under strong ambient room light.
+#[inline]
+pub(crate) fn recessed_bay_border(pal: Palette) -> Hsla {
+    let d = pal_darkness(pal);
+    mix_col(
+        pal.line.alpha(0.72),
+        mix_col(pal.btn_border, rgb(0x80d4ea).into(), 0.30).alpha(0.68),
+        d,
     )
 }
 
@@ -136,13 +148,13 @@ pub(crate) fn recessed_bay_shadows(pal: Palette) -> Vec<BoxShadow> {
     let sh = cool_shadow_base(d);
     let hi = ice_highlight_base(d);
     vec![
-        BoxShadow::new(px(0.0), px(1.8), sh.alpha(lerp_f32(0.14, 0.56, d)))
-            .blur_radius(px(4.5))
+        BoxShadow::new(px(0.0), px(2.0), sh.alpha(lerp_f32(0.15, 0.68, d)))
+            .blur_radius(px(5.0))
             .inset(),
-        BoxShadow::new(px(0.0), px(0.0), sh.alpha(lerp_f32(0.07, 0.30, d)))
+        BoxShadow::new(px(0.0), px(0.0), sh.alpha(lerp_f32(0.08, 0.36, d)))
             .blur_radius(px(2.5))
             .inset(),
-        BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(0.82, 0.09, d)))
+        BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(0.86, 0.24, d)))
             .blur_radius(px(1.5)),
     ]
 }
@@ -270,6 +282,8 @@ pub(crate) fn sliding_segmented_toggle(
         .relative()
         .p(px(spec.pad))
         .rounded(px(spec.outer_r))
+        .border_1()
+        .border_color(recessed_bay_border(pal))
         .bg(recessed_bay_bg(pal))
         .shadow(recessed_bay_shadows(pal))
         .child(
@@ -291,6 +305,366 @@ pub(crate) fn sliding_segmented_toggle(
                 .child(make_label(left.0, left.1, 1.0 - slide, Box::new(left.2)))
                 .child(make_label(right.0, right.1, slide, Box::new(right.2))),
         )
+}
+
+/// Builds a 3-option recessed bay with a raised 3D frost-cyan sliding thumb (`slide_pos` in
+/// `0.0..=2.0`: `0.0` = first, `1.0` = second, `2.0` = third), used by `SPLIT | SPEC | LUFS`.
+pub(crate) fn sliding_segmented_toggle_3(
+    spec: SegmentedToggleSpec,
+    slide_pos: f32,
+    pal: Palette,
+    opt0: (&'static str, &'static str, impl Fn(&mut Window, &mut App) + 'static),
+    opt1: (&'static str, &'static str, impl Fn(&mut Window, &mut App) + 'static),
+    opt2: (&'static str, &'static str, impl Fn(&mut Window, &mut App) + 'static),
+) -> impl IntoElement {
+    let slide = slide_pos.clamp(0.0, 2.0);
+    let (thumb_bg, thumb_shadows) = sliding_tab_thumb_style(pal);
+    let thumb_left = spec.pad + slide * (spec.item_w + spec.gap);
+
+    let make_label = |id: &'static str,
+                      lbl: &'static str,
+                      slot_idx: f32,
+                      on_click: Box<dyn Fn(&mut Window, &mut App)>| {
+        let weight = (1.0 - (slide - slot_idx).abs()).clamp(0.0, 1.0);
+        let fg = mix_col(pal.muted, pal.accent, weight);
+        let hover_fg = mix_col(pal.text, pal.accent, weight);
+        div()
+            .id(id)
+            .w(px(spec.item_w))
+            .h(px(spec.item_h))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .rounded(px(spec.thumb_r))
+            .text_size(px(spec.font_size))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .hover(move |s| s.text_color(hover_fg))
+            .on_click(move |_, win, app| on_click(win, app))
+            .child(lbl)
+    };
+
+    div()
+        .relative()
+        .p(px(spec.pad))
+        .rounded(px(spec.outer_r))
+        .border_1()
+        .border_color(recessed_bay_border(pal))
+        .bg(recessed_bay_bg(pal))
+        .shadow(recessed_bay_shadows(pal))
+        .child(
+            div()
+                .absolute()
+                .top(px(spec.pad))
+                .left(px(thumb_left))
+                .w(px(spec.item_w))
+                .h(px(spec.item_h))
+                .rounded(px(spec.thumb_r))
+                .bg(thumb_bg)
+                .shadow(thumb_shadows),
+        )
+        .child(
+            gpui_kit::component::h_flex()
+                .relative()
+                .items_center()
+                .gap(px(spec.gap))
+                .child(make_label(opt0.0, opt0.1, 0.0, Box::new(opt0.2)))
+                .child(make_label(opt1.0, opt1.1, 1.0, Box::new(opt1.2)))
+                .child(make_label(opt2.0, opt2.1, 2.0, Box::new(opt2.2))),
+        )
+}
+
+// ── Physical 3D Recessed Studio Bar Meters (shared by Polar Stereo Field & LUFS Telemetry) ──
+
+/// Paints a sculpted 3D recessed instrument groove (bottom outer catchlight lip + concave shaded
+/// track channel + crisp perimeter bevel + upper inner cast shadow).
+pub(crate) fn paint_3d_meter_trough(
+    window: &mut Window,
+    pal: Palette,
+    d: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) {
+    let r = h * 0.5;
+    let hi = ice_highlight_base(d);
+    let sh = cool_shadow_base(d);
+
+    // 1. Subtle lower outer catch-light rim so the groove reads as carved into the frosted surface
+    window.paint_quad(PaintQuad {
+        bounds: Bounds::new(point(px(x), px(y + 0.9)), size(px(w), px(h))),
+        corner_radii: Corners::all(px(r)),
+        background: hi.alpha(lerp_f32(0.84, 0.17, d)).into(),
+        border_widths: Edges::default(),
+        border_color: transparent_black(),
+        border_style: BorderStyle::Solid,
+    });
+
+    // 2. Concave recessed channel body + crisp machined rim border
+    let trough_top = mix_col(
+        mix_col(pal.bg, pal.line, 0.52),
+        mix_col(pal.bg, rgb(0x01050c).into(), 0.68),
+        d,
+    );
+    let trough_bot = mix_col(
+        mix_col(pal.panel_alt, pal.bg, 0.22),
+        mix_col(pal.panel, pal.bg, 0.52),
+        d,
+    );
+    let rim_col = mix_col(
+        pal.line.alpha(0.88),
+        mix_col(pal.btn_border, rgb(0x78cde2).into(), 0.20).alpha(0.55),
+        d,
+    );
+    window.paint_quad(PaintQuad {
+        bounds: Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+        corner_radii: Corners::all(px(r)),
+        background: linear_gradient(
+            180.0,
+            linear_color_stop(trough_top, 0.0),
+            linear_color_stop(trough_bot, 1.0),
+        ),
+        border_widths: Edges::all(px(1.0)),
+        border_color: rim_col,
+        border_style: BorderStyle::Solid,
+    });
+
+    // 3. Soft inner overhead shadow cast along the top wall of the recessed trough
+    if h >= 6.0 && w > 4.0 {
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(
+                point(px(x + 1.0), px(y + 1.0)),
+                size(px((w - 2.0).max(0.0)), px((h * 0.34).max(1.5))),
+            ),
+            corner_radii: Corners::all(px(r * 0.65)),
+            background: linear_gradient(
+                180.0,
+                linear_color_stop(sh.alpha(lerp_f32(0.18, 0.52, d)), 0.0),
+                linear_color_stop(sh.alpha(0.0), 1.0),
+            ),
+            border_widths: Edges::default(),
+            border_color: transparent_black(),
+            border_style: BorderStyle::Solid,
+        });
+    }
+}
+
+/// Paints a domed 3D cylindrical enamel/glass capsule bar sitting inside a recessed groove.
+fn paint_3d_meter_capsule(
+    window: &mut Window,
+    d: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    col_start: Hsla,
+    col_end: Hsla,
+) {
+    if w <= 0.8 || h <= 1.0 {
+        return;
+    }
+    let r = h * 0.48;
+    let sh = cool_shadow_base(d);
+    let hi = ice_highlight_base(d);
+
+    // Subtle luminous aura in Dark mode so active meters feel backlit
+    if d > 0.25 {
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(
+                point(px(x - 0.5), px(y - 0.5)),
+                size(px(w + 1.0), px(h + 1.4)),
+            ),
+            corner_radii: Corners::all(px(r + 0.8)),
+            background: col_end.alpha(0.18 * d).into(),
+            border_widths: Edges::default(),
+            border_color: transparent_black(),
+            border_style: BorderStyle::Solid,
+        });
+    }
+
+    // Contact shadow underneath capsule belly
+    window.paint_quad(PaintQuad {
+        bounds: Bounds::new(point(px(x), px(y + 0.8)), size(px(w), px(h))),
+        corner_radii: Corners::all(px(r)),
+        background: sh.alpha(lerp_f32(0.22, 0.55, d)).into(),
+        border_widths: Edges::default(),
+        border_color: transparent_black(),
+        border_style: BorderStyle::Solid,
+    });
+
+    // Primary color body (horizontal gradient)
+    let top_tint = mix_col(col_end, hi, lerp_f32(0.18, 0.24, d));
+    let bot_shade = mix_col(col_start, sh, lerp_f32(0.22, 0.34, d));
+    window.paint_quad(PaintQuad {
+        bounds: Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+        corner_radii: Corners::all(px(r)),
+        background: linear_gradient(
+            90.0,
+            linear_color_stop(col_start, 0.0),
+            linear_color_stop(col_end, 1.0),
+        ),
+        border_widths: Edges::default(),
+        border_color: transparent_black(),
+        border_style: BorderStyle::Solid,
+    });
+
+    // Vertical cylindrical shading overlay (bright upper curve -> shaded underside)
+    window.paint_quad(PaintQuad {
+        bounds: Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+        corner_radii: Corners::all(px(r)),
+        background: linear_gradient(
+            180.0,
+            linear_color_stop(top_tint.alpha(lerp_f32(0.38, 0.32, d)), 0.0),
+            linear_color_stop(bot_shade.alpha(lerp_f32(0.32, 0.44, d)), 1.0),
+        ),
+        border_widths: Edges::default(),
+        border_color: transparent_black(),
+        border_style: BorderStyle::Solid,
+    });
+
+    // Crisp specular glass ridge highlight along top crest
+    if w > 5.0 && h >= 4.0 {
+        let inset_x = (h * 0.24).min(w * 0.25);
+        let spec_h = (h * 0.28).clamp(1.2, 2.2);
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(
+                point(px(x + inset_x), px(y + 0.85)),
+                size(px((w - inset_x * 2.0).max(1.0)), px(spec_h)),
+            ),
+            corner_radii: Corners::all(px(spec_h * 0.5)),
+            background: hi.alpha(lerp_f32(0.56, 0.40, d)).into(),
+            border_widths: Edges::default(),
+            border_color: transparent_black(),
+            border_style: BorderStyle::Solid,
+        });
+    }
+}
+
+/// Paints a sculpted 3D unipolar studio meter bar (`frac` in `0.0..=1.0`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_3d_unipolar_meter(
+    window: &mut Window,
+    pal: Palette,
+    d: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    frac: f32,
+    fill_start: Hsla,
+    fill_end: Hsla,
+) {
+    paint_3d_meter_trough(window, pal, d, x, y, w, h);
+
+    let inner_w = (w - 2.4).max(0.0);
+    let inner_h = (h - 2.4).max(2.0);
+    let f = frac.clamp(0.0, 1.0);
+    if f > 0.004 && inner_w > 2.0 {
+        let fw = (inner_w * f).max(inner_h * 0.78).min(inner_w);
+        paint_3d_meter_capsule(
+            window,
+            d,
+            x + 1.2,
+            y + 1.2,
+            fw,
+            inner_h,
+            fill_start,
+            fill_end,
+        );
+    }
+}
+
+/// Paints a sculpted 3D center-zero bipolar studio meter bar (`value` in `-1.0..=+1.0`) with
+/// engraved quarter/center ticks, domed luminous fill capsule, and a raised 3D indicator bead.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_3d_bipolar_meter(
+    window: &mut Window,
+    pal: Palette,
+    d: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    value: f32,
+    fill_col: Hsla,
+    active: bool,
+) {
+    paint_3d_meter_trough(window, pal, d, x, y, w, h);
+
+    let inner_x = x + 1.2;
+    let inner_y = y + 1.2;
+    let inner_w = (w - 2.4).max(2.0);
+    let inner_h = (h - 2.4).max(2.0);
+    let mid_x = inner_x + inner_w * 0.5;
+
+    let tick_col = pal.muted.alpha(lerp_f32(0.38, 0.34, d));
+    for frac in [0.25_f32, 0.50, 0.75] {
+        let tx = (inner_x + inner_w * frac).round();
+        let is_mid = (frac - 0.5).abs() < 0.01;
+        let tw = if is_mid { 1.5 } else { 1.0 };
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(tx - tw * 0.5), px(inner_y)),
+                size(px(tw), px(inner_h)),
+            ),
+            if is_mid {
+                pal.muted.alpha(lerp_f32(0.62, 0.58, d))
+            } else {
+                tick_col
+            },
+        ));
+    }
+
+    if active {
+        let v = value.clamp(-1.0, 1.0);
+        let cur_x = mid_x + v * (inner_w * 0.5);
+        let fx0 = mid_x.min(cur_x);
+        let fw = (cur_x - mid_x).abs();
+        if fw > 0.8 {
+            let start_c = fill_col.alpha(lerp_f32(0.72, 0.78, d));
+            let end_c = fill_col.alpha(lerp_f32(0.95, 0.96, d));
+            let (c0, c1) = if v >= 0.0 {
+                (start_c, end_c)
+            } else {
+                (end_c, start_c)
+            };
+            paint_3d_meter_capsule(window, d, fx0, inner_y, fw, inner_h, c0, c1);
+        }
+
+        // Raised 3D machined indicator bead with drop shadow + top highlight
+        let sh = cool_shadow_base(d);
+        let hi = ice_highlight_base(d);
+        let bead_w = 4.0_f32;
+        let bead_h = inner_h + 2.0;
+        let bx = (cur_x - bead_w * 0.5).clamp(inner_x, inner_x + inner_w - bead_w);
+        let by = inner_y - 1.0;
+
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(point(px(bx), px(by + 1.0)), size(px(bead_w), px(bead_h))),
+            corner_radii: Corners::all(px(2.0)),
+            background: sh.alpha(lerp_f32(0.28, 0.65, d)).into(),
+            border_widths: Edges::default(),
+            border_color: transparent_black(),
+            border_style: BorderStyle::Solid,
+        });
+
+        let bead_top = mix_col(fill_col, hi, lerp_f32(0.45, 0.68, d));
+        let bead_bot = mix_col(fill_col, sh, lerp_f32(0.18, 0.25, d));
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(point(px(bx), px(by)), size(px(bead_w), px(bead_h))),
+            corner_radii: Corners::all(px(2.0)),
+            background: linear_gradient(
+                180.0,
+                linear_color_stop(bead_top, 0.0),
+                linear_color_stop(bead_bot, 1.0),
+            ),
+            border_widths: Edges::all(px(0.6)),
+            border_color: hi.alpha(lerp_f32(0.55, 0.42, d)),
+            border_style: BorderStyle::Solid,
+        });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -569,6 +569,459 @@ pub fn cache_put_key(backing_path: &Path, cache_key: &str, lufs: f64, peak_db: f
     }
 }
 
+// ── Real-Time EBU R128 Loudness & Dynamics Meter (for the `LUFS` Analyzer View) ──
+
+/// Rolling Loudness & Dynamics history length: 360 points @ 100 ms hop = 36.0 seconds.
+pub const LUFS_HISTORY_LEN: usize = 360;
+
+const LUFS_HIST_MIN: f64 = -70.0;
+const LUFS_HIST_BINS: usize = 800; // -70.0 .. +9.9 LUFS at 0.1 LU resolution
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoudnessPoint {
+    pub st_lufs: f32,
+    pub mom_lufs: f32,
+    pub tp_dbtp: f32,
+    pub psr_lu: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveLoudnessSnapshot {
+    pub st_lufs: f32,
+    pub mom_lufs: f32,
+    pub int_lufs: f32,
+    pub lra_lu: f32,
+    pub cur_tp_dbtp: f32,
+    pub max_tp_dbtp: f32,
+    pub psr_lu: f32,
+    pub has_signal: bool,
+    pub has_integrated: bool,
+    pub has_lra: bool,
+    pub history: Arc<Vec<LoudnessPoint>>,
+}
+
+impl Default for LiveLoudnessSnapshot {
+    fn default() -> Self {
+        Self {
+            st_lufs: -70.0,
+            mom_lufs: -70.0,
+            int_lufs: -70.0,
+            lra_lu: 0.0,
+            cur_tp_dbtp: -96.0,
+            max_tp_dbtp: -96.0,
+            psr_lu: 0.0,
+            has_signal: false,
+            has_integrated: false,
+            has_lra: false,
+            history: Arc::new(Vec::new()),
+        }
+    }
+}
+
+#[inline]
+fn pow_to_lufs(p: f64) -> f64 {
+    if p <= 1e-12 {
+        -70.0
+    } else {
+        (METER_OFFSET + 10.0 * p.log10()).clamp(-70.0, 9.9)
+    }
+}
+
+#[inline]
+fn lufs_to_hist_bin(lufs: f64) -> Option<usize> {
+    if lufs < GATE_ABSOLUTE || !lufs.is_finite() {
+        return None;
+    }
+    let idx = ((lufs - LUFS_HIST_MIN) * 10.0).round() as isize;
+    Some(idx.clamp(0, (LUFS_HIST_BINS - 1) as isize) as usize)
+}
+
+#[inline]
+fn hist_bin_lufs(bin: usize) -> f64 {
+    LUFS_HIST_MIN + (bin as f64) * 0.1
+}
+
+#[inline]
+fn hist_bin_pow(bin: usize) -> f64 {
+    10.0_f64.powf((hist_bin_lufs(bin) - METER_OFFSET) / 10.0)
+}
+
+#[inline]
+fn lin_to_dbtp(lin: f32) -> f32 {
+    if lin <= 1e-5 {
+        -96.0
+    } else {
+        (20.0 * lin.log10()).clamp(-96.0, 6.0)
+    }
+}
+
+/// Precomputed 8-tap Hann-windowed-sinc 4× oversampling polyphase FIR kernels for exact
+/// ITU-R BS.1770-4 inter-sample True Peak reconstruction (`t = 0.25, 0.50, 0.75` between taps 3 & 4).
+fn true_peak_4x_kernels() -> &'static [[f32; 8]; 3] {
+    static KERNELS: OnceLock<[[f32; 8]; 3]> = OnceLock::new();
+    KERNELS.get_or_init(|| {
+        let mut out = [[0.0_f32; 8]; 3];
+        for (p, &t) in [0.25_f64, 0.50, 0.75].iter().enumerate() {
+            let mut sum = 0.0_f64;
+            let mut tmp = [0.0_f64; 8];
+            for m in 0..8 {
+                let d = (m as f64) - 3.0 - t;
+                let sinc = if d.abs() < 1e-12 {
+                    1.0
+                } else {
+                    let x = std::f64::consts::PI * d;
+                    x.sin() / x
+                };
+                let win = 0.5 * (1.0 + (std::f64::consts::PI * d / 4.0).cos());
+                tmp[m] = sinc * win;
+                sum += tmp[m];
+            }
+            for m in 0..8 {
+                out[p][m] = (tmp[m] / sum) as f32;
+            }
+        }
+        out
+    })
+}
+
+/// 4× oversampled windowed-sinc True Peak estimator between `h[3]` and `h[4]` (< 0.1 dB error at Fs/4).
+#[inline]
+fn true_peak_4x_sinc(h: &[f32; 8], kernels: &[[f32; 8]; 3]) -> f32 {
+    let mut pk = h[3].abs().max(h[4].abs());
+    for k in kernels {
+        let v = h[0] * k[0]
+            + h[1] * k[1]
+            + h[2] * k[2]
+            + h[3] * k[3]
+            + h[4] * k[4]
+            + h[5] * k[5]
+            + h[6] * k[6]
+            + h[7] * k[7];
+        let av = v.abs();
+        if av > pk {
+            pk = av;
+        }
+    }
+    pk
+}
+
+/// Real-time stereo ITU-R BS.1770-4 / EBU R128 Loudness & Dynamics analyzer:
+/// - Momentary (400 ms), Short-Term (3 s), Integrated (dual-gated `-70 / -10 LU`)
+/// - Loudness Range LRA (EBU Tech 3342, `-70 / -20 LU`, P95 − P10)
+/// - 4× oversampled True Peak (dBTP) & live PSR dynamics headroom (Peak − Short-Term)
+/// - Zero per-frame heap allocation; rebuilds its compact 36 s `Arc<Vec<LoudnessPoint>>` at 10 Hz.
+pub struct LiveLoudnessMeter {
+    sample_rate: u32,
+    step_samples: usize,
+    sh: [Biquad; 2],
+    hp: [Biquad; 2],
+    tp_hist: [[f32; 8]; 2],
+    tp_kernels: [[f32; 8]; 3],
+    step_sum_l: f64,
+    step_sum_r: f64,
+    step_fill: usize,
+    block_tp_lin: f32,
+    max_tp_lin: f32,
+    ring_30: [f64; 30],
+    ring_head: usize,
+    ring_len: usize,
+    tp_ring_4: [f32; 4],
+    tp_ring_head: usize,
+    tp_ring_len: usize,
+    psr_smooth: f32,
+    int_hist: [u32; LUFS_HIST_BINS],
+    int_count: u64,
+    lra_hist: [u32; LUFS_HIST_BINS],
+    lra_count: u64,
+    history: VecDeque<LoudnessPoint>,
+    pub snapshot: LiveLoudnessSnapshot,
+}
+
+impl LiveLoudnessMeter {
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8_000);
+        let pre = k_pre_coeffs(sr);
+        let rlb = k_rlb_coeffs(sr);
+        Self {
+            sample_rate: sr,
+            step_samples: (sr as usize / 10).max(1),
+            sh: [Biquad::from_coeffs(pre), Biquad::from_coeffs(pre)],
+            hp: [Biquad::from_coeffs(rlb), Biquad::from_coeffs(rlb)],
+            tp_hist: [[0.0; 8]; 2],
+            tp_kernels: *true_peak_4x_kernels(),
+            step_sum_l: 0.0,
+            step_sum_r: 0.0,
+            step_fill: 0,
+            block_tp_lin: 0.0,
+            max_tp_lin: 0.0,
+            ring_30: [0.0; 30],
+            ring_head: 0,
+            ring_len: 0,
+            tp_ring_4: [-96.0; 4],
+            tp_ring_head: 0,
+            tp_ring_len: 0,
+            psr_smooth: 0.0,
+            int_hist: [0; LUFS_HIST_BINS],
+            int_count: 0,
+            lra_hist: [0; LUFS_HIST_BINS],
+            lra_count: 0,
+            history: VecDeque::with_capacity(LUFS_HISTORY_LEN),
+            snapshot: LiveLoudnessSnapshot::default(),
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.max(8_000);
+        if sr == self.sample_rate {
+            return;
+        }
+        let pre = k_pre_coeffs(sr);
+        let rlb = k_rlb_coeffs(sr);
+        self.sample_rate = sr;
+        self.step_samples = (sr as usize / 10).max(1);
+        self.sh = [Biquad::from_coeffs(pre), Biquad::from_coeffs(pre)];
+        self.hp = [Biquad::from_coeffs(rlb), Biquad::from_coeffs(rlb)];
+        self.step_sum_l = 0.0;
+        self.step_sum_r = 0.0;
+        self.step_fill = 0;
+        self.tp_hist = [[0.0; 8]; 2];
+    }
+
+    pub fn reset(&mut self) {
+        let pre = k_pre_coeffs(self.sample_rate);
+        let rlb = k_rlb_coeffs(self.sample_rate);
+        self.sh = [Biquad::from_coeffs(pre), Biquad::from_coeffs(pre)];
+        self.hp = [Biquad::from_coeffs(rlb), Biquad::from_coeffs(rlb)];
+        self.tp_hist = [[0.0; 8]; 2];
+        self.step_sum_l = 0.0;
+        self.step_sum_r = 0.0;
+        self.step_fill = 0;
+        self.block_tp_lin = 0.0;
+        self.max_tp_lin = 0.0;
+        self.ring_30 = [0.0; 30];
+        self.ring_head = 0;
+        self.ring_len = 0;
+        self.tp_ring_4 = [-96.0; 4];
+        self.tp_ring_head = 0;
+        self.tp_ring_len = 0;
+        self.psr_smooth = 0.0;
+        self.int_hist = [0; LUFS_HIST_BINS];
+        self.int_count = 0;
+        self.lra_hist = [0; LUFS_HIST_BINS];
+        self.lra_count = 0;
+        self.history.clear();
+        self.snapshot = LiveLoudnessSnapshot::default();
+    }
+
+    #[inline]
+    pub fn push_stereo(&mut self, l: f32, r: f32) {
+        // 4× oversampled windowed-sinc True Peak per channel
+        for (ch, s) in [l, r].into_iter().enumerate() {
+            let h = &mut self.tp_hist[ch];
+            h.copy_within(1..8, 0);
+            h[7] = s;
+            let pk = true_peak_4x_sinc(h, &self.tp_kernels);
+            if pk > self.block_tp_lin {
+                self.block_tp_lin = pk;
+            }
+        }
+        // ITU-R BS.1770-4 K-weighting
+        let yl = self.hp[0].step(self.sh[0].step(l as f64));
+        let yr = self.hp[1].step(self.sh[1].step(r as f64));
+        self.step_sum_l += yl * yl;
+        self.step_sum_r += yr * yr;
+        self.step_fill += 1;
+        if self.step_fill >= self.step_samples {
+            self.close_100ms_block();
+        }
+    }
+
+    fn compute_integrated(&self) -> Option<f32> {
+        if self.int_count == 0 {
+            return None;
+        }
+        let mut pow_sum = 0.0_f64;
+        for b in 0..LUFS_HIST_BINS {
+            let cnt = self.int_hist[b];
+            if cnt > 0 {
+                pow_sum += (cnt as f64) * hist_bin_pow(b);
+            }
+        }
+        let mean1 = pow_sum / (self.int_count as f64);
+        let rel_thresh = pow_to_lufs(mean1) + REL_GATE_OFFSET;
+        let start_bin = lufs_to_hist_bin(rel_thresh).unwrap_or(0);
+
+        let mut pow_sum2 = 0.0_f64;
+        let mut cnt2 = 0_u64;
+        for b in start_bin..LUFS_HIST_BINS {
+            let cnt = self.int_hist[b];
+            if cnt > 0 {
+                pow_sum2 += (cnt as f64) * hist_bin_pow(b);
+                cnt2 += cnt as u64;
+            }
+        }
+        if cnt2 == 0 {
+            Some(pow_to_lufs(mean1) as f32)
+        } else {
+            Some(pow_to_lufs(pow_sum2 / (cnt2 as f64)) as f32)
+        }
+    }
+
+    fn compute_lra(&self) -> Option<f32> {
+        if self.lra_count < 2 {
+            return None;
+        }
+        let mut pow_sum = 0.0_f64;
+        for b in 0..LUFS_HIST_BINS {
+            let cnt = self.lra_hist[b];
+            if cnt > 0 {
+                pow_sum += (cnt as f64) * hist_bin_pow(b);
+            }
+        }
+        let mean1 = pow_sum / (self.lra_count as f64);
+        let rel_thresh = pow_to_lufs(mean1) - 20.0;
+        let start_bin = lufs_to_hist_bin(rel_thresh).unwrap_or(0);
+
+        let mut total = 0_u64;
+        for b in start_bin..LUFS_HIST_BINS {
+            total += self.lra_hist[b] as u64;
+        }
+        if total < 2 {
+            return None;
+        }
+
+        let target_lo = ((total as f64) * 0.10).ceil().max(1.0) as u64;
+        let target_hi = ((total as f64) * 0.95).ceil().max(1.0) as u64;
+        let mut acc = 0_u64;
+        let mut l10 = hist_bin_lufs(start_bin);
+        let mut l95 = l10;
+        let mut got_lo = false;
+        for b in start_bin..LUFS_HIST_BINS {
+            let c = self.lra_hist[b] as u64;
+            if c == 0 {
+                continue;
+            }
+            acc += c;
+            if !got_lo && acc >= target_lo {
+                l10 = hist_bin_lufs(b);
+                got_lo = true;
+            }
+            if acc >= target_hi {
+                l95 = hist_bin_lufs(b);
+                break;
+            }
+        }
+        Some((l95 - l10).max(0.0) as f32)
+    }
+
+    fn close_100ms_block(&mut self) {
+        let denom = self.step_fill.max(1) as f64;
+        let pow = (self.step_sum_l + self.step_sum_r) / denom;
+        self.step_sum_l = 0.0;
+        self.step_sum_r = 0.0;
+        self.step_fill = 0;
+
+        self.ring_30[self.ring_head] = pow;
+        self.ring_head = (self.ring_head + 1) % 30;
+        if self.ring_len < 30 {
+            self.ring_len += 1;
+        }
+
+        // Momentary (400 ms = 4 blocks)
+        let m_cnt = self.ring_len.min(4);
+        let mut m_sum = 0.0_f64;
+        for k in 0..m_cnt {
+            let idx = (self.ring_head + 30 - 1 - k) % 30;
+            m_sum += self.ring_30[idx];
+        }
+        let mom_lufs = pow_to_lufs(m_sum / (m_cnt as f64));
+        if self.ring_len >= 4 {
+            if let Some(bin) = lufs_to_hist_bin(mom_lufs) {
+                self.int_hist[bin] = self.int_hist[bin].saturating_add(1);
+                self.int_count += 1;
+            }
+        }
+
+        // Short-Term (3.0 s = 30 blocks; gracefully tracks from first 100 ms during startup)
+        let st_cnt = self.ring_len;
+        let mut st_sum = 0.0_f64;
+        for k in 0..st_cnt {
+            let idx = (self.ring_head + 30 - 1 - k) % 30;
+            st_sum += self.ring_30[idx];
+        }
+        let st_lufs = pow_to_lufs(st_sum / (st_cnt as f64));
+        if self.ring_len >= 30 {
+            if let Some(bin) = lufs_to_hist_bin(st_lufs) {
+                self.lra_hist[bin] = self.lra_hist[bin].saturating_add(1);
+                self.lra_count += 1;
+            }
+        }
+
+        // True Peak (block & session peak)
+        let block_tp = self.block_tp_lin;
+        self.block_tp_lin = 0.0;
+        if block_tp > self.max_tp_lin {
+            self.max_tp_lin = block_tp;
+        }
+        let cur_tp_dbtp = lin_to_dbtp(block_tp);
+        let max_tp_dbtp = lin_to_dbtp(self.max_tp_lin);
+
+        // Peak-to-Short-Term Ratio (PSR): max True Peak over last 400 ms minus Short-Term LUFS
+        self.tp_ring_4[self.tp_ring_head] = cur_tp_dbtp;
+        self.tp_ring_head = (self.tp_ring_head + 1) % 4;
+        if self.tp_ring_len < 4 {
+            self.tp_ring_len += 1;
+        }
+        let mut recent_tp = -96.0_f32;
+        for k in 0..self.tp_ring_len {
+            if self.tp_ring_4[k] > recent_tp {
+                recent_tp = self.tp_ring_4[k];
+            }
+        }
+        let has_signal = st_lufs > -65.0 || mom_lufs > -65.0 || cur_tp_dbtp > -65.0;
+        let raw_psr = if st_lufs > -60.0 && recent_tp > -60.0 {
+            (recent_tp - st_lufs as f32).clamp(0.0, 32.0)
+        } else {
+            0.0
+        };
+        if self.psr_smooth <= 0.01 {
+            self.psr_smooth = raw_psr;
+        } else {
+            self.psr_smooth += (raw_psr - self.psr_smooth) * 0.35;
+        }
+
+        let pt = LoudnessPoint {
+            st_lufs: st_lufs as f32,
+            mom_lufs: mom_lufs as f32,
+            tp_dbtp: cur_tp_dbtp,
+            psr_lu: self.psr_smooth,
+        };
+        if self.history.len() >= LUFS_HISTORY_LEN {
+            self.history.pop_front();
+        }
+        self.history.push_back(pt);
+
+        let int_opt = self.compute_integrated();
+        let lra_opt = self.compute_lra();
+        let mut vec_copy = Vec::with_capacity(self.history.len());
+        vec_copy.extend(self.history.iter().copied());
+
+        self.snapshot = LiveLoudnessSnapshot {
+            st_lufs: pt.st_lufs,
+            mom_lufs: pt.mom_lufs,
+            int_lufs: int_opt.unwrap_or(-70.0),
+            lra_lu: lra_opt.unwrap_or(0.0),
+            cur_tp_dbtp,
+            max_tp_dbtp,
+            psr_lu: self.psr_smooth,
+            has_signal,
+            has_integrated: int_opt.is_some(),
+            has_lra: lra_opt.is_some(),
+            history: Arc::new(vec_copy),
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,5 +1138,72 @@ mod tests {
             (db_after_sil - db_hot).abs() < 0.01,
             "provisional attenuation must stay latched while scanning"
         );
+    }
+
+    #[test]
+    fn live_loudness_meter_tracks_lufs_lra_psr_and_4x_true_peak() {
+        let sr = 48_000_u32;
+        let mut live = LiveLoudnessMeter::new(sr);
+
+        // 4 seconds of -20 dBFS 1 kHz stereo sine -> ~-20.0 LUFS, steady LRA (~0 LU), TP ~-20 dBTP
+        let amp_lo = 0.1_f32;
+        for n in 0..(sr as usize * 4) {
+            let s = amp_lo * (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / sr as f32).sin();
+            live.push_stereo(s, s);
+        }
+        assert!(live.snapshot.has_signal);
+        assert!(live.snapshot.has_integrated);
+        assert!(live.snapshot.has_lra);
+        assert!(
+            (live.snapshot.st_lufs - (-20.0)).abs() < 0.9,
+            "steady -20 dBFS sine ST = {:.2}",
+            live.snapshot.st_lufs
+        );
+        assert!(
+            (live.snapshot.int_lufs - (-20.0)).abs() < 0.9,
+            "steady -20 dBFS sine INT = {:.2}",
+            live.snapshot.int_lufs
+        );
+        assert!(
+            live.snapshot.lra_lu < 0.5,
+            "steady sine LRA should be ~0 LU, got {:.2}",
+            live.snapshot.lra_lu
+        );
+        assert!(
+            live.snapshot.history.len() == 40,
+            "4 seconds at 100 ms hop must produce 40 history points, got {}",
+            live.snapshot.history.len()
+        );
+
+        // Add 4 seconds 12 dB louder (-8 dBFS sine) -> LRA must expand significantly
+        let amp_hi = 0.4_f32;
+        for n in 0..(sr as usize * 4) {
+            let s = amp_hi * (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / sr as f32).sin();
+            live.push_stereo(s, s);
+        }
+        assert!(
+            live.snapshot.lra_lu > 6.0,
+            "dynamic 12 dB shift should produce LRA > 6 LU, got {:.2}",
+            live.snapshot.lra_lu
+        );
+
+        // 4× windowed-sinc True Peak accurately reconstructs Fs/4 0 dBFS cosine inter-sample crest (~1.00)
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let tp_wave = [s, -s, -s, s, s, -s, -s, s];
+        let tp_over = true_peak_4x_sinc(&tp_wave, true_peak_4x_kernels());
+        assert!(
+            (tp_over - 1.0).abs() < 0.03,
+            "4x windowed-sinc True Peak should reconstruct Fs/4 0 dBFS crest (~1.00), got {tp_over:.4}"
+        );
+        // Brickwall-clipped Fs/4 wave ([-1,-1,+1,+1]) exceeds 0 dBFS by ~+3 dBTP
+        let tp_clip = true_peak_4x_sinc(&[1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0], true_peak_4x_kernels());
+        assert!(
+            tp_clip > 1.35,
+            "4x True Peak should catch >+2.6 dBTP inter-sample over on clipped wave, got {tp_clip:.4}"
+        );
+
+        live.reset();
+        assert!(!live.snapshot.has_signal);
+        assert!(live.snapshot.history.is_empty());
     }
 }

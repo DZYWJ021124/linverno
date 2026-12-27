@@ -15,7 +15,51 @@ use crate::ui::{lerp_f32, pal_darkness};
 pub const BANDS_PER_DECADE: f64 = 50.0;
 pub const BAND_START_STEP: i32 = 65; // 10^(65/50) = 19.9526 Hz (ISO 20 Hz)
 pub const BAND_N: usize = 155; // 65..=219 -> 19.95 Hz .. 23.99 kHz
+/// Ultrasonic Hi-Res extension (`220..=234` -> `25.12 kHz .. 47.86 kHz`, exact `40K` at index `165`).
+pub const BAND_HIRES_EXTRA: usize = 15;
+pub const BAND_HIRES_N: usize = BAND_N + BAND_HIRES_EXTRA; // 170 bands -> 19.95 Hz .. 47.86 kHz
 pub const DB_CEIL: f32 = 0.0;
+
+/// Spectrum rendering style (persisted in `settings.json`, applies globally to both `SPLIT`
+/// horizontal spectrum and `SPEC` seam-anchored vertical spectrum).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SpectrumStyle {
+    #[default]
+    Bars,
+    Curve,
+}
+
+impl SpectrumStyle {
+    pub const ALL: [Self; 2] = [Self::Bars, Self::Curve];
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "curve" | "smooth" | "line" => Self::Curve,
+            _ => Self::Bars,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bars => "bars",
+            Self::Curve => "curve",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bars => "Bars (Discrete)",
+            Self::Curve => "Smooth Curve",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Bars => "Bars",
+            Self::Curve => "Curve",
+        }
+    }
+}
 
 const F_MIN: f32 = 20.0;
 const F_MAX: f32 = 24_000.0;
@@ -99,6 +143,15 @@ pub struct SpectrumState {
     pub peak: [f32; BAND_N],
     pub peak_hold: [f32; BAND_N],
     pub peak_vel: [f32; BAND_N],
+    /// Ultrasonic Hi-Res extension (`BAND_N..BAND_HIRES_N`: 24 kHz .. 48 kHz) active when
+    /// `fft_sample_rate > 48_000`.
+    pub hi_disp: [f32; BAND_HIRES_EXTRA],
+    pub hi_peak: [f32; BAND_HIRES_EXTRA],
+    pub hi_peak_hold: [f32; BAND_HIRES_EXTRA],
+    pub hi_peak_vel: [f32; BAND_HIRES_EXTRA],
+    pub hi_res_active: bool,
+    pub sample_rate: u32,
+    pub style: SpectrumStyle,
     pub db_floor: f32,
     pub level_l: f32,
     pub level_r: f32,
@@ -123,6 +176,13 @@ impl SpectrumState {
             peak: [floor; BAND_N],
             peak_hold: [0.0; BAND_N],
             peak_vel: [0.0; BAND_N],
+            hi_disp: [floor; BAND_HIRES_EXTRA],
+            hi_peak: [floor; BAND_HIRES_EXTRA],
+            hi_peak_hold: [0.0; BAND_HIRES_EXTRA],
+            hi_peak_vel: [0.0; BAND_HIRES_EXTRA],
+            hi_res_active: false,
+            sample_rate: 48_000,
+            style: SpectrumStyle::Bars,
             db_floor: floor,
             level_l: 0.0,
             level_r: 0.0,
@@ -140,6 +200,33 @@ impl SpectrumState {
         }
     }
 
+    #[inline]
+    pub fn active_band_count(&self) -> usize {
+        if self.hi_res_active {
+            BAND_HIRES_N
+        } else {
+            BAND_N
+        }
+    }
+
+    #[inline]
+    pub fn band_disp(&self, idx: usize) -> f32 {
+        if idx < BAND_N {
+            self.disp[idx]
+        } else {
+            self.hi_disp[(idx - BAND_N).min(BAND_HIRES_EXTRA - 1)]
+        }
+    }
+
+    #[inline]
+    pub fn band_peak(&self, idx: usize) -> f32 {
+        if idx < BAND_N {
+            self.peak[idx]
+        } else {
+            self.hi_peak[(idx - BAND_N).min(BAND_HIRES_EXTRA - 1)]
+        }
+    }
+
     pub fn set_db_floor(&mut self, floor: f32) {
         let floor = normalize_db_floor(floor);
         self.db_floor = floor;
@@ -152,7 +239,86 @@ impl SpectrumState {
                 self.peak_vel[i] = 0.0;
             }
         }
+        for i in 0..BAND_HIRES_EXTRA {
+            if self.hi_disp[i] < floor {
+                self.hi_disp[i] = floor;
+            }
+            if self.hi_peak[i] < floor {
+                self.hi_peak[i] = floor;
+                self.hi_peak_vel[i] = 0.0;
+            }
+        }
         self.settled = false;
+    }
+
+    /// Advances standard 155-band spectrum + optional 15 ultrasonic Hi-Res bands (`24–48 kHz`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_hires(
+        &mut self,
+        dt: f32,
+        playing: bool,
+        has_content: bool,
+        target_bands: &[f32; BAND_N],
+        target_hi_bands: &[f32; BAND_HIRES_EXTRA],
+        fft_sample_rate: u32,
+        rms: f32,
+        rms_l: f32,
+        rms_r: f32,
+        clipped: bool,
+    ) {
+        if fft_sample_rate > 0 {
+            self.sample_rate = fft_sample_rate;
+            self.hi_res_active = fft_sample_rate > 48_000;
+        } else if !has_content {
+            self.hi_res_active = false;
+        }
+        self.step(
+            dt,
+            playing,
+            has_content,
+            target_bands,
+            rms,
+            rms_l,
+            rms_r,
+            clipped,
+        );
+        let dt_c = dt.clamp(0.001, 0.1);
+        let floor = self.db_floor;
+        let k_atk = 1.0 - (1.0 - 0.97_f32).powf(dt_c * 60.0);
+        let k_rel = 1.0 - (1.0 - 0.22_f32).powf(dt_c * 60.0);
+        let has_sig = (playing || rms > 1e-6) && self.hi_res_active;
+        for i in 0..BAND_HIRES_EXTRA {
+            let target = if has_sig {
+                target_hi_bands[i].clamp(floor, DB_CEIL)
+            } else {
+                floor
+            };
+            let k = if target > self.hi_disp[i] { k_atk } else { k_rel };
+            self.hi_disp[i] += (target - self.hi_disp[i]) * k;
+            if !has_sig && self.hi_disp[i] < floor + 0.08 {
+                self.hi_disp[i] = floor;
+            }
+            if self.hi_disp[i] >= self.hi_peak[i] {
+                self.hi_peak[i] = self.hi_disp[i];
+                self.hi_peak_hold[i] = PEAK_HOLD_SECS;
+                self.hi_peak_vel[i] = 0.0;
+            } else if self.hi_peak_hold[i] > 0.0 {
+                self.hi_peak_hold[i] = (self.hi_peak_hold[i] - dt_c).max(0.0);
+            } else {
+                self.hi_peak_vel[i] =
+                    (self.hi_peak_vel[i] + PEAK_GRAVITY_DB_S2 * dt_c).min(PEAK_MAX_VEL_DB_S);
+                let next_pk = self.hi_peak[i] - self.hi_peak_vel[i] * dt_c;
+                if next_pk <= self.hi_disp[i] {
+                    self.hi_peak[i] = self.hi_disp[i];
+                    self.hi_peak_vel[i] = 0.0;
+                } else {
+                    self.hi_peak[i] = next_pk;
+                }
+            }
+            if self.hi_disp[i] > floor + 0.05 || self.hi_peak[i] > floor + 0.05 {
+                self.settled = false;
+            }
+        }
     }
 
     /// Advances punchy display ballistics & gravity-accelerated peak-hold nodes from zero-phase
@@ -401,21 +567,23 @@ fn push_rect(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32) {
     pb.close();
 }
 
-fn format_probe_freq(band_idx: usize) -> String {
-    if let Some(mark) = freq_grid()
-        .iter()
-        .find(|m| m.band_idx == band_idx && m.label.is_some())
-    {
-        return if mark.freq_hz >= 1000.0 {
-            let khz = mark.freq_hz / 1000.0;
-            if khz >= 10.0 {
-                format!("{khz:.1} kHz")
+pub fn format_probe_freq(band_idx: usize) -> String {
+    if band_idx < BAND_N {
+        if let Some(mark) = freq_grid()
+            .iter()
+            .find(|m| m.band_idx == band_idx && m.label.is_some())
+        {
+            return if mark.freq_hz >= 1000.0 {
+                let khz = mark.freq_hz / 1000.0;
+                if khz >= 10.0 {
+                    format!("{khz:.1} kHz")
+                } else {
+                    format!("{khz:.2} kHz")
+                }
             } else {
-                format!("{khz:.2} kHz")
-            }
-        } else {
-            format!("{} Hz", mark.freq_hz.round() as u32)
-        };
+                format!("{} Hz", mark.freq_hz.round() as u32)
+            };
+        }
     }
     let (_, mid_hz, _) = band_freq_bounds(band_idx);
     if mid_hz >= 10_000.0 {
@@ -425,6 +593,35 @@ fn format_probe_freq(band_idx: usize) -> String {
     } else {
         format!("{} Hz", mid_hz.round() as u32)
     }
+}
+
+/// Extends `PathBuilder` through `pts` using C1-continuous quadratic midpoint Beziers
+/// (matching smooth analog analyzer curves cleanly at any DPI).
+pub(crate) fn trace_smooth_polyline(pb: &mut PathBuilder, pts: &[(f32, f32)], move_first: bool) {
+    if pts.is_empty() {
+        return;
+    }
+    if move_first {
+        pb.move_to(point(px(pts[0].0), px(pts[0].1)));
+    } else {
+        pb.line_to(point(px(pts[0].0), px(pts[0].1)));
+    }
+    if pts.len() == 1 {
+        return;
+    }
+    if pts.len() == 2 {
+        pb.line_to(point(px(pts[1].0), px(pts[1].1)));
+        return;
+    }
+    for i in 0..pts.len() - 1 {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[i + 1];
+        let mx = (x0 + x1) * 0.5;
+        let my = (y0 + y1) * 0.5;
+        pb.curve_to(point(px(mx), px(my)), point(px(x0), px(y0)));
+    }
+    let last = pts[pts.len() - 1];
+    pb.line_to(point(px(last.0), px(last.1)));
 }
 
 /// Renders the Analyzer card with 155 ISO 1/15-octave GPU subpixel-anti-aliased spectrum bars
@@ -598,117 +795,184 @@ pub fn render_spectrum_canvas(
             let base_y_snap = (base_y * scale).round() / scale;
             let cap_h = 2.0_f32;
 
-            // 3. Subtle translucent peak envelope fill between live bar tops and frozen peaks
-            if any_peak {
-                let mut env = PathBuilder::fill();
-                env.move_to(point(px(x0), px(db_to_y(state.disp[0]))));
+            if state.style == SpectrumStyle::Curve {
+                // Smooth Curve rendering mode: translucent glacier area fill + crisp luminous
+                // continuous spline + delicate Peak-Hold contour envelope (zero bar clutter).
+                let mut live_pts = Vec::with_capacity(BAND_N + 2);
+                let mut peak_pts = Vec::with_capacity(BAND_N + 2);
+                live_pts.push((x0, db_to_y(state.disp[0])));
+                peak_pts.push((x0, db_to_y(state.peak[0])));
                 for i in 0..BAND_N {
-                    env.line_to(point(px(grid.bar_center_x(i)), px(db_to_y(state.disp[i]))));
+                    let cx_i = grid.bar_center_x(i);
+                    live_pts.push((cx_i, db_to_y(state.disp[i])));
+                    peak_pts.push((cx_i, db_to_y(state.peak[i])));
                 }
-                env.line_to(point(px(x0 + area_w), px(db_to_y(state.disp[BAND_N - 1]))));
-                env.line_to(point(px(x0 + area_w), px(db_to_y(state.peak[BAND_N - 1]))));
-                for i in (0..BAND_N).rev() {
-                    env.line_to(point(px(grid.bar_center_x(i)), px(db_to_y(state.peak[i]))));
-                }
-                env.line_to(point(px(x0), px(db_to_y(state.peak[0]))));
-                env.close();
-                if let Ok(path) = env.build() {
-                    window.paint_path(path, pal.accent.alpha(lerp_f32(0.09, 0.10, d)));
-                }
-            }
+                live_pts.push((x0 + area_w, db_to_y(state.disp[BAND_N - 1])));
+                peak_pts.push((x0 + area_w, db_to_y(state.peak[BAND_N - 1])));
 
-            // 4. All spectrum bars batched into ONE GPU Slug subpixel-AA path!
-            //    Exact floating-point width & spacing -> smooth resize + zero Moiré gaps.
-            let mut bars_pb = PathBuilder::fill();
-            for i in 0..BAND_N {
-                let by = db_to_y(state.disp[i]);
-                let bh = (base_y_snap - by).max(2.0);
-                let bx = grid.x0 + i as f32 * grid.step;
-                push_rect(&mut bars_pb, bx, base_y_snap - bh, grid.bw, bh);
-            }
-            if let Ok(path) = bars_pb.build() {
+                // 3a. Peak envelope wash + delicate Peak-Hold contour curve
+                if any_peak {
+                    let mut env_pb = PathBuilder::fill();
+                    trace_smooth_polyline(&mut env_pb, &peak_pts, true);
+                    env_pb.line_to(point(px(x0 + area_w), px(base_y_snap)));
+                    env_pb.line_to(point(px(x0), px(base_y_snap)));
+                    env_pb.close();
+                    if let Ok(path) = env_pb.build() {
+                        window.paint_path(path, pal.accent.alpha(lerp_f32(0.055, 0.075, d)));
+                    }
+
+                    let mut pk_stroke = PathBuilder::stroke(px(1.15));
+                    trace_smooth_polyline(&mut pk_stroke, &peak_pts, true);
+                    if let Ok(path) = pk_stroke.build() {
+                        let pk_col = lerp_color(pal.amber, rgb(0xe8fcff).into(), d)
+                            .alpha(lerp_f32(0.62, 0.56, d));
+                        window.paint_path(path, pk_col);
+                    }
+                }
+
+                // 3b. Translucent glacier gradient fill under live smooth curve
                 let max_norm = ((max_disp_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
                 let top_bright = lerp_color(pal.accent, rgb(0xa8fbff).into(), d);
-                let bar_top = if max_norm > 0.65 {
+                let curve_col = if max_norm > 0.65 {
                     let t = ((max_norm - 0.65) / 0.35).clamp(0.0, 1.0) * d;
                     lerp_color(pal.accent, top_bright, t)
                 } else {
                     pal.accent
                 };
-                let bar_bot = pal.accent_dim.alpha(lerp_f32(0.55, 0.45, d));
-                let bar_grad = linear_gradient(
-                    180.0,
-                    linear_color_stop(bar_top, 0.0),
-                    linear_color_stop(bar_bot, 1.0),
-                );
-                window.paint_path(path, bar_grad);
-            }
 
-            // 5. All discrete peak-hold caps batched by state with matching exact subpixel X
-            if any_peak {
-                let mut hold_cool = PathBuilder::fill();
-                let mut fall_cool = PathBuilder::fill();
-                let mut hold_hot = PathBuilder::fill();
-                let mut fall_hot = PathBuilder::fill();
-                let mut n_hc = 0_usize;
-                let mut n_fc = 0_usize;
-                let mut n_hh = 0_usize;
-                let mut n_fh = 0_usize;
+                let mut fill_pb = PathBuilder::fill();
+                fill_pb.move_to(point(px(x0), px(base_y_snap)));
+                trace_smooth_polyline(&mut fill_pb, &live_pts, false);
+                fill_pb.line_to(point(px(x0 + area_w), px(base_y_snap)));
+                fill_pb.close();
+                if let Ok(path) = fill_pb.build() {
+                    let fill_grad = linear_gradient(
+                        180.0,
+                        linear_color_stop(curve_col.alpha(lerp_f32(0.32, 0.34, d)), 0.0),
+                        linear_color_stop(pal.accent_dim.alpha(lerp_f32(0.03, 0.02, d)), 1.0),
+                    );
+                    window.paint_path(path, fill_grad);
+                }
 
+                // 3c. Crisp main smooth spline crest
+                let mut crest_pb = PathBuilder::stroke(px(1.9));
+                trace_smooth_polyline(&mut crest_pb, &live_pts, true);
+                if let Ok(path) = crest_pb.build() {
+                    window.paint_path(path, curve_col);
+                }
+            } else {
+                // 3. Subtle translucent peak envelope fill between live bar tops and frozen peaks
+                if any_peak {
+                    let mut env = PathBuilder::fill();
+                    env.move_to(point(px(x0), px(db_to_y(state.disp[0]))));
+                    for i in 0..BAND_N {
+                        env.line_to(point(px(grid.bar_center_x(i)), px(db_to_y(state.disp[i]))));
+                    }
+                    env.line_to(point(px(x0 + area_w), px(db_to_y(state.disp[BAND_N - 1]))));
+                    env.line_to(point(px(x0 + area_w), px(db_to_y(state.peak[BAND_N - 1]))));
+                    for i in (0..BAND_N).rev() {
+                        env.line_to(point(px(grid.bar_center_x(i)), px(db_to_y(state.peak[i]))));
+                    }
+                    env.line_to(point(px(x0), px(db_to_y(state.peak[0]))));
+                    env.close();
+                    if let Ok(path) = env.build() {
+                        window.paint_path(path, pal.accent.alpha(lerp_f32(0.09, 0.10, d)));
+                    }
+                }
+
+                // 4. All spectrum bars batched into ONE GPU Slug subpixel-AA path!
+                //    Exact floating-point width & spacing -> smooth resize + zero Moiré gaps.
+                let mut bars_pb = PathBuilder::fill();
                 for i in 0..BAND_N {
-                    let pk_db = state.peak[i];
-                    if pk_db <= db_floor + 0.25 {
-                        continue;
-                    }
-                    let py = db_to_y(pk_db);
-                    if py >= base_y - 2.0 {
-                        continue;
-                    }
+                    let by = db_to_y(state.disp[i]);
+                    let bh = (base_y_snap - by).max(2.0);
                     let bx = grid.x0 + i as f32 * grid.step;
-                    let py_snap = ((py * scale).round().max(y0 * scale)) / scale;
-                    let is_holding = state.peak_hold[i] > 0.001;
-                    let norm = ((pk_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
-                    let is_hot = norm > 0.80;
-
-                    match (is_holding, is_hot) {
-                        (true, true) => {
-                            push_rect(&mut hold_hot, bx, py_snap, grid.bw, cap_h);
-                            n_hh += 1;
-                        }
-                        (false, true) => {
-                            push_rect(&mut fall_hot, bx, py_snap, grid.bw, cap_h);
-                            n_fh += 1;
-                        }
-                        (true, false) => {
-                            push_rect(&mut hold_cool, bx, py_snap, grid.bw, cap_h);
-                            n_hc += 1;
-                        }
-                        (false, false) => {
-                            push_rect(&mut fall_cool, bx, py_snap, grid.bw, cap_h);
-                            n_fc += 1;
-                        }
-                    }
+                    push_rect(&mut bars_pb, bx, base_y_snap - bh, grid.bw, bh);
+                }
+                if let Ok(path) = bars_pb.build() {
+                    let max_norm = ((max_disp_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
+                    let top_bright = lerp_color(pal.accent, rgb(0xa8fbff).into(), d);
+                    let bar_top = if max_norm > 0.65 {
+                        let t = ((max_norm - 0.65) / 0.35).clamp(0.0, 1.0) * d;
+                        lerp_color(pal.accent, top_bright, t)
+                    } else {
+                        pal.accent
+                    };
+                    let bar_bot = pal.accent_dim.alpha(lerp_f32(0.55, 0.45, d));
+                    let bar_grad = linear_gradient(
+                        180.0,
+                        linear_color_stop(bar_top, 0.0),
+                        linear_color_stop(bar_bot, 1.0),
+                    );
+                    window.paint_path(path, bar_grad);
                 }
 
-                let cool_base = lerp_color(pal.amber, rgb(0xe8fcff).into(), d);
-                if n_fc > 0 {
-                    if let Ok(path) = fall_cool.build() {
-                        window.paint_path(path, cool_base.alpha(lerp_f32(0.64, 0.66, d)));
+                // 5. All discrete peak-hold caps batched by state with matching exact subpixel X
+                if any_peak {
+                    let mut hold_cool = PathBuilder::fill();
+                    let mut fall_cool = PathBuilder::fill();
+                    let mut hold_hot = PathBuilder::fill();
+                    let mut fall_hot = PathBuilder::fill();
+                    let mut n_hc = 0_usize;
+                    let mut n_fc = 0_usize;
+                    let mut n_hh = 0_usize;
+                    let mut n_fh = 0_usize;
+
+                    for i in 0..BAND_N {
+                        let pk_db = state.peak[i];
+                        if pk_db <= db_floor + 0.25 {
+                            continue;
+                        }
+                        let py = db_to_y(pk_db);
+                        if py >= base_y - 2.0 {
+                            continue;
+                        }
+                        let bx = grid.x0 + i as f32 * grid.step;
+                        let py_snap = ((py * scale).round().max(y0 * scale)) / scale;
+                        let is_holding = state.peak_hold[i] > 0.001;
+                        let norm = ((pk_db - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
+                        let is_hot = norm > 0.80;
+
+                        match (is_holding, is_hot) {
+                            (true, true) => {
+                                push_rect(&mut hold_hot, bx, py_snap, grid.bw, cap_h);
+                                n_hh += 1;
+                            }
+                            (false, true) => {
+                                push_rect(&mut fall_hot, bx, py_snap, grid.bw, cap_h);
+                                n_fh += 1;
+                            }
+                            (true, false) => {
+                                push_rect(&mut hold_cool, bx, py_snap, grid.bw, cap_h);
+                                n_hc += 1;
+                            }
+                            (false, false) => {
+                                push_rect(&mut fall_cool, bx, py_snap, grid.bw, cap_h);
+                                n_fc += 1;
+                            }
+                        }
                     }
-                }
-                if n_hc > 0 {
-                    if let Ok(path) = hold_cool.build() {
-                        window.paint_path(path, cool_base.alpha(lerp_f32(0.90, 0.94, d)));
+
+                    let cool_base = lerp_color(pal.amber, rgb(0xe8fcff).into(), d);
+                    if n_fc > 0 {
+                        if let Ok(path) = fall_cool.build() {
+                            window.paint_path(path, cool_base.alpha(lerp_f32(0.64, 0.66, d)));
+                        }
                     }
-                }
-                if n_fh > 0 {
-                    if let Ok(path) = fall_hot.build() {
-                        window.paint_path(path, pal.amber.alpha(lerp_f32(0.68, 0.74, d)));
+                    if n_hc > 0 {
+                        if let Ok(path) = hold_cool.build() {
+                            window.paint_path(path, cool_base.alpha(lerp_f32(0.90, 0.94, d)));
+                        }
                     }
-                }
-                if n_hh > 0 {
-                    if let Ok(path) = hold_hot.build() {
-                        window.paint_path(path, pal.amber.alpha(lerp_f32(0.92, 0.96, d)));
+                    if n_fh > 0 {
+                        if let Ok(path) = fall_hot.build() {
+                            window.paint_path(path, pal.amber.alpha(lerp_f32(0.68, 0.74, d)));
+                        }
+                    }
+                    if n_hh > 0 {
+                        if let Ok(path) = hold_hot.build() {
+                            window.paint_path(path, pal.amber.alpha(lerp_f32(0.92, 0.96, d)));
+                        }
                     }
                 }
             }

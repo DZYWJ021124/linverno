@@ -13,6 +13,8 @@ use gpui_kit::*;
 use crate::audio::{NormSource, SignalPathInfo, format_gain_db};
 use crate::fonts::{FONT_MONO, FONT_TITLE, title_font_fallbacks};
 use crate::library::fmt_time;
+use crate::loudness_view::render_loudness_canvas;
+use crate::spectrogram::render_fused_spec_canvas;
 use crate::spectrum::{SpectrumState, render_spectrum_canvas};
 use crate::stereo::{AnalyzerViewMode, StereoLayout, high_band_color, render_stereo_canvas};
 use crate::tags::format_rate_khz;
@@ -21,7 +23,7 @@ use crate::ui::{
     SegmentedToggleSpec, StudioKeyTone, StudioPopoverTrigger, cool_shadow_base, glacial_card_bg,
     glacial_card_border, glacial_card_shadows, glacial_card_top_color, glacial_popover_shadows,
     lerp_f32, mix_col, pal_darkness, recessed_bay_bg, recessed_bay_shadows,
-    sliding_segmented_toggle, studio_key,
+    sliding_segmented_toggle_3, studio_key,
 };
 use crate::waveform::{render_level_meter, render_waveform_canvas};
 use crate::{CoverLightbox, LinvernoApp, PlayOrder};
@@ -1020,18 +1022,23 @@ impl LinvernoApp {
             .w_full()
             .p(px(18.0))
             .gap(px(14.0))
-            // Glacial frosted-glass spectrum / aspect-adaptive polar stereo field display card
+            // Glacial frosted-glass Analyzer display card (SPLIT / Fused SPEC / LUFS)
             .child({
                 let high_dot_col = high_band_color(pal);
-                let mode_heading = match view_mode {
-                    AnalyzerViewMode::Spectrum => "SPECTRUM  ·  1/15 OCT",
+                let mode_heading: &'static str = match view_mode {
                     AnalyzerViewMode::Split => "SPECTRUM  +  POLAR STEREO FIELD",
+                    AnalyzerViewMode::Spectrum => {
+                        if self.spectrum.hi_res_active {
+                            "SPECTRUM  +  SPECTROGRAM  ·  20 Hz–48 kHz"
+                        } else {
+                            "SPECTRUM  +  SPECTROGRAM  ·  20 Hz–24 kHz"
+                        }
+                    }
+                    AnalyzerViewMode::Loudness => "LOUDNESS & DYNAMICS  ·  EBU R128",
                 };
                 let vp = window.viewport_size();
                 let card_w = (f32::from(vp.width) - 52.0).max(400.0);
                 let card_h = (f32::from(vp.height) - 340.0).max(200.0);
-                // Switch SPLIT smoothly between horizontal side-by-side (normal/wide) and
-                // vertical stacked strip (tall/square) so the 2:1 semicircle never sits in a void!
                 let split_stacked = card_w / card_h < 1.55;
                 let right_col_w = (card_w * 0.28).clamp(264.0, 380.0);
                 let bottom_strip_h = (card_h * 0.31).clamp(174.0, 218.0);
@@ -1049,20 +1056,14 @@ impl LinvernoApp {
                                 .child(lbl),
                         )
                 };
-                // 0.0 = SPLIT (left, stereo field open), 1.0 = SPEC (right, stereo field stowed)
+                // 0.0 = SPLIT, 1.0 = SPEC, 2.0 = LUFS
                 let view_slide = self.view_anim.pos();
-                let stereo_reveal = (1.0 - view_slide).clamp(0.0, 1.0);
-                let show_stereo_layer = stereo_reveal > 0.002;
-                let stereo_hover = if self.view_anim.is_active() {
-                    None
-                } else {
-                    self.stereo_hover_pos
-                };
                 let e_view_split = cx.entity().clone();
                 let e_view_spec = cx.entity().clone();
-                let view_switcher = sliding_segmented_toggle(
+                let e_view_lufs = cx.entity().clone();
+                let view_switcher = sliding_segmented_toggle_3(
                     SegmentedToggleSpec {
-                        item_w: 56.0,
+                        item_w: 52.0,
                         item_h: 21.0,
                         gap: 3.0,
                         pad: 3.0,
@@ -1092,144 +1093,184 @@ impl LinvernoApp {
                             });
                         },
                     ),
+                    (
+                        "view-mode-lufs",
+                        AnalyzerViewMode::Loudness.short_label(),
+                        move |win, app| {
+                            e_view_lufs.update(app, |this, cx| {
+                                win.focus(&this.focus_handle, cx);
+                                this.set_analyzer_view(AnalyzerViewMode::Loudness, win, cx);
+                            });
+                        },
+                    ),
                 );
 
-                let spec_pane = div()
-                    .id("spectrum-pane")
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .h_full()
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        if !*hovered && this.spec_hover_pos.is_some() {
-                            this.spec_hover_pos = None;
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                        this.spec_hover_pos = Some(ev.position);
-                        cx.notify();
-                    }))
-                    .child(render_spectrum_canvas(
-                        spec_snapshot,
-                        self.spec_hover_pos,
-                        pal,
-                    ));
-
-                // Build ONLY the active stereo orientation & clone StereoState ONLY when visible
-                // (strictly 0 StereoState clone and 0 unused canvas subtrees in default SPEC mode!).
-                let main_vis_body: AnyElement = if !show_stereo_layer {
-                    spec_pane.into_any_element()
-                } else {
-                    let stereo_snapshot = Arc::new(self.stereo.clone());
-                    let build_stereo_pane = |id: &'static str, layout: StereoLayout| {
+                let main_vis_body: AnyElement = match view_mode {
+                    AnalyzerViewMode::Spectrum => {
+                        // Fused SPEC view: Left seam-anchored Vertical Spectrum (<- 0 dB) +
+                        // Right 2D Scrolling Spectrogram (NOW ->) on a shared logarithmic Y-axis
                         div()
-                            .id(id)
-                            .absolute()
-                            .top_0()
+                            .id("fused-spec-pane")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .size_full()
                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                if !*hovered && this.stereo_hover_pos.is_some() {
-                                    this.stereo_hover_pos = None;
+                                if !*hovered && this.spec_hover_pos.is_some() {
+                                    this.spec_hover_pos = None;
                                     cx.notify();
                                 }
                             }))
                             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                                this.stereo_hover_pos = Some(ev.position);
+                                this.spec_hover_pos = Some(ev.position);
                                 cx.notify();
                             }))
-                            .child(render_stereo_canvas(
-                                stereo_snapshot,
-                                stereo_hover,
-                                layout,
+                            .child(render_fused_spec_canvas(
+                                spec_snapshot,
+                                self.spectrogram.clone(),
+                                self.spectrogram_tex.clone(),
+                                self.spec_hover_pos,
                                 pal,
                             ))
-                    };
-
-                    if split_stacked {
-                        let vis_h = (bottom_strip_h * stereo_reveal).max(0.0);
-                        let div_h = if stereo_reveal >= 0.999 {
-                            1.0
-                        } else {
-                            stereo_reveal
-                        };
-                        let bottom_slide_x = card_w * (1.0 - stereo_reveal);
-                        let stereo_pane_bottom =
-                            build_stereo_pane("stereo-pane-bottom", StereoLayout::BottomStrip)
-                                .left(px(bottom_slide_x))
-                                .w_full()
-                                .h(px(bottom_strip_h));
-                        v_flex()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .w_full()
-                            .overflow_hidden()
-                            .child(spec_pane)
-                            .child(
-                                div()
-                                    .h(px(div_h))
-                                    .flex_shrink_0()
-                                    .w_full()
-                                    .px(px(8.0))
-                                    .opacity(stereo_reveal)
-                                    .child(
-                                        div()
-                                            .size_full()
-                                            .bg(pal.line.alpha(lerp_f32(0.70, 0.55, d))),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .w_full()
-                                    .h(px(vis_h))
-                                    .flex_shrink_0()
-                                    .overflow_hidden()
-                                    .opacity(stereo_reveal.powf(0.55))
-                                    .child(stereo_pane_bottom),
-                            )
                             .into_any_element()
-                    } else {
-                        let vis_w = (right_col_w * stereo_reveal).max(0.0);
-                        let div_w = if stereo_reveal >= 0.999 {
-                            1.0
-                        } else {
-                            stereo_reveal
-                        };
-                        let stereo_pane_side =
-                            build_stereo_pane("stereo-pane-side", StereoLayout::SideColumn)
-                                .left_0()
-                                .w(px(right_col_w))
-                                .h_full();
-                        h_flex()
+                    }
+                    AnalyzerViewMode::Loudness => {
+                        let lufs_snap = self.snap.loudness.clone();
+                        let target_lufs = self.norm_target_lufs as f32;
+                        let has_content = self.spectrum.has_content;
+                        div()
+                            .id("lufs-pane")
                             .flex_1()
                             .min_w(px(0.0))
-                            .h_full()
-                            .overflow_hidden()
-                            .child(spec_pane)
-                            .child(
-                                div()
-                                    .w(px(div_w))
-                                    .flex_shrink_0()
-                                    .h_full()
-                                    .py(px(8.0))
-                                    .opacity(stereo_reveal)
-                                    .child(
-                                        div()
-                                            .size_full()
-                                            .bg(pal.line.alpha(lerp_f32(0.70, 0.55, d))),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .w(px(vis_w))
-                                    .flex_shrink_0()
-                                    .h_full()
-                                    .overflow_hidden()
-                                    .opacity(stereo_reveal.powf(0.55))
-                                    .child(stereo_pane_side),
-                            )
+                            .min_h(px(0.0))
+                            .size_full()
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if !*hovered && this.lufs_hover_pos.is_some() {
+                                    this.lufs_hover_pos = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                this.lufs_hover_pos = Some(ev.position);
+                                cx.notify();
+                            }))
+                            .child(render_loudness_canvas(
+                                lufs_snap,
+                                target_lufs,
+                                has_content,
+                                self.lufs_hover_pos,
+                                pal,
+                            ))
                             .into_any_element()
+                    }
+                    AnalyzerViewMode::Split => {
+                        let spec_pane = div()
+                            .id("spectrum-pane")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .h_full()
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if !*hovered && this.spec_hover_pos.is_some() {
+                                    this.spec_hover_pos = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                this.spec_hover_pos = Some(ev.position);
+                                cx.notify();
+                            }))
+                            .child(render_spectrum_canvas(
+                                spec_snapshot,
+                                self.spec_hover_pos,
+                                pal,
+                            ));
+                        let stereo_snapshot = Arc::new(self.stereo.clone());
+                        let build_stereo_pane = |id: &'static str, layout: StereoLayout| {
+                            div()
+                                .id(id)
+                                .size_full()
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    if !*hovered && this.stereo_hover_pos.is_some() {
+                                        this.stereo_hover_pos = None;
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                    this.stereo_hover_pos = Some(ev.position);
+                                    cx.notify();
+                                }))
+                                .child(render_stereo_canvas(
+                                    stereo_snapshot,
+                                    self.stereo_hover_pos,
+                                    layout,
+                                    pal,
+                                ))
+                        };
+
+                        if split_stacked {
+                            v_flex()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .overflow_hidden()
+                                .child(spec_pane)
+                                .child(
+                                    div()
+                                        .h(px(1.0))
+                                        .flex_shrink_0()
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .child(
+                                            div()
+                                                .size_full()
+                                                .bg(pal.line.alpha(lerp_f32(0.70, 0.55, d))),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(bottom_strip_h))
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .child(build_stereo_pane(
+                                            "stereo-pane-bottom",
+                                            StereoLayout::BottomStrip,
+                                        )),
+                                )
+                                .into_any_element()
+                        } else {
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h_full()
+                                .overflow_hidden()
+                                .child(spec_pane)
+                                .child(
+                                    div()
+                                        .w(px(1.0))
+                                        .flex_shrink_0()
+                                        .h_full()
+                                        .py(px(8.0))
+                                        .child(
+                                            div()
+                                                .size_full()
+                                                .bg(pal.line.alpha(lerp_f32(0.70, 0.55, d))),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(right_col_w))
+                                        .flex_shrink_0()
+                                        .h_full()
+                                        .overflow_hidden()
+                                        .child(build_stereo_pane(
+                                            "stereo-pane-side",
+                                            StereoLayout::SideColumn,
+                                        )),
+                                )
+                                .into_any_element()
+                        }
                     }
                 };
 
@@ -1248,7 +1289,7 @@ impl LinvernoApp {
                     .pt(px(6.0))
                     .pb(px(8.0))
                     .gap(px(3.0))
-                    // Slim instrument header strip (mode label + band legend + 3D SPLIT/SPEC sliding switcher)
+                    // Slim instrument header strip (mode label + contextual legend + 3D SPLIT|SPEC|LUFS switcher)
                     .child(
                         h_flex()
                             .w_full()
@@ -1268,21 +1309,65 @@ impl LinvernoApp {
                                             .text_color(pal.muted)
                                             .child(mode_heading),
                                     )
-                                    .when(show_stereo_layer, |row| {
+                                    .when(view_mode == AnalyzerViewMode::Split, |row| {
                                         row.child(
                                             h_flex()
                                                 .items_center()
                                                 .gap(px(8.0))
-                                                .opacity(stereo_reveal)
                                                 .child(band_dot(pal.amber, "LOW"))
                                                 .child(band_dot(pal.accent, "MID"))
                                                 .child(band_dot(high_dot_col, "HIGH")),
+                                        )
+                                    })
+                                    .when(view_mode == AnalyzerViewMode::Spectrum, |row| {
+                                        let floor_s = format!("{}dB", self.spectrum.db_floor as i32);
+                                        row.child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(9.0))
+                                                        .text_color(pal.muted)
+                                                        .child(floor_s),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(52.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(linear_gradient(
+                                                            90.0,
+                                                            linear_color_stop(pal.panel, 0.0),
+                                                            linear_color_stop(pal.accent, 0.72),
+                                                        ))
+                                                        .border_1()
+                                                        .border_color(pal.line.alpha(0.65)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(9.0))
+                                                        .text_color(pal.amber)
+                                                        .child("0dB"),
+                                                ),
+                                        )
+                                    })
+                                    .when(view_mode == AnalyzerViewMode::Loudness, |row| {
+                                        row.child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(band_dot(pal.accent, "SHORT-TERM"))
+                                                .child(band_dot(high_dot_col, "MOMENTARY"))
+                                                .child(band_dot(pal.amber, "TRUE PEAK")),
                                         )
                                     }),
                             )
                             .child(view_switcher),
                     )
-                    // Main visualization body with right-edge slide-in / slide-out spatial field drawer
+                    // Main visualization body
                     .child(
                         div()
                             .flex_1()

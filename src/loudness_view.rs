@@ -1,0 +1,632 @@
+use gpui_kit::*;
+
+use crate::audio::loudness::{LUFS_HISTORY_LEN, LiveLoudnessSnapshot};
+use crate::fonts::FONT_MONO;
+use crate::spectrum::trace_smooth_polyline;
+use crate::stereo::high_band_color;
+use crate::theme::{Palette, lerp_color};
+use crate::ui::{lerp_f32, paint_3d_unipolar_meter, pal_darkness};
+
+const LUFS_MIN_DB: f32 = -42.0;
+const LUFS_MAX_DB: f32 = 0.0;
+
+#[derive(Clone, Copy)]
+enum TextAlignH {
+    Left,
+    Center,
+    Right,
+}
+
+fn draw_mono(
+    window: &mut Window,
+    cx: &mut App,
+    font: &Font,
+    size_px: f32,
+    col: Hsla,
+    text: impl Into<SharedString>,
+    x: f32,
+    y: f32,
+    align: TextAlignH,
+) {
+    let s: SharedString = text.into();
+    let run = TextRun {
+        len: s.len(),
+        font: font.clone(),
+        color: col,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(s, px(size_px), &[run], None);
+    let tw: f32 = shaped.width.into();
+    let draw_x = match align {
+        TextAlignH::Left => x,
+        TextAlignH::Center => x - tw * 0.5,
+        TextAlignH::Right => x - tw,
+    };
+    let _ = shaped.paint(
+        point(px(draw_x), px(y)),
+        px(size_px + 3.0),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
+/// Renders the `LUFS` Analyzer view:
+/// - **Left (~73%)**: Rolling 36-second EBU R128 Short-Term (3s), Momentary (400ms), and 4×
+///   True Peak trajectory against the user's configured target loudness reference line, with
+///   hover timeline inspection.
+/// - **Right (`216 px`)**: Sculpted 3D studio telemetry sidebar (`SHORT-TERM`, `MOMENTARY`,
+///   `INTEGRATED`, `LRA RANGE`, `DYNAMICS (PSR)`, and `TRUE PEAK`).
+pub fn render_loudness_canvas(
+    snap: LiveLoudnessSnapshot,
+    target_lufs: f32,
+    has_content: bool,
+    hover_pos: Option<Point<Pixels>>,
+    pal: Palette,
+) -> impl IntoElement {
+    canvas(
+        move |bounds, _window, _cx| bounds,
+        move |bounds, _, window, cx| {
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if w <= 80.0 || h <= 60.0 {
+                return;
+            }
+
+            let d = pal_darkness(pal);
+            let scale = window.scale_factor();
+            let line_w_phys = scale.round().max(1.0);
+            let line_w = line_w_phys / scale;
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+
+            let mut font = window.text_style().font();
+            font.family = FONT_MONO.into();
+            let mut font_bold = font.clone();
+            font_bold.weight = FontWeight::BOLD;
+
+            let side_by_side = w >= 540.0;
+            let side_w = if side_by_side {
+                (w * 0.25).clamp(206.0, 244.0)
+            } else {
+                w
+            };
+            let graph_zone_w = if side_by_side {
+                (w - side_w).max(160.0)
+            } else {
+                w
+            };
+            let graph_zone_h = if side_by_side {
+                h
+            } else {
+                (h - 134.0).max(96.0)
+            };
+
+            let pad_left = 12.0_f32;
+            let pad_right = 44.0_f32;
+            let pad_top = 14.0_f32;
+            let pad_bottom = 24.0_f32;
+            let gx0 = ox + pad_left;
+            let gy0 = oy + pad_top;
+            let gw = (graph_zone_w - pad_left - pad_right).max(40.0);
+            let gh = (graph_zone_h - pad_top - pad_bottom).max(40.0);
+            let g_bot = gy0 + gh;
+
+            let y_for_db = |db: f32| -> f32 {
+                let t = ((db.clamp(LUFS_MIN_DB, LUFS_MAX_DB) - LUFS_MIN_DB)
+                    / (LUFS_MAX_DB - LUFS_MIN_DB))
+                    .clamp(0.0, 1.0);
+                gy0 + (1.0 - t) * gh
+            };
+
+            // 1. Horizontal LUFS dB grid + right-side scale ticks
+            let ticks: &[i32] = if gh < 140.0 {
+                &[0, -12, -24, -36]
+            } else {
+                &[0, -6, -12, -18, -24, -30, -36, -42]
+            };
+            for &db in ticks {
+                let gy = (y_for_db(db as f32) * scale).round() / scale;
+                let major = db == 0 || db == -18 || db == -42;
+                window.paint_quad(fill(
+                    Bounds::new(point(px(gx0), px(gy)), size(px(gw), px(line_w))),
+                    if major { pal.grid_major } else { pal.grid },
+                ));
+                let lbl = if db == 0 {
+                    " 0dB".to_string()
+                } else {
+                    format!("{db}")
+                };
+                draw_mono(
+                    window,
+                    cx,
+                    &font,
+                    9.5,
+                    pal.muted,
+                    lbl,
+                    gx0 + gw + 7.0,
+                    gy - 5.5,
+                    TextAlignH::Left,
+                );
+            }
+
+            // 2. Vertical time grid (`-36s`, `-24s`, `-12s`, `NOW`)
+            for (u, lbl, align) in [
+                (0.0_f32, "-36s", TextAlignH::Left),
+                (1.0 / 3.0, "-24s", TextAlignH::Center),
+                (2.0 / 3.0, "-12s", TextAlignH::Center),
+                (1.0_f32, "NOW", TextAlignH::Right),
+            ] {
+                let gx = ((gx0 + u * gw) * scale).round() / scale;
+                window.paint_quad(fill(
+                    Bounds::new(point(px(gx), px(gy0)), size(px(line_w), px(gh))),
+                    pal.grid,
+                ));
+                draw_mono(
+                    window,
+                    cx,
+                    &font,
+                    9.5,
+                    if u > 0.99 { pal.accent } else { pal.muted },
+                    lbl,
+                    gx0 + u * gw,
+                    g_bot + 6.0,
+                    align,
+                );
+            }
+
+            // 3. Target Loudness Reference Line (automatically tracks Loudness Norm target)
+            let target_clamped = target_lufs.clamp(LUFS_MIN_DB + 2.0, -6.0);
+            let y_ref = (y_for_db(target_clamped) * scale).round() / scale;
+            let mut ref_pb = PathBuilder::stroke(px(1.25)).dash_array(&[px(4.5), px(4.0)]);
+            ref_pb.move_to(point(px(gx0), px(y_ref)));
+            ref_pb.line_to(point(px(gx0 + gw), px(y_ref)));
+            if let Ok(path) = ref_pb.build() {
+                window.paint_path(path, pal.amber.alpha(lerp_f32(0.70, 0.72, d)));
+            }
+            draw_mono(
+                window,
+                cx,
+                &font_bold,
+                9.5,
+                pal.amber.alpha(lerp_f32(0.90, 0.88, d)),
+                format!("TARGET {:.0} LUFS", target_clamped),
+                gx0 + 5.0,
+                (y_ref - 13.0).max(gy0 + 2.0),
+                TextAlignH::Left,
+            );
+
+            // 4. Rolling EBU R128 curves (`history[last]` pinned to right edge `NOW`)
+            let hist = &snap.history;
+            let high_col = high_band_color(pal);
+            let n_pts = hist.len();
+            if n_pts >= 2 {
+                let max_slots = (LUFS_HISTORY_LEN - 1) as f32;
+                let x_for_hist_idx = |idx: usize| -> f32 {
+                    let age = (n_pts - 1 - idx) as f32;
+                    gx0 + gw * (1.0 - age / max_slots)
+                };
+
+                let mut st_pts = Vec::with_capacity(n_pts);
+                let mut mom_pts = Vec::with_capacity(n_pts);
+                let mut tp_pts = Vec::with_capacity(n_pts);
+                for (i, pt) in hist.iter().enumerate() {
+                    let x = x_for_hist_idx(i);
+                    st_pts.push((x, y_for_db(pt.st_lufs)));
+                    mom_pts.push((x, y_for_db(pt.mom_lufs)));
+                    tp_pts.push((x, y_for_db(pt.tp_dbtp)));
+                }
+
+                // 4a. True Peak top ridge (subtle warm amber) + red danger markers > -1.0 dBTP
+                let mut tp_pb = PathBuilder::stroke(px(1.15));
+                trace_smooth_polyline(&mut tp_pb, &tp_pts, true);
+                if let Ok(path) = tp_pb.build() {
+                    window.paint_path(path, pal.amber.alpha(lerp_f32(0.45, 0.48, d)));
+                }
+                for (i, pt) in hist.iter().enumerate() {
+                    if pt.tp_dbtp > -1.0 {
+                        let (px_x, px_y) = tp_pts[i];
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(px_x - 1.25), px(px_y - 1.5)), size(px(2.5), px(3.0))),
+                            pal.danger.alpha(0.92),
+                        ));
+                    }
+                }
+
+                // 4b. Short-Term translucent glacial glacier-fill
+                let mut area_pb = PathBuilder::fill();
+                area_pb.move_to(point(px(st_pts[0].0), px(g_bot)));
+                trace_smooth_polyline(&mut area_pb, &st_pts, false);
+                area_pb.line_to(point(px(st_pts[n_pts - 1].0), px(g_bot)));
+                area_pb.close();
+                if let Ok(path) = area_pb.build() {
+                    let grad = linear_gradient(
+                        180.0,
+                        linear_color_stop(pal.accent.alpha(lerp_f32(0.24, 0.28, d)), 0.0),
+                        linear_color_stop(pal.accent_dim.alpha(0.02), 1.0),
+                    );
+                    window.paint_path(path, grad);
+                }
+
+                // 4c. Momentary agile trace (400 ms)
+                let mut mom_pb = PathBuilder::stroke(px(1.25));
+                trace_smooth_polyline(&mut mom_pb, &mom_pts, true);
+                if let Ok(path) = mom_pb.build() {
+                    window.paint_path(path, high_col.alpha(lerp_f32(0.62, 0.56, d)));
+                }
+
+                // 4d. Short-Term crisp primary curve (3.0 s)
+                let mut st_pb = PathBuilder::stroke(px(2.0));
+                trace_smooth_polyline(&mut st_pb, &st_pts, true);
+                if let Ok(path) = st_pb.build() {
+                    window.paint_path(path, pal.accent);
+                }
+
+                // Live head dot at `NOW`
+                let (hx, hy) = st_pts[n_pts - 1];
+                let head_col = if snap.st_lufs > -9.0 {
+                    pal.amber
+                } else {
+                    pal.accent
+                };
+                window.paint_quad(PaintQuad {
+                    bounds: Bounds::new(point(px(hx - 3.2), px(hy - 3.2)), size(px(6.4), px(6.4))),
+                    corner_radii: Corners::all(px(3.2)),
+                    background: lerp_color(head_col, Hsla::white(), lerp_f32(0.15, 0.35, d)).into(),
+                    border_widths: Edges::default(),
+                    border_color: transparent_black(),
+                    border_style: BorderStyle::Solid,
+                });
+
+                // 4e. Studio timeline hover probe
+                if let Some(hp) = hover_pos {
+                    let mx: f32 = hp.x.into();
+                    let my: f32 = hp.y.into();
+                    if mx >= gx0 - 2.0 && mx <= gx0 + gw + 2.0 && my >= gy0 - 2.0 && my <= g_bot + 2.0 {
+                        let frac_from_right = ((gx0 + gw - mx) / gw).clamp(0.0, 1.0);
+                        let age_slots = (frac_from_right * max_slots).round() as usize;
+                        if age_slots < n_pts {
+                            let idx = n_pts - 1 - age_slots;
+                            let pt = hist[idx];
+                            let (px_x, px_y) = st_pts[idx];
+                            let gx = (px_x * scale).round() / scale;
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(gx), px(gy0)), size(px(line_w), px(gh))),
+                                pal.accent.alpha(lerp_f32(0.48, 0.62, d)),
+                            ));
+                            window.paint_quad(PaintQuad {
+                                bounds: Bounds::new(
+                                    point(px(px_x - 2.8), px(px_y - 2.8)),
+                                    size(px(5.6), px(5.6)),
+                                ),
+                                corner_radii: Corners::all(px(2.8)),
+                                background: pal.accent.into(),
+                                border_widths: Edges::default(),
+                                border_color: transparent_black(),
+                                border_style: BorderStyle::Solid,
+                            });
+
+                            let age_s = age_slots as f32 * 0.1;
+                            let readout = format!(
+                                "-{age_s:.1}s  ·  ST {:.1}  ·  MOM {:.1}  ·  TP {:+.1}  ·  PSR {:.1} LU",
+                                pt.st_lufs, pt.mom_lufs, pt.tp_dbtp, pt.psr_lu
+                            );
+                            let run = TextRun {
+                                len: readout.len(),
+                                font: font_bold.clone(),
+                                color: pal.text,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let shaped = window.text_system().shape_line(
+                                readout.into(),
+                                px(10.0),
+                                &[run],
+                                None,
+                            );
+                            let tw: f32 = shaped.width.into();
+                            let pill_w = tw + 14.0;
+                            let pill_h = 19.0_f32;
+                            let pill_x = (px_x - pill_w * 0.5)
+                                .clamp(gx0 + 4.0, (gx0 + gw - pill_w - 4.0).max(gx0 + 4.0));
+                            let pill_y = gy0 + 4.0;
+
+                            window.paint_quad(PaintQuad {
+                                bounds: Bounds::new(
+                                    point(px(pill_x), px(pill_y)),
+                                    size(px(pill_w), px(pill_h)),
+                                ),
+                                corner_radii: Corners::all(px(4.5)),
+                                background: pal.panel.alpha(lerp_f32(0.95, 0.93, d)).into(),
+                                border_widths: Edges::all(px(1.0)),
+                                border_color: pal.accent.alpha(lerp_f32(0.42, 0.52, d)),
+                                border_style: BorderStyle::Solid,
+                            });
+                            let _ = shaped.paint(
+                                point(px(pill_x + 7.0), px(pill_y + 3.0)),
+                                px(13.0),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                }
+            } else {
+                let msg = if has_content {
+                    "MEASURING EBU R128 LOUDNESS & DYNAMICS…"
+                } else {
+                    "AWAITING SIGNAL  ·  DROP AUDIO FILES OR OPEN LIBRARY"
+                };
+                draw_mono(
+                    window,
+                    cx,
+                    &font,
+                    11.0,
+                    pal.muted.alpha(0.65),
+                    msg,
+                    gx0 + gw * 0.5,
+                    gy0 + gh * 0.5 - 6.0,
+                    TextAlignH::Center,
+                );
+            }
+
+            // 5. Right (or Bottom) Sculpted 3D Telemetry Sidebar
+            let active = snap.has_signal;
+            let st_col = if !active {
+                pal.muted
+            } else if snap.st_lufs > -9.0 {
+                pal.amber
+            } else {
+                pal.accent
+            };
+            let psr_col = if !active {
+                pal.muted
+            } else if snap.psr_lu < 7.0 {
+                pal.amber
+            } else {
+                pal.accent
+            };
+            let tp_col = if !active {
+                pal.muted
+            } else if snap.max_tp_dbtp > -1.0 {
+                pal.danger
+            } else if snap.max_tp_dbtp > -2.0 {
+                pal.amber
+            } else {
+                pal.text
+            };
+
+            let pct_lufs = |v: f32| -> f32 {
+                if !active {
+                    0.0
+                } else {
+                    ((v - LUFS_MIN_DB) / (LUFS_MAX_DB - LUFS_MIN_DB)).clamp(0.0, 1.0)
+                }
+            };
+            let pct_psr = if active {
+                (snap.psr_lu / 18.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            if side_by_side {
+                let div_x = (ox + graph_zone_w).round();
+                window.paint_quad(fill(
+                    Bounds::new(point(px(div_x), px(oy + 8.0)), size(px(1.0), px(h - 16.0))),
+                    pal.line.alpha(lerp_f32(0.75, 0.70, d)),
+                ));
+
+                let sx = div_x + 14.0;
+                let sw = (side_w - 26.0).max(120.0);
+                let total_h = 198.0_f32;
+                let mut cy = oy + ((h - total_h) * 0.5).max(12.0);
+
+                // Block 1: SHORT-TERM (3s)
+                draw_mono(window, cx, &font_bold, 9.5, pal.muted, "SHORT-TERM (3s)", sx, cy, TextAlignH::Left);
+                draw_mono(
+                    window,
+                    cx,
+                    &font_bold,
+                    11.5,
+                    st_col,
+                    if active { format!("{:.1} LUFS", snap.st_lufs) } else { "—".into() },
+                    sx + sw,
+                    cy - 1.5,
+                    TextAlignH::Right,
+                );
+                paint_3d_unipolar_meter(
+                    window,
+                    pal,
+                    d,
+                    sx,
+                    cy + 16.0,
+                    sw,
+                    9.0,
+                    pct_lufs(snap.st_lufs),
+                    if snap.st_lufs > -9.0 { pal.amber.alpha(0.75) } else { pal.accent_dim },
+                    st_col,
+                );
+                cy += 36.0;
+
+                // Block 2: MOMENTARY (400ms)
+                draw_mono(window, cx, &font_bold, 9.5, pal.muted, "MOMENTARY (400ms)", sx, cy, TextAlignH::Left);
+                draw_mono(
+                    window,
+                    cx,
+                    &font_bold,
+                    10.5,
+                    if active { pal.text } else { pal.muted },
+                    if active { format!("{:.1} LUFS", snap.mom_lufs) } else { "—".into() },
+                    sx + sw,
+                    cy - 0.5,
+                    TextAlignH::Right,
+                );
+                paint_3d_unipolar_meter(
+                    window,
+                    pal,
+                    d,
+                    sx,
+                    cy + 15.0,
+                    sw,
+                    8.5,
+                    pct_lufs(snap.mom_lufs),
+                    high_col.alpha(0.70),
+                    high_col,
+                );
+                cy += 34.0;
+
+                // Hairline divider
+                window.paint_quad(fill(
+                    Bounds::new(point(px(sx), px(cy)), size(px(sw), px(1.0))),
+                    pal.line.alpha(lerp_f32(0.65, 0.60, d)),
+                ));
+                cy += 10.0;
+
+                // Block 3: INTEGRATED + LRA 2-column readout
+                let half_w = sw * 0.5;
+                draw_mono(window, cx, &font_bold, 9.0, pal.muted, "INTEGRATED", sx, cy, TextAlignH::Left);
+                draw_mono(window, cx, &font_bold, 9.0, pal.muted, "LRA RANGE", sx + half_w + 4.0, cy, TextAlignH::Left);
+                draw_mono(
+                    window,
+                    cx,
+                    &font_bold,
+                    11.5,
+                    if snap.has_integrated { pal.text } else { pal.muted },
+                    if snap.has_integrated { format!("{:.1} LUFS", snap.int_lufs) } else { "—".into() },
+                    sx,
+                    cy + 14.0,
+                    TextAlignH::Left,
+                );
+                draw_mono(
+                    window,
+                    cx,
+                    &font_bold,
+                    11.5,
+                    if snap.has_lra { pal.accent } else { pal.muted },
+                    if snap.has_lra { format!("{:.1} LU", snap.lra_lu) } else { "—".into() },
+                    sx + half_w + 4.0,
+                    cy + 14.0,
+                    TextAlignH::Left,
+                );
+                cy += 38.0;
+
+                // Hairline divider
+                window.paint_quad(fill(
+                    Bounds::new(point(px(sx), px(cy)), size(px(sw), px(1.0))),
+                    pal.line.alpha(lerp_f32(0.65, 0.60, d)),
+                ));
+                cy += 10.0;
+
+                // Block 4: DYNAMICS (PSR)
+                let psr_tag = if !active {
+                    "—".to_string()
+                } else if snap.psr_lu < 7.0 {
+                    format!("{:.1} LU DENSE", snap.psr_lu)
+                } else {
+                    format!("{:.1} LU", snap.psr_lu)
+                };
+                draw_mono(window, cx, &font_bold, 9.5, pal.muted, "DYNAMICS (PSR)", sx, cy, TextAlignH::Left);
+                draw_mono(window, cx, &font_bold, 10.5, psr_col, psr_tag, sx + sw, cy - 0.5, TextAlignH::Right);
+                paint_3d_unipolar_meter(
+                    window,
+                    pal,
+                    d,
+                    sx,
+                    cy + 15.0,
+                    sw,
+                    9.0,
+                    pct_psr,
+                    if snap.psr_lu < 7.0 { pal.amber.alpha(0.72) } else { pal.accent_dim },
+                    psr_col,
+                );
+                cy += 34.0;
+
+                // Block 5: TRUE PEAK (MAX + live)
+                draw_mono(window, cx, &font_bold, 9.5, pal.muted, "TRUE PEAK MAX", sx, cy, TextAlignH::Left);
+                draw_mono(
+                    window,
+                    cx,
+                    &font_bold,
+                    11.0,
+                    tp_col,
+                    if active { format!("{:+.1} dBTP", snap.max_tp_dbtp) } else { "—".into() },
+                    sx + sw,
+                    cy - 0.5,
+                    TextAlignH::Right,
+                );
+                if active {
+                    draw_mono(
+                        window,
+                        cx,
+                        &font,
+                        9.0,
+                        pal.muted,
+                        format!("CURRENT  {:+.1} dBTP", snap.cur_tp_dbtp),
+                        sx + sw,
+                        cy + 15.0,
+                        TextAlignH::Right,
+                    );
+                }
+            } else {
+                // Stacked compact telemetry deck for narrow windows
+                let div_y = (oy + graph_zone_h).round();
+                window.paint_quad(fill(
+                    Bounds::new(point(px(ox + 10.0), px(div_y)), size(px(w - 20.0), px(1.0))),
+                    pal.line.alpha(lerp_f32(0.75, 0.70, d)),
+                ));
+                let col_gap = 16.0_f32;
+                let col_w = ((w - 28.0 - col_gap) * 0.5).max(100.0);
+                let c0 = ox + 14.0;
+                let c1 = c0 + col_w + col_gap;
+                let ty = div_y + 12.0;
+
+                draw_mono(window, cx, &font_bold, 9.0, pal.muted, "SHORT-TERM", c0, ty, TextAlignH::Left);
+                draw_mono(
+                    window, cx, &font_bold, 10.0, st_col,
+                    if active { format!("{:.1} LUFS", snap.st_lufs) } else { "—".into() },
+                    c0 + col_w, ty, TextAlignH::Right,
+                );
+                paint_3d_unipolar_meter(window, pal, d, c0, ty + 14.0, col_w, 8.5, pct_lufs(snap.st_lufs), pal.accent_dim, st_col);
+
+                draw_mono(window, cx, &font_bold, 9.0, pal.muted, "DYNAMICS (PSR)", c1, ty, TextAlignH::Left);
+                draw_mono(
+                    window, cx, &font_bold, 10.0, psr_col,
+                    if active { format!("{:.1} LU", snap.psr_lu) } else { "—".into() },
+                    c1 + col_w, ty, TextAlignH::Right,
+                );
+                paint_3d_unipolar_meter(window, pal, d, c1, ty + 14.0, col_w, 8.5, pct_psr, pal.accent_dim, psr_col);
+
+                let ty2 = ty + 34.0;
+                draw_mono(
+                    window, cx, &font_bold, 9.5, pal.text,
+                    if snap.has_integrated { format!("INT {:.1} LUFS", snap.int_lufs) } else { "INT —".into() },
+                    c0, ty2, TextAlignH::Left,
+                );
+                draw_mono(
+                    window, cx, &font_bold, 9.5, pal.accent,
+                    if snap.has_lra { format!("LRA {:.1} LU", snap.lra_lu) } else { "LRA —".into() },
+                    c0 + col_w, ty2, TextAlignH::Right,
+                );
+                draw_mono(
+                    window, cx, &font_bold, 9.5, pal.muted,
+                    if active { format!("MOM {:.1}", snap.mom_lufs) } else { "MOM —".into() },
+                    c1, ty2, TextAlignH::Left,
+                );
+                draw_mono(
+                    window, cx, &font_bold, 9.5, tp_col,
+                    if active { format!("TP {:+.1} dBTP", snap.max_tp_dbtp) } else { "TP —".into() },
+                    c1 + col_w, ty2, TextAlignH::Right,
+                );
+            }
+        },
+    )
+    .size_full()
+}

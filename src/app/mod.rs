@@ -3,7 +3,7 @@ mod playback;
 mod render;
 mod shortcuts;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -18,7 +18,8 @@ use gpui_kit::*;
 use crate::audio::{AudioEngine, AudioSnapshot, DsdMode};
 use crate::library::{SortMode, TrackEntry, collect_track_metas, track_key};
 use crate::shuffle::ShuffleRng;
-use crate::spectrum::SpectrumState;
+use crate::spectrogram::{SpectrogramState, SpectrogramTexCache};
+use crate::spectrum::{SpectrumState, SpectrumStyle};
 use crate::stereo::{AnalyzerViewMode, StereoState};
 use crate::storage::{
     AppSettings, flush_library_saves, load_library, save_library_async, save_settings,
@@ -32,7 +33,7 @@ use crate::win_integration::{
     post_swapchain_sync, restore_and_focus_window, sync_dwm_dark_mode,
 };
 
-/// Reusable eased 0.0..1.0 sliding animation state (shared by `ANALYZER/LIBRARY` & `SPLIT/SPEC`).
+/// Reusable eased sliding animation state (shared by 2-slot `ANALYZER/LIBRARY` & 3-slot `SPLIT/SPEC/LUFS`).
 #[derive(Clone, Copy)]
 pub(crate) struct SlideAnim {
     pos: f32,
@@ -40,18 +41,25 @@ pub(crate) struct SlideAnim {
     to: f32,
     elapsed: f32,
     duration: f32,
+    max_pos: f32,
     active: bool,
 }
 
 impl SlideAnim {
     pub(crate) fn new(initial: f32, duration: f32) -> Self {
-        let p = initial.clamp(0.0, 1.0);
+        Self::with_max(initial, duration, 1.0)
+    }
+
+    pub(crate) fn with_max(initial: f32, duration: f32, max_pos: f32) -> Self {
+        let max_p = max_pos.max(1.0);
+        let p = initial.clamp(0.0, max_p);
         Self {
             pos: p,
             from: p,
             to: p,
             elapsed: 0.0,
             duration: duration.max(0.01),
+            max_pos: max_p,
             active: false,
         }
     }
@@ -72,7 +80,7 @@ impl SlideAnim {
     }
 
     pub(crate) fn animate_to(&mut self, target: f32) {
-        let target = target.clamp(0.0, 1.0);
+        let target = target.clamp(0.0, self.max_pos);
         if (self.pos - target).abs() > 1e-4 {
             self.from = self.pos;
             self.to = target;
@@ -248,22 +256,25 @@ pub(crate) struct LinvernoApp {
     pub(crate) track_info_seq: Option<usize>,
     pub(crate) settings_submenu: Option<usize>,
 
-    // Interactive waveform hover/scrub + spectrum/stereo hover probe + overflowing long-title marquee
+    // Interactive waveform hover/scrub + spectrum/stereo/lufs hover probe + overflowing long-title marquee
     pub(crate) wave_hover_ratio: Option<f32>,
     pub(crate) wave_scrubbing: bool,
     pub(crate) spec_hover_pos: Option<Point<Pixels>>,
     pub(crate) stereo_hover_pos: Option<Point<Pixels>>,
+    pub(crate) lufs_hover_pos: Option<Point<Pixels>>,
     pub(crate) title_marquee_secs: f32,
     pub(crate) title_hovered: bool,
     pub(crate) title_overflow: Rc<Cell<bool>>,
 
-    // Spectrum, Polar Stereo Field & on-demand RAF loop
+    // Spectrum, 2D Spectrogram, Polar Stereo Field & on-demand RAF loop
     pub(crate) spectrum: SpectrumState,
+    pub(crate) spectrogram: Rc<RefCell<SpectrogramState>>,
+    pub(crate) spectrogram_tex: Rc<RefCell<SpectrogramTexCache>>,
     pub(crate) stereo: StereoState,
     pub(crate) wave_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     theme_anim: Option<ThemeTransition>,
     pub(crate) tab_anim: SlideAnim,  // 0.0 = Analyzer, 1.0 = Library
-    pub(crate) view_anim: SlideAnim, // 0.0 = Split (left), 1.0 = Spec (right)
+    pub(crate) view_anim: SlideAnim, // 0.0 = SPLIT, 1.0 = SPEC, 2.0 = LUFS
     raf_running: bool,
     last_frame: Instant,
     pub(crate) fps_budget_ms: f32,
@@ -436,10 +447,9 @@ impl LinvernoApp {
         let restore_pos = settings.last_pos_secs.max(0.0);
 
         let now = Instant::now();
-        let initial_view_pos = match analyzer_view {
-            AnalyzerViewMode::Split => 0.0_f32,
-            AnalyzerViewMode::Spectrum => 1.0_f32,
-        };
+        let initial_view_pos = analyzer_view.slide_pos();
+        let mut spectrum_state = SpectrumState::new(settings.db_floor);
+        spectrum_state.style = SpectrumStyle::from_str(&settings.spectrum_style);
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             engine,
@@ -497,15 +507,18 @@ impl LinvernoApp {
             wave_scrubbing: false,
             spec_hover_pos: None,
             stereo_hover_pos: None,
+            lufs_hover_pos: None,
             title_marquee_secs: 0.0,
             title_hovered: false,
             title_overflow: Rc::new(Cell::new(false)),
-            spectrum: SpectrumState::new(settings.db_floor),
+            spectrum: spectrum_state,
+            spectrogram: Rc::new(RefCell::new(SpectrogramState::new())),
+            spectrogram_tex: Rc::new(RefCell::new(SpectrogramTexCache::default())),
             stereo: StereoState::new(settings.db_floor),
             wave_bounds: Rc::new(Cell::new(None)),
             theme_anim: None,
             tab_anim: SlideAnim::new(0.0, 0.24),
-            view_anim: SlideAnim::new(initial_view_pos, 0.26),
+            view_anim: SlideAnim::with_max(initial_view_pos, 0.22, 2.0),
             raf_running: false,
             last_frame: now,
             fps_budget_ms: 0.0,
@@ -784,7 +797,7 @@ impl LinvernoApp {
         self.engine.set_stereo_active(
             !self.was_hidden
                 && self.page == Page::Analyzer
-                && (self.analyzer_view.shows_stereo() || self.view_anim.is_active()),
+                && self.analyzer_view.shows_stereo(),
         );
     }
 
@@ -797,15 +810,15 @@ impl LinvernoApp {
         if self.analyzer_view == mode {
             return;
         }
-        let target_pos = match mode {
-            AnalyzerViewMode::Split => 0.0_f32,
-            AnalyzerViewMode::Spectrum => 1.0_f32,
-        };
+        if self.analyzer_view == AnalyzerViewMode::Spectrum && mode != AnalyzerViewMode::Spectrum {
+            self.spectrogram_tex.borrow_mut().evict(window);
+        }
         self.analyzer_view = mode;
-        self.view_anim.animate_to(target_pos);
-        if !mode.shows_stereo() {
-            self.stereo_hover_pos = None;
-        } else {
+        self.view_anim.animate_to(mode.slide_pos());
+        self.spec_hover_pos = None;
+        self.stereo_hover_pos = None;
+        self.lufs_hover_pos = None;
+        if mode.shows_stereo() {
             self.stereo.settled = false;
         }
         self.sync_stereo_active();
@@ -821,6 +834,7 @@ impl LinvernoApp {
             volume_pct: self.volume_pct,
             db_floor: self.spectrum.db_floor,
             analyzer_view: self.analyzer_view.as_str().to_string(),
+            spectrum_style: self.spectrum.style.as_str().to_string(),
             fps_cap: self.fps_cap,
             exclusive: self.exclusive,
             dsd_mode: self.dsd_mode.as_str().to_string(),

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
-use crate::spectrum::{BAND_N, BANDS_PER_DECADE, band_freq_bounds};
+use crate::audio::loudness::LiveLoudnessMeter;
+use crate::spectrum::{BAND_HIRES_EXTRA, BAND_N, BANDS_PER_DECADE, band_freq_bounds};
 use crate::stereo::{STEREO_BINS, STEREO_HI_HZ, STEREO_LO_HZ, StereoFrame};
 
 /// Ring buffer holds 65536 mono samples (~1.48 s @ 44.1 kHz, ~682 ms @ 96 kHz, ~341 ms @ 192 kHz),
@@ -281,7 +282,11 @@ pub struct FftAnalyzer {
     lo_hz: [f32; BAND_N],
     hi_hz: [f32; BAND_N],
     mid_hz: [f32; BAND_N],
+    lo_hz_ext: [f32; BAND_HIRES_EXTRA],
+    hi_hz_ext: [f32; BAND_HIRES_EXTRA],
     pub bands_db: [f32; BAND_N],
+    pub bands_hi_db: [f32; BAND_HIRES_EXTRA],
+    pub sample_rate: u32,
     pub rms: f32,
     pub rms_l: f32,
     pub rms_r: f32,
@@ -289,6 +294,8 @@ pub struct FftAnalyzer {
     pub source_clip_events: u64,
     pub output_clip_events: u64,
     pub stereo: StereoFrame,
+    pub live_loudness: LiveLoudnessMeter,
+    last_lufs_pos: i64,
 }
 
 impl FftAnalyzer {
@@ -326,6 +333,13 @@ impl FftAnalyzer {
             mid_hz[i] = mid;
             hi_hz[i] = hi;
         }
+        let mut lo_hz_ext = [0.0_f32; BAND_HIRES_EXTRA];
+        let mut hi_hz_ext = [0.0_f32; BAND_HIRES_EXTRA];
+        for j in 0..BAND_HIRES_EXTRA {
+            let (lo, _, hi) = band_freq_bounds(BAND_N + j);
+            lo_hz_ext[j] = lo;
+            hi_hz_ext[j] = hi;
+        }
 
         Self {
             tier_1024,
@@ -354,7 +368,11 @@ impl FftAnalyzer {
             lo_hz,
             hi_hz,
             mid_hz,
+            lo_hz_ext,
+            hi_hz_ext,
             bands_db: [-120.0; BAND_N],
+            bands_hi_db: [-120.0; BAND_HIRES_EXTRA],
+            sample_rate: 48_000,
             rms: 0.0,
             rms_l: 0.0,
             rms_r: 0.0,
@@ -362,6 +380,8 @@ impl FftAnalyzer {
             source_clip_events: 0,
             output_clip_events: 0,
             stereo: StereoFrame::default(),
+            live_loudness: LiveLoudnessMeter::new(48_000),
+            last_lufs_pos: 0,
         }
     }
 
@@ -374,14 +394,21 @@ impl FftAnalyzer {
         self.total_written = 0;
         self.last_scan_center = 0;
         self.last_event_scan_end = 0;
+        self.last_lufs_pos = 0;
         self.last_clip_pos = None;
         self.pending_output_clip = false;
         self.bands_db.fill(-120.0);
+        self.bands_hi_db.fill(-120.0);
         self.rms = 0.0;
         self.rms_l = 0.0;
         self.rms_r = 0.0;
         self.clipped = false;
         self.stereo = StereoFrame::default();
+    }
+
+    pub fn reset_loudness(&mut self) {
+        self.live_loudness.reset();
+        self.last_lufs_pos = 0;
     }
 
     pub fn reset_clip_counts(&mut self) {
@@ -453,9 +480,11 @@ impl FftAnalyzer {
             self.clipped = false;
             if full_fft {
                 self.bands_db.fill(-120.0);
+                self.bands_hi_db.fill(-120.0);
             }
             return;
         }
+        self.sample_rate = sample_rate;
 
         let mask = RING_SIZE - 1;
         let oldest = (self.total_written as i64 - RING_SIZE as i64).max(0);
@@ -530,6 +559,25 @@ impl FftAnalyzer {
             }
         }
         self.last_scan_center = center;
+
+        // Feed DAC-aligned stereo frames continuously into the live EBU R128 loudness & True Peak
+        // meter (always runs cheaply during playback so switching to `LUFS` shows live history).
+        self.live_loudness.set_sample_rate(sample_rate);
+        let lufs_start = if self.last_lufs_pos > 0
+            && center >= self.last_lufs_pos
+            && (center - self.last_lufs_pos) <= max_scan_back
+        {
+            self.last_lufs_pos.max(oldest)
+        } else {
+            // Initial frame after start/resume/seek: step back at most ~20 ms
+            (center - (sample_rate as i64 / 50).max(256)).max(oldest)
+        };
+        for idx in lufs_start..center {
+            let [vl, vr] = self.lr_ring[(idx as usize) & mask];
+            self.live_loudness.push_stereo(vl, vr);
+        }
+        self.last_lufs_pos = center;
+
         // Brief ~62 ms latch so 30/60 FPS UI snapshots never miss a transient over
         // while still turning off crisply right after the hit.
         let latch_samples = (sample_rate as i64 / 16).max(2048);
@@ -606,6 +654,21 @@ impl FftAnalyzer {
             };
 
             self.bands_db[i] = pow_to_db(p);
+        }
+
+        // Ultrasonic Hi-Res bands (24–48 kHz) populated strictly when FFT sample rate > 48 kHz
+        if sample_rate > 48_000 {
+            for j in 0..BAND_HIRES_EXTRA {
+                let p = t_hi.sample_band_pow(
+                    &self.pow_hi,
+                    self.lo_hz_ext[j],
+                    self.hi_hz_ext[j],
+                    sample_rate,
+                );
+                self.bands_hi_db[j] = pow_to_db(p);
+            }
+        } else {
+            self.bands_hi_db.fill(-120.0);
         }
     }
 

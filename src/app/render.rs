@@ -9,6 +9,7 @@ use gpui_kit::*;
 
 use crate::audio::NormSource;
 use crate::fonts::FONT_UI;
+use crate::i18n::Lang;
 use crate::spectrum::render_window_bg_bars;
 use crate::theme::{Palette, apply_gpui_palette, apply_gpui_theme};
 use crate::transition::{ThemeTransition, render_theme_transition_overlay};
@@ -36,6 +37,7 @@ impl LinvernoApp {
         self.theme_anim.is_some()
             || self.tab_anim.is_active()
             || self.view_anim.is_active()
+            || self.split_style_anim.is_active()
             || self.snap.applied_gen < self.engine.pending_gen()
             || self.snap.is_playing
             || self.snap.rms > 1e-6
@@ -261,10 +263,11 @@ impl LinvernoApp {
 
         let (tab_stepped, _) = self.tab_anim.step(dt);
         let (view_stepped, view_finished) = self.view_anim.step(dt);
+        let (style_stepped, _) = self.split_style_anim.step(dt);
         if view_finished {
             self.sync_stereo_active();
         }
-        let tab_anim_stepped = tab_stepped || view_stepped;
+        let tab_anim_stepped = tab_stepped || view_stepped || style_stepped;
 
         let should_paint = if self.fps_cap == 0 || wave_updated || anim_active || tab_anim_stepped {
             true
@@ -341,6 +344,11 @@ impl Render for LinvernoApp {
         };
 
         let spec_arc = Arc::new(self.spectrum.clone());
+        let lang = self.lang;
+        let is_settled = self.spectrum.settled
+            && (!self.analyzer_view.shows_stereo() || self.stereo.settled)
+            && !self.view_anim.is_active()
+            && !self.split_style_anim.is_active();
 
         div()
             .relative()
@@ -423,12 +431,14 @@ impl Render for LinvernoApp {
                                     .items_center()
                                     .gap(px(10.0))
                                     .child(match self.page {
-                                        Page::Analyzer => {
-                                            "SPACE PLAY  ·  ←/→ SEEK  ·  CTRL+←/→ TRACK  ·  M MUTE"
-                                        }
-                                        Page::Library => {
-                                            "↑/↓ SELECT  ·  ENTER PLAY  ·  DEL REMOVE  ·  CTRL+F SEARCH"
-                                        }
+                                        Page::Analyzer => lang.pick(
+                                            "SPACE PLAY  ·  ←/→ SEEK  ·  CTRL+←/→ TRACK  ·  M MUTE",
+                                            "SPACE 播放  ·  ←/→ 快进退  ·  CTRL+←/→ 切歌  ·  M 静音",
+                                        ),
+                                        Page::Library => lang.pick(
+                                            "↑/↓ SELECT  ·  ENTER PLAY  ·  DEL REMOVE  ·  CTRL+F SEARCH",
+                                            "↑/↓ 选择  ·  ENTER 播放  ·  DEL 移除  ·  CTRL+F 搜索",
+                                        ),
                                     })
                                     .child(
                                         Popover::new("shortcuts-pop")
@@ -497,45 +507,128 @@ impl Render for LinvernoApp {
                                                             .pb(px(4.0))
                                                             .border_b_1()
                                                             .border_color(pal.line.alpha(0.55))
-                                                            .font_family(crate::fonts::FONT_MONO)
-                                                            .text_size(px(10.0))
+                                                            .when(lang == Lang::En, |d| {
+                                                                d.font_family(
+                                                                    crate::fonts::FONT_MONO,
+                                                                )
+                                                            })
+                                                            .text_size(px(if lang == Lang::En {
+                                                                10.0
+                                                            } else {
+                                                                11.0
+                                                            }))
                                                             .font_weight(FontWeight::BOLD)
                                                             .text_color(pal.muted)
-                                                            .child("KEYBOARD SHORTCUTS"),
+                                                            .child(lang.pick(
+                                                                "KEYBOARD SHORTCUTS",
+                                                                "键盘快捷键",
+                                                            )),
                                                     )
-                                                    .child(row("SPACE", "Play / Pause"))
-                                                    .child(row("← / →", "Seek ±5 s"))
-                                                    .child(row("CTRL + ←/→", "Previous / Next track"))
-                                                    .child(row("↑ / ↓  (CTRL)", "Volume ±5%"))
-                                                    .child(row("M", "Mute / Unmute"))
-                                                    .child(row("1 / 2", "Analyzer / Library"))
-                                                    .child(row("CTRL + F", "Search Library"))
-                                                    .child(row("CTRL + L", "Locate Playing Track"))
-                                                    .child(row("CTRL + SHIFT + O", "New Library from Playlist"))
-                                                    .child(row("CTRL + S", "Export Library as Playlist"))
-                                                    .child(row("I", "Track Information"))
-                                                    .child(row("T", "Toggle Dark / Light"))
-                                                    .child(row("R", "Cycle Spectrum Range"))
-                                                    .child(row("V", "Cycle SPLIT / SPEC / LUFS"))
-                                                    .child(row("F", "Toggle SPLIT Bars / FFT"))
-                                                    .child(row("N", "Toggle Loudness Norm"))
+                                                    .child(row(
+                                                        "SPACE",
+                                                        lang.pick("Play / Pause", "播放 / 暂停"),
+                                                    ))
+                                                    .child(row(
+                                                        "← / →",
+                                                        lang.pick("Seek ±5 s", "快退 / 快进 5 秒"),
+                                                    ))
+                                                    .child(row(
+                                                        "CTRL + ←/→",
+                                                        lang.pick(
+                                                            "Previous / Next track",
+                                                            "上一曲 / 下一曲",
+                                                        ),
+                                                    ))
+                                                    .child(row(
+                                                        "↑ / ↓  (CTRL)",
+                                                        lang.pick("Volume ±5%", "音量 ±5%"),
+                                                    ))
+                                                    .child(row(
+                                                        "M",
+                                                        lang.pick(
+                                                            "Mute / Unmute",
+                                                            "静音 / 取消静音",
+                                                        ),
+                                                    ))
+                                                    .child(row(
+                                                        "1 / 2",
+                                                        lang.pick(
+                                                            "Analyzer / Library",
+                                                            "切换分析仪 / 曲库",
+                                                        ),
+                                                    ))
+                                                    .child(row(
+                                                        "CTRL + F",
+                                                        lang.pick("Search Library", "搜索曲库"),
+                                                    ))
+                                                    .child(row(
+                                                        "CTRL + L",
+                                                        lang.pick(
+                                                            "Locate Playing Track",
+                                                            "定位当前播放曲目",
+                                                        ),
+                                                    ))
+                                                    .child(row(
+                                                        "CTRL + SHIFT + O",
+                                                        lang.pick(
+                                                            "New Library from Playlist",
+                                                            "从播放列表新建曲库",
+                                                        ),
+                                                    ))
+                                                    .child(row(
+                                                        "CTRL + S",
+                                                        lang.pick(
+                                                            "Export Library as Playlist",
+                                                            "导出曲库为播放列表",
+                                                        ),
+                                                    ))
+                                                    .child(row(
+                                                        "I",
+                                                        lang.pick("Track Information", "曲目信息"),
+                                                    ))
+                                                    .child(row(
+                                                        "T",
+                                                        lang.pick(
+                                                            "Toggle Dark / Light",
+                                                            "切换深色 / 浅色主题",
+                                                        ),
+                                                    ))
+                                                    .child(row(
+                                                        "R",
+                                                        lang.pick(
+                                                            "Cycle Spectrum Range",
+                                                            "切换频谱量程",
+                                                        ),
+                                                    ))
+                                                    .child(row(
+                                                        "V",
+                                                        lang.pick(
+                                                            "Cycle SPLIT / SPEC / LUFS",
+                                                            "切换 SPLIT / SPEC / LUFS",
+                                                        ),
+                                                    ))
+                                                    .child(row(
+                                                        "F",
+                                                        lang.pick(
+                                                            "Toggle SPLIT Bars / FFT",
+                                                            "切换 SPLIT Bars / FFT",
+                                                        ),
+                                                    ))
+                                                    .child(row(
+                                                        "N",
+                                                        lang.pick(
+                                                            "Toggle Loudness Norm",
+                                                            "开关响度归一化",
+                                                        ),
+                                                    ))
                                             }),
                                     ),
                             )
-                            .child(if self.snap.is_playing {
-                                if self.fps_cap == 0 {
-                                    "ACTIVE · MAX FPS".to_string()
-                                } else {
-                                    format!("ACTIVE · {} FPS", self.fps_cap)
-                                }
-                            } else if self.spectrum.settled
-                                && (!self.analyzer_view.shows_stereo() || self.stereo.settled)
-                                && !self.view_anim.is_active()
-                            {
-                                "IDLE · 0 FPS".to_string()
-                            } else {
-                                "DECAYING".to_string()
-                            }),
+                            .child(lang.format_footer_status(
+                                self.snap.is_playing,
+                                self.fps_cap,
+                                is_settled,
+                            )),
                     ),
             )
             .when_some(

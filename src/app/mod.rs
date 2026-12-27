@@ -16,6 +16,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
 
 use crate::audio::{AudioEngine, AudioSnapshot, DsdMode};
+use crate::i18n::Lang;
 use crate::library::{SortMode, TrackEntry, collect_track_metas, track_key};
 use crate::loudness_view::LoudnessState;
 use crate::shuffle::ShuffleRng;
@@ -164,23 +165,33 @@ impl PlayOrder {
         }
     }
 
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Order => "Order",
-            Self::RepeatAll => "Repeat All",
-            Self::Shuffle => "Shuffle",
-            Self::AlbumOrder => "Alb Order",
-            Self::RepeatOne => "Repeat 1",
+    pub(crate) fn label_for(self, lang: Lang) -> &'static str {
+        match (lang, self) {
+            (Lang::En, Self::Order) => "Order",
+            (Lang::En, Self::RepeatAll) => "Repeat All",
+            (Lang::En, Self::Shuffle) => "Shuffle",
+            (Lang::En, Self::AlbumOrder) => "Alb Order",
+            (Lang::En, Self::RepeatOne) => "Repeat 1",
+            (Lang::Zh, Self::Order) => "顺序",
+            (Lang::Zh, Self::RepeatAll) => "列表循环",
+            (Lang::Zh, Self::Shuffle) => "随机",
+            (Lang::Zh, Self::AlbumOrder) => "专辑顺序",
+            (Lang::Zh, Self::RepeatOne) => "单曲循环",
         }
     }
 
-    pub(crate) fn menu_title(self) -> &'static str {
-        match self {
-            Self::Order => "Order",
-            Self::RepeatAll => "Repeat All",
-            Self::Shuffle => "Shuffle",
-            Self::AlbumOrder => "Album Order",
-            Self::RepeatOne => "Repeat One",
+    pub(crate) fn menu_title_for(self, lang: Lang) -> &'static str {
+        match (lang, self) {
+            (Lang::En, Self::Order) => "Order",
+            (Lang::En, Self::RepeatAll) => "Repeat All",
+            (Lang::En, Self::Shuffle) => "Shuffle",
+            (Lang::En, Self::AlbumOrder) => "Album Order",
+            (Lang::En, Self::RepeatOne) => "Repeat One",
+            (Lang::Zh, Self::Order) => "顺序播放",
+            (Lang::Zh, Self::RepeatAll) => "列表循环",
+            (Lang::Zh, Self::Shuffle) => "随机播放",
+            (Lang::Zh, Self::AlbumOrder) => "专辑顺序",
+            (Lang::Zh, Self::RepeatOne) => "单曲循环",
         }
     }
 }
@@ -196,6 +207,7 @@ pub(crate) struct LinvernoApp {
 
     // Preferences
     pub(crate) dark: bool,
+    pub(crate) lang: Lang,
     pub(crate) page: Page,
     pub(crate) analyzer_view: AnalyzerViewMode,
     pub(crate) split_style: SplitSpectrumStyle,
@@ -266,8 +278,9 @@ pub(crate) struct LinvernoApp {
     pub(crate) loudness: LoudnessState,
     pub(crate) wave_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     theme_anim: Option<ThemeTransition>,
-    pub(crate) tab_anim: SlideAnim,  // 0.0 = Analyzer, 1.0 = Library
-    pub(crate) view_anim: SlideAnim, // 0.0 = SPLIT, 1.0 = SPEC, 2.0 = LUFS
+    pub(crate) tab_anim: SlideAnim,         // 0.0 = Analyzer, 1.0 = Library
+    pub(crate) view_anim: SlideAnim,        // 0.0 = SPLIT, 1.0 = SPEC, 2.0 = LUFS
+    pub(crate) split_style_anim: SlideAnim, // 0.0 = BARS, 1.0 = FFT
     raf_running: bool,
     last_frame: Instant,
     pub(crate) fps_budget_ms: f32,
@@ -301,6 +314,7 @@ impl LinvernoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let lang = Lang::from_str(&settings.language);
         let dsd_mode = DsdMode::from_str(&settings.dsd_mode);
         let analyzer_view = AnalyzerViewMode::from_str(&settings.analyzer_view);
         let split_style = SplitSpectrumStyle::from_str(&settings.split_spectrum_style);
@@ -325,7 +339,8 @@ impl LinvernoApp {
                 .default_value(settings.volume_pct)
         });
 
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search tracks..."));
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(lang.search_placeholder()));
 
         let sub_vol = cx.subscribe(&vol_slider, |this, _, event: &SliderEvent, cx| {
             if let SliderEvent::Change(val) = event {
@@ -443,6 +458,7 @@ impl LinvernoApp {
 
         let now = Instant::now();
         let initial_view_pos = analyzer_view.slide_pos();
+        let initial_style_pos = split_style.slide_pos();
         let spectrum_state = SpectrumState::new(settings.db_floor);
         let mut app = Self {
             focus_handle: cx.focus_handle(),
@@ -453,6 +469,7 @@ impl LinvernoApp {
             last_gapless_gen: 0,
             preloaded_for_seq: None,
             dark: settings.dark,
+            lang,
             page: Page::Analyzer,
             analyzer_view,
             split_style,
@@ -515,6 +532,7 @@ impl LinvernoApp {
             theme_anim: None,
             tab_anim: SlideAnim::new(0.0, 0.24),
             view_anim: SlideAnim::with_max(initial_view_pos, 0.22, 2.0),
+            split_style_anim: SlideAnim::new(initial_style_pos, 0.22),
             raf_running: false,
             last_frame: now,
             fps_budget_ms: 0.0,
@@ -833,8 +851,21 @@ impl LinvernoApp {
             return;
         }
         self.split_style = style;
+        self.split_style_anim.animate_to(style.slide_pos());
         self.persist_settings();
         self.ensure_raf(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_lang(&mut self, lang: Lang, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lang == lang {
+            return;
+        }
+        self.lang = lang;
+        self.status_hint = None;
+        self.search_input
+            .update(cx, |s, cx| s.set_placeholder(lang.search_placeholder(), window, cx));
+        self.persist_settings();
         cx.notify();
     }
 
@@ -842,6 +873,7 @@ impl LinvernoApp {
         let last_track_key = self.current_track().map(|t| t.path_key.clone());
         AppSettings {
             dark: self.dark,
+            language: self.lang.as_str().to_string(),
             volume_pct: self.volume_pct,
             db_floor: self.spectrum.db_floor,
             analyzer_view: self.analyzer_view.as_str().to_string(),
@@ -905,8 +937,10 @@ mod tests {
         assert_eq!(PlayOrder::from_idx(4), PlayOrder::RepeatAll);
         for &mode in &PlayOrder::ALL {
             assert_eq!(PlayOrder::from_idx(mode.to_idx()), mode);
-            assert!(!mode.label().is_empty());
-            assert!(!mode.menu_title().is_empty());
+            for &lang in &crate::i18n::Lang::ALL {
+                assert!(!mode.label_for(lang).is_empty());
+                assert!(!mode.menu_title_for(lang).is_empty());
+            }
         }
     }
 

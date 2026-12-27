@@ -11,6 +11,7 @@ use gpui_kit::*;
 
 use crate::audio::{DsdMode, NormSource, format_gain_db};
 use crate::fonts::{FONT_BRAND, FONT_MONO};
+use crate::i18n::Lang;
 use crate::library::PlaylistExportScope;
 use crate::spectrum::{ClipLevel, SplitSpectrumStyle};
 use crate::stereo::AnalyzerViewMode;
@@ -227,6 +228,7 @@ fn render_volume_slider(
     vol_slider: &Entity<SliderState>,
     pal: Palette,
     disabled: bool,
+    a11y_label: &'static str,
     cx: &App,
 ) -> impl IntoElement {
     let pct = vol_slider.read(cx).percentage().end.clamp(0.0, 1.0);
@@ -286,7 +288,7 @@ fn render_volume_slider(
     BaseSlider::new(vol_slider)
         .horizontal()
         .disabled(disabled)
-        .accessibility_label("Output Gain")
+        .accessibility_label(a11y_label)
         .w_full()
         .child(
             SliderTrack::new(vol_slider)
@@ -354,9 +356,9 @@ const SETTINGS_L1_ROW_H: f32 = 30.0;
 const SETTINGS_L2_ROW_H: f32 = 28.0;
 const SETTINGS_SEP_H: f32 = 9.0; // 1px divider + 4px top/bottom margin
 const SETTINGS_L1_H: f32 =
-    SETTINGS_CHROME_H + 9.0 * SETTINGS_L1_ROW_H + 2.0 * SETTINGS_SEP_H; // 300.0 px
+    SETTINGS_CHROME_H + 10.0 * SETTINGS_L1_ROW_H + 2.0 * SETTINGS_SEP_H; // 330.0 px
 
-const SETTINGS_ROW_Y: [f32; 9] = [
+const SETTINGS_ROW_Y: [f32; 10] = [
     0.0,   // 0: Output Device
     30.0,  // 1: WASAPI Mode
     60.0,  // 2: DSD Output
@@ -366,6 +368,7 @@ const SETTINGS_ROW_Y: [f32; 9] = [
     189.0, // 6: Loudness Norm
     219.0, // 7: A/V Sync Offset
     258.0, // 8: Library & Playlists (after separator 2)
+    288.0, // 9: Language
 ];
 
 #[inline]
@@ -392,6 +395,7 @@ impl LinvernoApp {
         let e_menu_close = e_menu.clone();
         let is_max = window.is_maximized();
         let d_menu = pal_darkness(pal);
+        let lang = self.lang;
 
         // Clamped two-pane Settings popover: all Level-2 flyouts stay strictly within Level-1's
         // vertical bounds (bottom-flushed when near the bottom, never overhanging below Level-1),
@@ -415,10 +419,11 @@ impl LinvernoApp {
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::SlidersHorizontal))
-                    .label("Settings"),
+                    .label(lang.settings()),
             )
             .content(move |_, _, pop_cx| {
                 let (
+                    live_lang,
                     live_devices,
                     selected_dev_id,
                     fps_cap,
@@ -436,18 +441,20 @@ impl LinvernoApp {
                     active_sub,
                 ) = {
                     let s = e_menu.read(pop_cx);
+                    let l = s.lang;
                     let norm_val = if !s.norm_on {
-                        "OFF".to_string()
+                        l.pick("OFF", "关闭").to_string()
                     } else if s.snap.norm_source.has_gain() {
                         format_gain_db(s.snap.norm_gain_db)
                     } else if s.snap.norm_source == NormSource::Scanning {
-                        "SCAN…".to_string()
+                        l.pick("SCAN…", "扫描中…").to_string()
                     } else if s.snap.norm_source == NormSource::BitstreamNa {
-                        "N/A".to_string()
+                        l.pick("N/A", "不适用").to_string()
                     } else {
                         format!("{} LUFS", s.norm_target_lufs as i32)
                     };
                     (
+                        l,
                         s.engine.devices(),
                         s.selected_device_id.clone(),
                         s.fps_cap,
@@ -475,7 +482,7 @@ impl LinvernoApp {
                     .as_deref()
                     .and_then(|id| live_devices.iter().find(|d| d.id == id))
                     .map(|d| d.name.as_str())
-                    .unwrap_or("Default");
+                    .unwrap_or(live_lang.pick("Default", "默认"));
                 let cur_dev_short = if cur_dev_label.chars().count() > 15 {
                     let s: String = cur_dev_label.chars().take(14).collect();
                     format!("{s}…")
@@ -500,24 +507,60 @@ impl LinvernoApp {
                         .bg(pal.line.alpha(0.65))
                 };
 
-                let categories: [(usize, &'static str, Option<String>); 9] = [
-                    (0, "Output Device", Some(cur_dev_short)),
+                let categories: [(usize, &'static str, Option<String>); 10] = [
+                    (
+                        0,
+                        live_lang.pick("Output Device", "输出设备"),
+                        Some(cur_dev_short),
+                    ),
                     (
                         1,
-                        "WASAPI Mode",
-                        Some(if exclusive { "Exclusive" } else { "Shared" }.to_string()),
+                        live_lang.pick("WASAPI Mode", "WASAPI 模式"),
+                        Some(
+                            if exclusive {
+                                live_lang.pick("Exclusive", "独占")
+                            } else {
+                                live_lang.pick("Shared", "共享")
+                            }
+                            .to_string(),
+                        ),
                     ),
-                    (2, "DSD Output", Some(dsd_mode.as_str().to_string())),
+                    (
+                        2,
+                        live_lang.pick("DSD Output", "DSD 输出"),
+                        Some(dsd_mode.as_str().to_string()),
+                    ),
                     (
                         3,
-                        "Analyzer View",
+                        live_lang.pick("Analyzer View", "分析仪视图"),
                         Some(analyzer_view.short_label().to_string()),
                     ),
-                    (4, "Spectrum Range", Some(format!("{} dB", db_floor as i32))),
-                    (5, "Refresh Rate", Some(fps_summary)),
-                    (6, "Loudness Norm", Some(norm_menu_val)),
-                    (7, "A/V Sync Offset", Some(av_sync_summary)),
-                    (8, "Library & Playlists", None),
+                    (
+                        4,
+                        live_lang.pick("Spectrum Range", "频谱量程"),
+                        Some(format!("{} dB", db_floor as i32)),
+                    ),
+                    (
+                        5,
+                        live_lang.pick("Refresh Rate", "刷新率"),
+                        Some(fps_summary),
+                    ),
+                    (
+                        6,
+                        live_lang.pick("Loudness Norm", "响度归一化"),
+                        Some(norm_menu_val),
+                    ),
+                    (
+                        7,
+                        live_lang.pick("A/V Sync Offset", "音画同步偏移"),
+                        Some(av_sync_summary),
+                    ),
+                    (8, live_lang.pick("Library & Playlists", "曲库与播放列表"), None),
+                    (
+                        9,
+                        live_lang.pick("Language", "语言"),
+                        Some(live_lang.native_name().to_string()),
+                    ),
                 ];
 
                 let mut l1 = v_flex()
@@ -696,7 +739,7 @@ impl LinvernoApp {
                             b = b.child(
                                 sub_row(
                                     ("set-dev", 0),
-                                    "System Default".to_string(),
+                                    live_lang.pick("System Default", "系统默认").to_string(),
                                     None,
                                     selected_dev_id.is_none(),
                                     true,
@@ -741,7 +784,7 @@ impl LinvernoApp {
                             b = b.child(sep_line()).child(
                                 sub_row(
                                     ("set-dev-ref", 0),
-                                    "Refresh Devices".to_string(),
+                                    live_lang.pick("Refresh Devices", "刷新设备列表").to_string(),
                                     None,
                                     false,
                                     true,
@@ -764,7 +807,9 @@ impl LinvernoApp {
                                 .child(
                                     sub_row(
                                         ("set-wasapi", 0),
-                                        "Shared".to_string(),
+                                        live_lang
+                                            .pick("Shared", "共享模式 (Shared)")
+                                            .to_string(),
                                         None,
                                         !exclusive,
                                         true,
@@ -783,7 +828,9 @@ impl LinvernoApp {
                                 .child(
                                     sub_row(
                                         ("set-wasapi", 1),
-                                        "Exclusive".to_string(),
+                                        live_lang
+                                            .pick("Exclusive", "独占模式 (Exclusive)")
+                                            .to_string(),
                                         None,
                                         exclusive,
                                         true,
@@ -799,7 +846,12 @@ impl LinvernoApp {
                                         state.dismiss(win, cx);
                                     })),
                                 );
-                            (2, 0, 148.0_f32, b)
+                            (
+                                2,
+                                0,
+                                if live_lang == Lang::Zh { 188.0_f32 } else { 148.0_f32 },
+                                b,
+                            )
                         }
                         2 => {
                             let mut b = v_flex().w_full();
@@ -841,7 +893,7 @@ impl LinvernoApp {
                                 b = b.child(
                                     sub_row(
                                         ("set-view", i),
-                                        mode.label().to_string(),
+                                        mode.label_for(live_lang).to_string(),
                                         None,
                                         analyzer_view == mode,
                                         true,
@@ -857,8 +909,14 @@ impl LinvernoApp {
                             }
                             b = b.child(sep_line());
                             for (j, (lbl, style)) in [
-                                ("SPLIT: 155 Bars", SplitSpectrumStyle::Bars),
-                                ("SPLIT: Hi-Res FFT", SplitSpectrumStyle::Fft),
+                                (
+                                    live_lang.pick("SPLIT: 155 Bars", "SPLIT：155 段柱状 (BARS)"),
+                                    SplitSpectrumStyle::Bars,
+                                ),
+                                (
+                                    live_lang.pick("SPLIT: Hi-Res FFT", "SPLIT：高精度 FFT 曲线"),
+                                    SplitSpectrumStyle::Fft,
+                                ),
                             ]
                             .into_iter()
                             .enumerate()
@@ -884,7 +942,7 @@ impl LinvernoApp {
                                     })),
                                 );
                             }
-                            (AnalyzerViewMode::ALL.len() + 2, 1, 224.0_f32, b)
+                            (AnalyzerViewMode::ALL.len() + 2, 1, 232.0_f32, b)
                         }
                         4 => {
                             let mut b = v_flex().w_full();
@@ -965,7 +1023,7 @@ impl LinvernoApp {
                                 .child(
                                     sub_row(
                                         ("set-rg", 0),
-                                        "OFF".to_string(),
+                                        live_lang.pick("OFF", "关闭").to_string(),
                                         None,
                                         !norm_on,
                                         true,
@@ -1017,7 +1075,9 @@ impl LinvernoApp {
                                 .child(
                                     sub_row(
                                         ("set-rg", 4),
-                                        "Track Gain".to_string(),
+                                        live_lang
+                                            .pick("Track Gain", "单曲增益 (Track)")
+                                            .to_string(),
                                         None,
                                         !norm_album_mode,
                                         true,
@@ -1040,7 +1100,9 @@ impl LinvernoApp {
                                 .child(
                                     sub_row(
                                         ("set-rg", 5),
-                                        "Album Gain".to_string(),
+                                        live_lang
+                                            .pick("Album Gain", "专辑增益 (Album)")
+                                            .to_string(),
                                         None,
                                         norm_album_mode,
                                         true,
@@ -1060,7 +1122,12 @@ impl LinvernoApp {
                                         state.dismiss(win, cx);
                                     })),
                                 );
-                            (6, 2, 152.0_f32, b)
+                            (
+                                6,
+                                2,
+                                if live_lang == Lang::Zh { 174.0_f32 } else { 152.0_f32 },
+                                b,
+                            )
                         }
                         7 => {
                             let mut b = v_flex().w_full();
@@ -1100,7 +1167,7 @@ impl LinvernoApp {
                             }
                             (7, 0, 128.0_f32, b)
                         }
-                        _ => {
+                        8 => {
                             let ef = e_menu.clone();
                             let ed = e_menu.clone();
                             let el = e_menu.clone();
@@ -1108,7 +1175,12 @@ impl LinvernoApp {
                             let ex = e_menu.clone();
                             let export_row = sub_row(
                                 ("set-lib", 4),
-                                "Export Library as Playlist…".to_string(),
+                                live_lang
+                                    .pick(
+                                        "Export Library as Playlist…",
+                                        "导出曲库为播放列表…",
+                                    )
+                                    .to_string(),
                                 Some("Ctrl+S"),
                                 false,
                                 has_tracks,
@@ -1134,7 +1206,12 @@ impl LinvernoApp {
                                 .child(
                                     sub_row(
                                         ("set-lib", 0),
-                                        "Add Files / Playlist / CUE…".to_string(),
+                                        live_lang
+                                            .pick(
+                                                "Add Files / Playlist / CUE…",
+                                                "添加文件 / 播放列表 / CUE…",
+                                            )
+                                            .to_string(),
                                         None,
                                         false,
                                         true,
@@ -1150,7 +1227,7 @@ impl LinvernoApp {
                                 .child(
                                     sub_row(
                                         ("set-lib", 1),
-                                        "Add Folder…".to_string(),
+                                        live_lang.pick("Add Folder…", "添加文件夹…").to_string(),
                                         None,
                                         false,
                                         true,
@@ -1167,7 +1244,12 @@ impl LinvernoApp {
                                 .child(
                                     sub_row(
                                         ("set-lib", 2),
-                                        "New Library from Playlist…".to_string(),
+                                        live_lang
+                                            .pick(
+                                                "New Library from Playlist…",
+                                                "从播放列表新建曲库…",
+                                            )
+                                            .to_string(),
                                         Some("Ctrl+Shift+O"),
                                         false,
                                         true,
@@ -1183,7 +1265,12 @@ impl LinvernoApp {
                                 .child(
                                     sub_row(
                                         ("set-lib", 3),
-                                        "Import Playlist (Append)…".to_string(),
+                                        live_lang
+                                            .pick(
+                                                "Import Playlist (Append)…",
+                                                "导入播放列表（追加）…",
+                                            )
+                                            .to_string(),
                                         None,
                                         false,
                                         true,
@@ -1198,6 +1285,29 @@ impl LinvernoApp {
                                 )
                                 .child(export_row);
                             (5, 1, 296.0_f32, b)
+                        }
+                        _ => {
+                            let mut b = v_flex().w_full();
+                            for (i, &opt_lang) in Lang::ALL.iter().enumerate() {
+                                let el = e_menu.clone();
+                                b = b.child(
+                                    sub_row(
+                                        ("set-lang", i),
+                                        opt_lang.native_name().to_string(),
+                                        None,
+                                        live_lang == opt_lang,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        el.update(cx, |t, cx| {
+                                            t.settings_submenu = None;
+                                            t.set_lang(opt_lang, win, cx);
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
+                                );
+                            }
+                            (Lang::ALL.len(), 0, 144.0_f32, b)
                         }
                     };
 
@@ -1299,7 +1409,7 @@ impl LinvernoApp {
                         } else {
                             IconName::Sun
                         }))
-                        .label(if self.dark { "Dark" } else { "Light" })
+                        .label(lang.theme_label(self.dark))
                         .on_click(cx.listener(|this, ev: &ClickEvent, win, cx| {
                             this.toggle_theme(Some(ev.position()), win, cx);
                         })),
@@ -1335,6 +1445,7 @@ impl LinvernoApp {
     }
 
     pub(crate) fn render_header(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang;
         let is_bit_perfect = self.snap.is_bit_perfect;
         let vol_text = if is_bit_perfect {
             "DIRECT".to_string()
@@ -1394,7 +1505,12 @@ impl LinvernoApp {
                                 h_flex()
                                     .justify_between()
                                     .items_center()
-                                    .child(div().text_xs().text_color(pal.muted).child("OUTPUT GAIN"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.muted)
+                                            .child(lang.output_gain()),
+                                    )
                                     .child(
                                         div()
                                             .font_family(FONT_MONO)
@@ -1408,13 +1524,19 @@ impl LinvernoApp {
                                             .child(live_vol_text),
                                     ),
                             )
-                            .child(render_volume_slider(&vol_slider, pal, is_bit_perfect, pop_cx))
+                            .child(render_volume_slider(
+                                &vol_slider,
+                                pal,
+                                is_bit_perfect,
+                                lang.output_gain(),
+                                pop_cx,
+                            ))
                             .when(is_bit_perfect, |this| {
                                 this.child(
                                     div()
                                         .text_xs()
                                         .text_color(pal.amber)
-                                        .child("DSD Bit-Perfect · Use DAC volume"),
+                                        .child(lang.dsd_bit_perfect_dac_hint()),
                                 )
                             })
                     }),
@@ -1434,13 +1556,13 @@ impl LinvernoApp {
             },
             self.tab_anim.pos(),
             pal,
-            ("tab-analyzer", "ANALYZER", move |win, app| {
+            ("tab-analyzer", lang.tab_analyzer(), move |win, app| {
                 e_tab_a.update(app, |this, cx| {
                     win.focus(&this.focus_handle, cx);
                     this.switch_page(Page::Analyzer, win, cx);
                 });
             }),
-            ("tab-library", "LIBRARY", move |win, app| {
+            ("tab-library", lang.tab_library(), move |win, app| {
                 e_tab_l.update(app, |this, cx| {
                     win.focus(&this.focus_handle, cx);
                     this.switch_page(Page::Library, win, cx);
@@ -1547,7 +1669,7 @@ mod tests {
 
     #[test]
     fn settings_submenus_never_exceed_level1_bottom_and_stay_horizontally_reachable() {
-        // (category_idx, rows, separators) for all 9 Settings submenus (plus many-device case)
+        // (category_idx, rows, separators) for all 10 Settings submenus (plus many-device case)
         let specs: &[(usize, usize, usize)] = &[
             (0, 2, 1),  // Output Device (0 extra devices)
             (0, 6, 1),  // Output Device (4 devices)
@@ -1560,6 +1682,7 @@ mod tests {
             (6, 6, 2),  // Loudness Norm
             (7, 7, 0),  // A/V Sync Offset
             (8, 5, 1),  // Library & Playlists
+            (9, 2, 0),  // Language (English / 简体中文)
         ];
         for &(idx, rows, seps) in specs {
             let row_y = SETTINGS_ROW_Y[idx];

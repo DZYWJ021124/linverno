@@ -5,7 +5,8 @@ use gpui_kit::*;
 use crate::audio::loudness::{
     LUFS_HISTORY_LEN, LUFS_POINT_SECS, LiveLoudnessSnapshot, LoudnessPoint,
 };
-use crate::fonts::FONT_MONO;
+use crate::fonts::mono_canvas_font;
+use crate::i18n::Lang;
 use crate::spectrum::{compute_monotone_tangents_into, trace_exact_curve_with_tangents};
 use crate::stereo::high_band_color;
 use crate::theme::{Palette, lerp_color};
@@ -139,6 +140,7 @@ pub fn render_loudness_canvas(
     target_lufs: f32,
     has_content: bool,
     hover_pos: Option<Point<Pixels>>,
+    lang: Lang,
     pal: Palette,
 ) -> impl IntoElement {
     canvas(
@@ -157,10 +159,8 @@ pub fn render_loudness_canvas(
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
 
-            let mut font = window.text_style().font();
-            font.family = FONT_MONO.into();
-            let mut font_bold = font.clone();
-            font_bold.weight = FontWeight::BOLD;
+            let font = mono_canvas_font(window, FontWeight::NORMAL);
+            let font_bold = mono_canvas_font(window, FontWeight::BOLD);
 
             let side_by_side = w >= 540.0;
             let side_w = if side_by_side {
@@ -232,7 +232,7 @@ pub fn render_loudness_canvas(
                 (0.0_f32, "-36s", TextAlignH::Left),
                 (1.0 / 3.0, "-24s", TextAlignH::Center),
                 (2.0 / 3.0, "-12s", TextAlignH::Center),
-                (1.0_f32, "NOW", TextAlignH::Right),
+                (1.0_f32, lang.pick("NOW", "当前"), TextAlignH::Right),
             ] {
                 let gx = ((gx0 + u * gw) * scale).round() / scale;
                 window.paint_quad(fill(
@@ -267,7 +267,7 @@ pub fn render_loudness_canvas(
                 &font_bold,
                 9.5,
                 pal.amber.alpha(lerp_f32(0.90, 0.88, d)),
-                format!("TARGET {:.0} LUFS", target_clamped),
+                format!("{} {:.0} LUFS", lang.pick("TARGET", "目标"), target_clamped),
                 gx0 + 5.0,
                 (y_ref - 13.0).max(gy0 + 2.0),
                 TextAlignH::Left,
@@ -504,9 +504,9 @@ pub fn render_loudness_canvas(
                 }
             } else {
                 let msg = if has_content {
-                    "MEASURING EBU R128 LOUDNESS & DYNAMICS…"
+                    lang.measuring_r128_watermark()
                 } else {
-                    "AWAITING SIGNAL  ·  DROP AUDIO FILES OR OPEN LIBRARY"
+                    lang.awaiting_signal_watermark()
                 };
                 draw_mono(
                     window,
@@ -573,7 +573,17 @@ pub fn render_loudness_canvas(
                 let mut cy = oy + ((h - total_h) * 0.5).max(12.0);
 
                 // Block 1: SHORT-TERM (3s)
-                draw_mono(window, cx, &font_bold, 9.5, pal.muted, "SHORT-TERM (3s)", sx, cy, TextAlignH::Left);
+                draw_mono(
+                    window,
+                    cx,
+                    &font_bold,
+                    9.5,
+                    pal.muted,
+                    lang.pick("SHORT-TERM (3s)", "短期响度 (3s)"),
+                    sx,
+                    cy,
+                    TextAlignH::Left,
+                );
                 draw_mono(
                     window,
                     cx,
@@ -600,7 +610,17 @@ pub fn render_loudness_canvas(
                 cy += 36.0;
 
                 // Block 2: MOMENTARY (400ms)
-                draw_mono(window, cx, &font_bold, 9.5, pal.muted, "MOMENTARY (400ms)", sx, cy, TextAlignH::Left);
+                draw_mono(
+                    window,
+                    cx,
+                    &font_bold,
+                    9.5,
+                    pal.muted,
+                    lang.pick("MOMENTARY (400ms)", "瞬时响度 (400ms)"),
+                    sx,
+                    cy,
+                    TextAlignH::Left,
+                );
                 draw_mono(
                     window,
                     cx,
@@ -635,8 +655,28 @@ pub fn render_loudness_canvas(
 
                 // Block 3: INTEGRATED + LRA 2-column readout
                 let half_w = sw * 0.5;
-                draw_mono(window, cx, &font_bold, 9.0, pal.muted, "INTEGRATED", sx, cy, TextAlignH::Left);
-                draw_mono(window, cx, &font_bold, 9.0, pal.muted, "LRA RANGE", sx + half_w + 4.0, cy, TextAlignH::Left);
+                draw_mono(
+                    window,
+                    cx,
+                    &font_bold,
+                    9.0,
+                    pal.muted,
+                    lang.pick("INTEGRATED", "综合响度"),
+                    sx,
+                    cy,
+                    TextAlignH::Left,
+                );
+                draw_mono(
+                    window,
+                    cx,
+                    &font_bold,
+                    9.0,
+                    pal.muted,
+                    lang.pick("LRA RANGE", "响度范围 LRA"),
+                    sx + half_w + 4.0,
+                    cy,
+                    TextAlignH::Left,
+                );
                 draw_mono(
                     window,
                     cx,
@@ -672,11 +712,21 @@ pub fn render_loudness_canvas(
                 let psr_tag = if !active {
                     "—".to_string()
                 } else if snap.psr_lu < 7.0 {
-                    format!("{:.1} LU DENSE", snap.psr_lu)
+                    format!("{:.1} LU {}", snap.psr_lu, lang.pick("DENSE", "偏紧"))
                 } else {
                     format!("{:.1} LU", snap.psr_lu)
                 };
-                draw_mono(window, cx, &font_bold, 9.5, pal.muted, "DYNAMICS (PSR)", sx, cy, TextAlignH::Left);
+                draw_mono(
+                    window,
+                    cx,
+                    &font_bold,
+                    9.5,
+                    pal.muted,
+                    lang.pick("DYNAMICS (PSR)", "动态余量 (PSR)"),
+                    sx,
+                    cy,
+                    TextAlignH::Left,
+                );
                 draw_mono(window, cx, &font_bold, 10.5, psr_col, psr_tag, sx + sw, cy - 0.5, TextAlignH::Right);
                 paint_3d_unipolar_meter(
                     window,
@@ -693,7 +743,17 @@ pub fn render_loudness_canvas(
                 cy += 34.0;
 
                 // Block 5: TRUE PEAK (MAX + live)
-                draw_mono(window, cx, &font_bold, 9.5, pal.muted, "TRUE PEAK MAX", sx, cy, TextAlignH::Left);
+                draw_mono(
+                    window,
+                    cx,
+                    &font_bold,
+                    9.5,
+                    pal.muted,
+                    lang.pick("TRUE PEAK MAX", "真峰值 MAX"),
+                    sx,
+                    cy,
+                    TextAlignH::Left,
+                );
                 draw_mono(
                     window,
                     cx,
@@ -712,7 +772,11 @@ pub fn render_loudness_canvas(
                         &font,
                         9.0,
                         pal.muted,
-                        format!("CURRENT  {:+.1} dBTP", snap.cur_tp_dbtp),
+                        format!(
+                            "{}  {:+.1} dBTP",
+                            lang.pick("CURRENT", "当前"),
+                            snap.cur_tp_dbtp
+                        ),
                         sx + sw,
                         cy + 15.0,
                         TextAlignH::Right,
@@ -731,7 +795,17 @@ pub fn render_loudness_canvas(
                 let c1 = c0 + col_w + col_gap;
                 let ty = div_y + 12.0;
 
-                draw_mono(window, cx, &font_bold, 9.0, pal.muted, "SHORT-TERM", c0, ty, TextAlignH::Left);
+                draw_mono(
+                    window,
+                    cx,
+                    &font_bold,
+                    9.0,
+                    pal.muted,
+                    lang.pick("SHORT-TERM", "短期响度"),
+                    c0,
+                    ty,
+                    TextAlignH::Left,
+                );
                 draw_mono(
                     window, cx, &font_bold, 10.0, st_col,
                     if active { format!("{:.1} LUFS", snap.st_lufs) } else { "—".into() },
@@ -739,7 +813,17 @@ pub fn render_loudness_canvas(
                 );
                 paint_3d_unipolar_meter(window, pal, d, c0, ty + 14.0, col_w, 8.5, pct_lufs(snap.st_lufs), pal.accent_dim, st_col);
 
-                draw_mono(window, cx, &font_bold, 9.0, pal.muted, "DYNAMICS (PSR)", c1, ty, TextAlignH::Left);
+                draw_mono(
+                    window,
+                    cx,
+                    &font_bold,
+                    9.0,
+                    pal.muted,
+                    lang.pick("DYNAMICS (PSR)", "动态余量 (PSR)"),
+                    c1,
+                    ty,
+                    TextAlignH::Left,
+                );
                 draw_mono(
                     window, cx, &font_bold, 10.0, psr_col,
                     if active { format!("{:.1} LU", snap.psr_lu) } else { "—".into() },

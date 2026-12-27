@@ -12,6 +12,7 @@ use gpui_kit::*;
 
 use crate::audio::{NormSource, SignalPathInfo, format_gain_db};
 use crate::fonts::{FONT_MONO, FONT_TITLE, title_font_fallbacks};
+use crate::i18n::Lang;
 use crate::library::fmt_time;
 use crate::loudness_view::render_loudness_canvas;
 use crate::spectrogram::render_fused_spec_canvas;
@@ -185,11 +186,12 @@ impl LinvernoApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.lang;
         let cur = self.current_track();
         let has_track = cur.is_some();
         let title = cur
             .map(|t| t.meta.title.clone())
-            .unwrap_or_else(|| "— NO DISC —".to_string());
+            .unwrap_or_else(|| lang.no_disc().to_string());
         let subtitle = cur
             .map(|t| {
                 let mut parts = Vec::new();
@@ -204,7 +206,7 @@ impl LinvernoApp {
                 }
                 parts.join("  ·  ")
             })
-            .unwrap_or_else(|| "L'inverno  ·  DROP AUDIO FILES OR CLICK ADD FILES".to_string());
+            .unwrap_or_else(|| lang.drop_or_add_subtitle().to_string());
 
         let dur = self.effective_duration_secs();
         let pos = if self.wave_scrubbing {
@@ -274,6 +276,7 @@ impl LinvernoApp {
             .trigger(signal_path_trigger)
             .content(move |_, _, pop_cx| {
                 let (
+                    sp_lang,
                     sp_info,
                     sp_src_codec,
                     sp_norm_text,
@@ -283,16 +286,22 @@ impl LinvernoApp {
                     sp_err_fallback,
                 ) = {
                     let app = e_sp.read(pop_cx);
+                    let l = app.lang;
                     let src_codec = app
                         .current_track()
                         .map(|t| t.spec.clone())
-                        .unwrap_or_else(|| "No active source".to_string());
+                        .unwrap_or_else(|| l.pick("No active source", "无活动音频源").to_string());
                     let norm_txt = if !app.norm_on {
-                        "Off".to_string()
+                        l.pick("Off", "关闭").to_string()
                     } else if app.snap.is_bit_perfect {
-                        "Bypass (DSD Bitstream)".to_string()
+                        l.pick("Bypass (DSD Bitstream)", "旁路 (DSD Bitstream)")
+                            .to_string()
                     } else if app.snap.norm_source.has_gain() {
-                        let mode_lbl = if app.norm_album_mode { "Album" } else { "Track" };
+                        let mode_lbl = if app.norm_album_mode {
+                            l.pick("Album", "专辑")
+                        } else {
+                            l.pick("Track", "单曲")
+                        };
                         format!(
                             "{} ({} · {} · {} LUFS)",
                             format_gain_db(app.snap.norm_gain_db),
@@ -301,16 +310,21 @@ impl LinvernoApp {
                             app.norm_target_lufs as i32
                         )
                     } else if app.snap.norm_source == NormSource::Scanning {
-                        "Scanning EBU R128…".to_string()
+                        l.pick("Scanning EBU R128…", "正在扫描 EBU R128…").to_string()
                     } else {
-                        format!("On ({} LUFS)", app.norm_target_lufs as i32)
+                        format!(
+                            "{} ({} LUFS)",
+                            l.pick("On", "开启"),
+                            app.norm_target_lufs as i32
+                        )
                     };
                     let vol_txt = if app.snap.is_bit_perfect {
-                        "Direct (Hardware DAC)".to_string()
+                        l.pick("Direct (Hardware DAC)", "直通 (硬件 DAC)").to_string()
                     } else {
                         format!("{} ({:.0}%)", app.volume_db_text(), app.volume_pct)
                     };
                     (
+                        l,
                         app.snap.signal_path.clone(),
                         src_codec,
                         norm_txt,
@@ -321,6 +335,7 @@ impl LinvernoApp {
                     )
                 };
                 let row_line_col = |k: &'static str, v: String, col: Hsla, bold: bool| {
+                    let use_mono = v.is_ascii();
                     h_flex()
                         .w_full()
                         .justify_between()
@@ -338,7 +353,7 @@ impl LinvernoApp {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .overflow_hidden()
-                                .font_family(FONT_MONO)
+                                .when(use_mono, |d| d.font_family(FONT_MONO))
                                 .text_xs()
                                 .font_weight(if bold {
                                     FontWeight::BOLD
@@ -374,11 +389,14 @@ impl LinvernoApp {
                             .border_color(pal.line.alpha(0.6))
                             .child(
                                 div()
-                                    .font_family(FONT_MONO)
+                                    .when(sp_lang == Lang::En, |d| d.font_family(FONT_MONO))
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(pal.accent)
-                                    .child("SIGNAL PATH DIAGNOSTICS"),
+                                    .child(sp_lang.pick(
+                                        "SIGNAL PATH DIAGNOSTICS",
+                                        "信号通路诊断",
+                                    )),
                             )
                             .child(
                                 div()
@@ -400,7 +418,7 @@ impl LinvernoApp {
                                     ),
                             ),
                     )
-                    .child(row_line("Source", src_line, false));
+                    .child(row_line(sp_lang.pick("Source", "音频源"), src_line, false));
 
                 if let Some(ref info) = sp_info {
                     let out_rate_s = format_rate_khz(info.output_rate);
@@ -410,43 +428,88 @@ impl LinvernoApp {
                         "—".to_string()
                     };
                     let rs_s = if info.bit_perfect_dsd {
-                        "Bypass (1-bit Bitstream)".to_string()
+                        sp_lang
+                            .pick("Bypass (1-bit Bitstream)", "旁路 (1-bit Bitstream)")
+                            .to_string()
                     } else if info.resampler_active {
                         format!("64-tap Kaiser Sinc → {out_rate_s}")
                     } else {
-                        "Bypass (1:1 Native Rate)".to_string()
+                        sp_lang
+                            .pick("Bypass (1:1 Native Rate)", "旁路 (1:1 原生采样率)")
+                            .to_string()
                     };
                     let (clip_txt, clip_col) = if sp_out_clips > 0 {
                         (
-                            format!("Output: {sp_out_clips} over · Src: {sp_src_clips}"),
+                            match sp_lang {
+                                Lang::En => {
+                                    format!("Output: {sp_out_clips} over · Src: {sp_src_clips}")
+                                }
+                                Lang::Zh => {
+                                    format!("输出削波 {sp_out_clips} 次 · 源文件 {sp_src_clips} 次")
+                                }
+                            },
                             pal.danger,
                         )
                     } else if sp_src_clips > 0 {
                         (
-                            format!("Source: {sp_src_clips} flat-top · Out: 0"),
+                            match sp_lang {
+                                Lang::En => {
+                                    format!("Source: {sp_src_clips} flat-top · Out: 0")
+                                }
+                                Lang::Zh => {
+                                    format!("源文件削波 {sp_src_clips} 次 · 输出 0 次")
+                                }
+                            },
                             pal.amber,
                         )
                     } else {
-                        ("Clean (0 events)".to_string(), pal.text)
+                        (
+                            sp_lang.pick("Clean (0 events)", "正常 (0 次)").to_string(),
+                            pal.text,
+                        )
                     };
                     body = body
-                        .child(row_line("Driver", info.wasapi_mode.clone(), true))
                         .child(row_line(
-                            "Output Format",
+                            sp_lang.pick("Driver", "驱动模式"),
+                            info.wasapi_mode.clone(),
+                            true,
+                        ))
+                        .child(row_line(
+                            sp_lang.pick("Output Format", "输出格式"),
                             format!("{out_rate_s} · {}", info.output_format),
                             false,
                         ))
-                        .child(row_line("Buffer / Period", buf_s, false))
-                        .child(row_line("Resampler", rs_s, !info.resampler_active))
-                        .child(row_line("Loudness Norm", sp_norm_text, false))
-                        .child(row_line("Software Vol", sp_vol_text, false))
+                        .child(row_line(
+                            sp_lang.pick("Buffer / Period", "缓冲 / 周期"),
+                            buf_s,
+                            false,
+                        ))
+                        .child(row_line(
+                            sp_lang.pick("Resampler", "重采样器"),
+                            rs_s,
+                            !info.resampler_active,
+                        ))
+                        .child(row_line(
+                            sp_lang.pick("Loudness Norm", "响度归一化"),
+                            sp_norm_text,
+                            false,
+                        ))
+                        .child(row_line(
+                            sp_lang.pick("Software Vol", "软件音量"),
+                            sp_vol_text,
+                            false,
+                        ))
                         .child(row_line_col(
-                            "Clipping",
+                            sp_lang.pick("Clipping", "削波检测"),
                             clip_txt,
                             clip_col,
                             sp_out_clips > 0 || sp_src_clips > 0,
                         ))
-                        .child(row_line("Endpoint", info.device_name.clone(), false));
+                        .child(row_line(
+                            sp_lang.pick("Endpoint", "输出端点"),
+                            info.device_name.clone(),
+                            false,
+                        ));
                     if let Some(ref note) = info.fallback_note {
                         body = body.child(
                             div()
@@ -461,7 +524,7 @@ impl LinvernoApp {
                                 .border_color(pal.amber.alpha(0.5))
                                 .text_xs()
                                 .text_color(pal.amber)
-                                .child(format!("Note: {note}")),
+                                .child(format!("{}{note}", sp_lang.pick("Note: ", "提示："))),
                         );
                     }
                 } else {
@@ -471,7 +534,10 @@ impl LinvernoApp {
                             .min_w(px(0.0))
                             .text_xs()
                             .text_color(pal.muted)
-                            .child("Start playback to inspect the active WASAPI output stream."),
+                            .child(sp_lang.pick(
+                                "Start playback to inspect the active WASAPI output stream.",
+                                "开始播放后可查看当前 WASAPI 输出流详情。",
+                            )),
                     );
                     if let Some(ref err) = sp_err_fallback {
                         body = body.child(
@@ -672,7 +738,7 @@ impl LinvernoApp {
                                                 )
                                             }
                                             NormSource::Scanning => (
-                                                "NORM SCAN…".to_string(),
+                                                lang.pick("NORM SCAN…", "NORM 扫描…").to_string(),
                                                 pal.muted,
                                                 pal.panel_alt,
                                                 pal.line,
@@ -684,12 +750,13 @@ impl LinvernoApp {
                                                 pal.amber.alpha(0.45),
                                             ),
                                             NormSource::Off => (
-                                                "NORM ON".to_string(),
+                                                lang.pick("NORM ON", "NORM 开启").to_string(),
                                                 pal.accent,
                                                 pal.accent_soft,
                                                 pal.accent.alpha(0.45),
                                             ),
                                         };
+                                        let use_mono = badge_txt.is_ascii();
                                         row.child(
                                             div()
                                                 .flex_shrink_0()
@@ -699,7 +766,7 @@ impl LinvernoApp {
                                                 .bg(bg)
                                                 .border_1()
                                                 .border_color(bdr)
-                                                .font_family(FONT_MONO)
+                                                .when(use_mono, |d| d.font_family(FONT_MONO))
                                                 .text_size(px(10.5))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(fg)
@@ -724,26 +791,34 @@ impl LinvernoApp {
                                                         .border_color(pal.accent.alpha(0.45))
                                                         .child(
                                                             div()
-                                                                .font_family(FONT_MONO)
+                                                                .when(lang == Lang::En, |d| {
+                                                                    d.font_family(FONT_MONO)
+                                                                })
                                                                 .text_size(px(10.5))
                                                                 .font_weight(FontWeight::BOLD)
                                                                 .text_color(pal.accent)
-                                                                .child(format!("NEXT {up_next_count}")),
+                                                                .child(format!(
+                                                                    "{} {up_next_count}",
+                                                                    lang.pick("NEXT", "待播")
+                                                                )),
                                                         ),
                                                 )
                                                 .content(move |_, _, pop_cx| {
                                                     // Resolve queued titles lazily only while popover is open (0 cost when closed!)
-                                                    let q_list: Vec<(usize, String)> = {
+                                                    let (q_lang, q_list): (Lang, Vec<(usize, String)>) = {
                                                         let app = e_q_clr.read(pop_cx);
-                                                        app.up_next
-                                                            .iter()
-                                                            .filter_map(|&seq| {
-                                                                app.tracks
-                                                                    .iter()
-                                                                    .find(|t| t.seq == seq)
-                                                                    .map(|t| (seq, t.meta.title.clone()))
-                                                            })
-                                                            .collect()
+                                                        (
+                                                            app.lang,
+                                                            app.up_next
+                                                                .iter()
+                                                                .filter_map(|&seq| {
+                                                                    app.tracks
+                                                                        .iter()
+                                                                        .find(|t| t.seq == seq)
+                                                                        .map(|t| (seq, t.meta.title.clone()))
+                                                                })
+                                                                .collect(),
+                                                        )
                                                     };
                                                     let q_live_count = q_list.len();
                                                     let e_clr = e_q_clr.clone();
@@ -770,11 +845,24 @@ impl LinvernoApp {
                                                                 .border_color(pal.line.alpha(0.6))
                                                                 .child(
                                                                     div()
-                                                                        .font_family(FONT_MONO)
+                                                                        .when(
+                                                                            q_lang == Lang::En,
+                                                                            |d| {
+                                                                                d.font_family(
+                                                                                    FONT_MONO,
+                                                                                )
+                                                                            },
+                                                                        )
                                                                         .text_xs()
                                                                         .font_weight(FontWeight::BOLD)
                                                                         .text_color(pal.accent)
-                                                                        .child(format!("UP NEXT ({q_live_count})")),
+                                                                        .child(format!(
+                                                                            "{} ({q_live_count})",
+                                                                            q_lang.pick(
+                                                                                "UP NEXT",
+                                                                                "待播队列"
+                                                                            )
+                                                                        )),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -786,7 +874,10 @@ impl LinvernoApp {
                                                                             e_clr.update(app, |t, cx| t.clear_up_next(cx));
                                                                             state.dismiss(win, app);
                                                                         }))
-                                                                        .child("Clear"),
+                                                                        .child(q_lang.pick(
+                                                                            "Clear",
+                                                                            "清空",
+                                                                        )),
                                                                 ),
                                                         );
                                                     let mut list_v = v_flex()
@@ -987,30 +1078,36 @@ impl LinvernoApp {
                     let e_rev = e_hdr_ctx.clone();
                     let p_rev = c_path.clone();
                     menu.min_w(px(196.0))
-                        .item(PopupMenuItem::new("Track Info… (I)").on_click(
-                            move |_, _, app| {
-                                e_info.update(app, |t, cx| {
-                                    t.track_info_seq = Some(c_seq);
-                                    cx.notify();
-                                });
-                            },
-                        ))
                         .item(
-                            PopupMenuItem::new("Locate in Library (Ctrl+L)").on_click(
-                                move |_, win, app| {
-                                    e_loc.update(app, |t, cx| {
-                                        t.locate_current_track(win, cx);
+                            PopupMenuItem::new(lang.pick("Track Info… (I)", "曲目信息… (I)"))
+                                .on_click(move |_, _, app| {
+                                    e_info.update(app, |t, cx| {
+                                        t.track_info_seq = Some(c_seq);
+                                        cx.notify();
                                     });
-                                },
-                            ),
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(lang.pick(
+                                "Locate in Library (Ctrl+L)",
+                                "在曲库中定位 (Ctrl+L)",
+                            ))
+                            .on_click(move |_, win, app| {
+                                e_loc.update(app, |t, cx| {
+                                    t.locate_current_track(win, cx);
+                                });
+                            }),
                         )
                         .separator()
-                        .item(PopupMenuItem::new("Reveal in Explorer").on_click(
-                            move |_, _, app| {
+                        .item(
+                            PopupMenuItem::new(
+                                lang.pick("Reveal in Explorer", "在资源管理器中显示"),
+                            )
+                            .on_click(move |_, _, app| {
                                 let p = p_rev.clone();
                                 e_rev.update(app, |t, _| t.reveal_in_explorer(&p));
-                            },
-                        ))
+                            }),
+                        )
                 })
                 .into_any_element()
         } else {
@@ -1026,15 +1123,25 @@ impl LinvernoApp {
             .child({
                 let high_dot_col = high_band_color(pal);
                 let mode_heading: &'static str = match view_mode {
-                    AnalyzerViewMode::Split => "SPECTRUM  +  POLAR STEREO FIELD",
+                    AnalyzerViewMode::Split => {
+                        lang.pick("SPECTRUM  +  POLAR STEREO FIELD", "频谱  +  极坐标声场")
+                    }
                     AnalyzerViewMode::Spectrum => {
                         if self.spectrum.hi_res_active {
-                            "SPECTRUM  +  SPECTROGRAM  ·  20 Hz–48 kHz"
+                            lang.pick(
+                                "SPECTRUM  +  SPECTROGRAM  ·  20 Hz–48 kHz",
+                                "频谱  +  声谱图  ·  20 Hz–48 kHz",
+                            )
                         } else {
-                            "SPECTRUM  +  SPECTROGRAM  ·  20 Hz–24 kHz"
+                            lang.pick(
+                                "SPECTRUM  +  SPECTROGRAM  ·  20 Hz–24 kHz",
+                                "频谱  +  声谱图  ·  20 Hz–24 kHz",
+                            )
                         }
                     }
-                    AnalyzerViewMode::Loudness => "LOUDNESS & DYNAMICS  ·  EBU R128",
+                    AnalyzerViewMode::Loudness => {
+                        lang.pick("LOUDNESS & DYNAMICS  ·  EBU R128", "响度与动态  ·  EBU R128")
+                    }
                 };
                 let vp = window.viewport_size();
                 let card_w = (f32::from(vp.width) - 52.0).max(400.0);
@@ -1044,13 +1151,14 @@ impl LinvernoApp {
                 let bottom_strip_h = (card_h * 0.31).clamp(174.0, 218.0);
 
                 let band_dot = |col: Hsla, lbl: &'static str| {
+                    let use_mono = lbl.is_ascii();
                     h_flex()
                         .items_center()
                         .gap(px(4.0))
                         .child(div().size(px(6.0)).rounded_full().bg(col))
                         .child(
                             div()
-                                .font_family(FONT_MONO)
+                                .when(use_mono, |d| d.font_family(FONT_MONO))
                                 .text_size(px(9.5))
                                 .text_color(pal.muted)
                                 .child(lbl),
@@ -1105,7 +1213,7 @@ impl LinvernoApp {
                     ),
                 );
 
-                let split_style = self.split_style;
+                let style_slide = self.split_style_anim.pos();
                 let main_vis_body: AnyElement = match view_mode {
                     AnalyzerViewMode::Spectrum => {
                         // Fused SPEC view: Left seam-anchored Vertical Spectrum (<- 0 dB) +
@@ -1131,6 +1239,7 @@ impl LinvernoApp {
                                 self.spectrogram.clone(),
                                 self.spectrogram_tex.clone(),
                                 self.spec_hover_pos,
+                                lang,
                                 pal,
                             ))
                             .into_any_element()
@@ -1160,6 +1269,7 @@ impl LinvernoApp {
                                 target_lufs,
                                 has_content,
                                 self.lufs_hover_pos,
+                                lang,
                                 pal,
                             ))
                             .into_any_element()
@@ -1168,13 +1278,23 @@ impl LinvernoApp {
                         let chip_bg = mix_col(pal.bg, pal.panel, lerp_f32(0.72, 0.36, d))
                             .alpha(lerp_f32(0.84, 0.74, d));
                         let chip_border = pal.accent.alpha(lerp_f32(0.24, 0.28, d));
-                        let chip_active_bg = pal.accent.alpha(lerp_f32(0.14, 0.18, d));
+                        let chip_thumb_bg = pal.accent.alpha(lerp_f32(0.16, 0.21, d));
+                        let chip_item_w = 36.0_f32;
+                        let chip_item_h = 17.0_f32;
+                        let chip_gap = 2.0_f32;
+                        let chip_pad = 2.0_f32;
+                        let thumb_left =
+                            chip_pad + style_slide.clamp(0.0, 1.0) * (chip_item_w + chip_gap);
+
                         let style_chip_btn = |id: &'static str, target: SplitSpectrumStyle| {
-                            let active = split_style == target;
+                            let weight =
+                                (1.0 - (style_slide - target.slide_pos()).abs()).clamp(0.0, 1.0);
+                            let fg = mix_col(pal.muted, pal.accent, weight);
+                            let hover_fg = mix_col(pal.text, pal.accent, weight);
                             div()
                                 .id(id)
-                                .h(px(17.0))
-                                .px(px(6.0))
+                                .w(px(chip_item_w))
+                                .h(px(chip_item_h))
                                 .rounded(px(3.0))
                                 .flex()
                                 .items_center()
@@ -1183,10 +1303,8 @@ impl LinvernoApp {
                                 .font_family(FONT_MONO)
                                 .text_size(px(9.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .when(active, |b| b.bg(chip_active_bg).text_color(pal.accent))
-                                .when(!active, |b| {
-                                    b.text_color(pal.muted).hover(move |s| s.text_color(pal.text))
-                                })
+                                .text_color(fg)
+                                .hover(move |s| s.text_color(hover_fg))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, win, cx| {
                                     cx.stop_propagation();
@@ -1195,16 +1313,14 @@ impl LinvernoApp {
                                 }))
                                 .child(target.short_label())
                         };
-                        // Level-3 translucent micro-chip nested directly in the spectrum plot's
-                        // empty top-right corner (10K–20K, just left of -00dB).
-                        let style_micro_chip = h_flex()
+                        // Level-3 translucent micro-chip with smooth sliding thumb nested directly in
+                        // the spectrum plot's empty top-right corner (10K–20K, just left of -00dB).
+                        let style_micro_chip = div()
                             .id("split-style-micro-chip")
                             .absolute()
                             .top(px(19.0))
                             .right(px(62.0))
-                            .items_center()
-                            .p(px(2.0))
-                            .gap(px(1.5))
+                            .p(px(chip_pad))
                             .rounded(px(4.5))
                             .bg(chip_bg)
                             .border_1()
@@ -1218,8 +1334,30 @@ impl LinvernoApp {
                                 }
                             }))
                             .on_mouse_move(|_, _, cx| cx.stop_propagation())
-                            .child(style_chip_btn("split-style-bars", SplitSpectrumStyle::Bars))
-                            .child(style_chip_btn("split-style-fft", SplitSpectrumStyle::Fft));
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(chip_pad))
+                                    .left(px(thumb_left))
+                                    .w(px(chip_item_w))
+                                    .h(px(chip_item_h))
+                                    .rounded(px(3.0))
+                                    .bg(chip_thumb_bg),
+                            )
+                            .child(
+                                h_flex()
+                                    .relative()
+                                    .items_center()
+                                    .gap(px(chip_gap))
+                                    .child(style_chip_btn(
+                                        "split-style-bars",
+                                        SplitSpectrumStyle::Bars,
+                                    ))
+                                    .child(style_chip_btn(
+                                        "split-style-fft",
+                                        SplitSpectrumStyle::Fft,
+                                    )),
+                            );
 
                         let spec_pane = div()
                             .id("spectrum-pane")
@@ -1240,8 +1378,9 @@ impl LinvernoApp {
                             }))
                             .child(render_spectrum_canvas(
                                 spec_snapshot,
-                                split_style,
+                                style_slide,
                                 self.spec_hover_pos,
+                                lang,
                                 pal,
                             ))
                             .child(style_micro_chip);
@@ -1264,6 +1403,7 @@ impl LinvernoApp {
                                     stereo_snapshot,
                                     self.stereo_hover_pos,
                                     layout,
+                                    lang,
                                     pal,
                                 ))
                         };
@@ -1363,8 +1503,8 @@ impl LinvernoApp {
                                     .gap(px(12.0))
                                     .child(
                                         div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(10.0))
+                                            .when(lang == Lang::En, |d| d.font_family(FONT_MONO))
+                                            .text_size(px(if lang == Lang::En { 10.0 } else { 11.0 }))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.muted)
                                             .child(mode_heading),
@@ -1419,9 +1559,18 @@ impl LinvernoApp {
                                             h_flex()
                                                 .items_center()
                                                 .gap(px(8.0))
-                                                .child(band_dot(pal.accent, "SHORT-TERM"))
-                                                .child(band_dot(high_dot_col, "MOMENTARY"))
-                                                .child(band_dot(pal.amber, "TRUE PEAK")),
+                                                .child(band_dot(
+                                                    pal.accent,
+                                                    lang.pick("SHORT-TERM", "短期 (ST)"),
+                                                ))
+                                                .child(band_dot(
+                                                    high_dot_col,
+                                                    lang.pick("MOMENTARY", "瞬时 (MOM)"),
+                                                ))
+                                                .child(band_dot(
+                                                    pal.amber,
+                                                    lang.pick("TRUE PEAK", "真峰值 (TP)"),
+                                                )),
                                         )
                                     }),
                             )
@@ -1467,7 +1616,10 @@ impl LinvernoApp {
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(pal.amber)
-                                                .child("AUDIO DEVICE DISCONNECTED · WAITING FOR RECONNECT…"),
+                                                .child(lang.pick(
+                                                    "AUDIO DEVICE DISCONNECTED · WAITING FOR RECONNECT…",
+                                                    "音频设备已断开 · 正在等待重新连接…",
+                                                )),
                                         ),
                                 ),
                         )
@@ -1536,7 +1688,7 @@ impl LinvernoApp {
                                             } else {
                                                 pal.text
                                             })
-                                            .child(cur_order.label()),
+                                            .child(cur_order.label_for(lang)),
                                     )
                                     .child(
                                         Icon::new(if is_open {
@@ -1572,11 +1724,11 @@ impl LinvernoApp {
                                             .px(px(8.0))
                                             .pt(px(3.0))
                                             .pb(px(4.0))
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(10.0))
+                                            .when(lang == Lang::En, |d| d.font_family(FONT_MONO))
+                                            .text_size(px(if lang == Lang::En { 10.0 } else { 11.0 }))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.muted)
-                                            .child("PLAYBACK ORDER"),
+                                            .child(lang.pick("PLAYBACK ORDER", "播放顺序")),
                                     );
 
                                 for (idx, &mode) in PlayOrder::ALL.iter().enumerate() {
@@ -1629,7 +1781,7 @@ impl LinvernoApp {
                                                             } else {
                                                                 pal.text
                                                             })
-                                                            .child(mode.menu_title()),
+                                                            .child(mode.menu_title_for(lang)),
                                                     ),
                                             )
                                             .when(is_cur, |row| {
@@ -1675,7 +1827,7 @@ impl LinvernoApp {
                                                             .text_size(px(12.5))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(pal.text)
-                                                            .child("Prev"),
+                                                            .child(lang.pick("Prev", "上一曲")),
                                                     ),
                                             ),
                                     )
@@ -1708,9 +1860,9 @@ impl LinvernoApp {
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(play_fg)
                                                             .child(if self.snap.is_playing {
-                                                                "Pause"
+                                                                lang.pick("Pause", "暂停")
                                                             } else {
-                                                                "Play"
+                                                                lang.pick("Play", "播放")
                                                             }),
                                                     ),
                                             )
@@ -1755,7 +1907,7 @@ impl LinvernoApp {
                                                             .text_size(px(12.5))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(pal.text)
-                                                            .child("Next"),
+                                                            .child(lang.pick("Next", "下一曲")),
                                                     )
                                                     .child(
                                                         Icon::new(IconName::SkipForward)
@@ -1785,7 +1937,7 @@ impl LinvernoApp {
                                                             .text_size(px(12.5))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(pal.text)
-                                                            .child("Stop"),
+                                                            .child(lang.pick("Stop", "停止")),
                                                     ),
                                             ),
                                     ),
@@ -1828,11 +1980,12 @@ impl LinvernoApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.lang;
         let d = pal_darkness(pal);
         let dims_label = lb
             .orig_dims
             .map(|(w, h)| format!("{w} × {h} px"))
-            .unwrap_or_else(|| "Loading…".to_string());
+            .unwrap_or_else(|| lang.pick("Loading…", "加载中…").to_string());
         div()
             .id("cover-lightbox-backdrop")
             .absolute()

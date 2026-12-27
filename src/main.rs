@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod fonts;
+mod i18n;
 mod library;
 mod loudness_view;
 mod shuffle;
@@ -37,6 +38,7 @@ fn main() {
     let mut cli_norm = false;
     let mut cli_fps: Option<u32> = None;
     let mut cli_vol: Option<f32> = None;
+    let mut cli_lang: Option<String> = None;
     let mut no_save = false;
     let mut allow_multi = false;
     let mut auto_exit_secs: Option<u64> = None;
@@ -64,6 +66,8 @@ fn main() {
             if let Ok(n) = v.parse::<f32>() {
                 cli_vol = Some(n);
             }
+        } else if let Some(v) = arg.strip_prefix("--lang=") {
+            cli_lang = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--exit-after=") {
             if let Ok(s) = v.parse::<u64>() {
                 auto_exit_secs = Some(s);
@@ -105,6 +109,9 @@ fn main() {
     }
     if let Some(v) = cli_vol {
         init_settings.volume_pct = v.clamp(0.0, 100.0);
+    }
+    if let Some(l) = cli_lang {
+        init_settings.language = l;
     }
     let init_dark = init_settings.dark;
 

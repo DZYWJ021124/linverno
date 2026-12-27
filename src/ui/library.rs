@@ -12,6 +12,7 @@ use gpui_kit::*;
 
 use crate::audio::loudness;
 use crate::fonts::FONT_MONO;
+use crate::i18n::Lang;
 use crate::library::{PlaylistExportScope, SortMode, TrackEntry, fmt_time};
 use crate::theme::Palette;
 use crate::ui::{
@@ -162,6 +163,7 @@ impl LinvernoApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.lang;
         let sorted: Rc<Vec<TrackEntry>> = self.visible_entries_cache.clone();
         let sort_mode = self.sort_mode;
 
@@ -227,9 +229,12 @@ impl LinvernoApp {
                         .text_sm()
                         .text_color(pal.muted)
                         .child(if self.tracks.is_empty() {
-                            "Drop audio files, playlists (.m3u8/.pls/.cue), or folders anywhere"
+                            lang.pick(
+                                "Drop audio files, playlists (.m3u8/.pls/.cue), or folders anywhere",
+                                "将音频文件、播放列表 (.m3u8/.pls/.cue) 或文件夹拖放到此处",
+                            )
                         } else {
-                            "No matching tracks"
+                            lang.pick("No matching tracks", "未找到匹配的曲目")
                         }),
                 )
                 .when(self.tracks.is_empty(), |box_el| {
@@ -259,7 +264,10 @@ impl LinvernoApp {
                                                     .text_size(px(12.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(pal.accent)
-                                                    .child("New Library from Playlist…"),
+                                                    .child(lang.pick(
+                                                        "New Library from Playlist…",
+                                                        "从播放列表新建曲库…",
+                                                    )),
                                             ),
                                     ),
                             )
@@ -284,7 +292,7 @@ impl LinvernoApp {
                                                     .text_size(px(12.0))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(pal.text)
-                                                    .child("Add Folder…"),
+                                                    .child(lang.pick("Add Folder…", "添加文件夹…")),
                                             ),
                                     ),
                             ),
@@ -422,20 +430,27 @@ impl LinvernoApp {
                                 let e_rem = e_ctx.clone();
                                 let e_off = e_ctx.clone();
                                 let p_rev = path_for_menu.clone();
-                                let next_lbl = if batch_n > 1 {
-                                    format!("Play Next ({batch_n})")
-                                } else {
-                                    "Play Next".to_string()
+                                let next_lbl = match (lang, batch_n > 1) {
+                                    (Lang::En, true) => format!("Play Next ({batch_n})"),
+                                    (Lang::En, false) => "Play Next".to_string(),
+                                    (Lang::Zh, true) => format!("下一首播放 ({batch_n})"),
+                                    (Lang::Zh, false) => "下一首播放".to_string(),
                                 };
-                                let add_lbl = if batch_n > 1 {
-                                    format!("Add {batch_n} Tracks to Up Next")
-                                } else {
-                                    "Add to Up Next Queue".to_string()
+                                let add_lbl = match (lang, batch_n > 1) {
+                                    (Lang::En, true) => format!("Add {batch_n} Tracks to Up Next"),
+                                    (Lang::En, false) => "Add to Up Next Queue".to_string(),
+                                    (Lang::Zh, true) => format!("将 {batch_n} 首加入待播队列"),
+                                    (Lang::Zh, false) => "加入待播队列".to_string(),
                                 };
-                                let exp_lbl = if batch_n > 1 {
-                                    format!("Export {batch_n} Tracks to Playlist…")
-                                } else {
-                                    "Export Track to Playlist…".to_string()
+                                let exp_lbl = match (lang, batch_n > 1) {
+                                    (Lang::En, true) => {
+                                        format!("Export {batch_n} Tracks to Playlist…")
+                                    }
+                                    (Lang::En, false) => "Export Track to Playlist…".to_string(),
+                                    (Lang::Zh, true) => {
+                                        format!("导出 {batch_n} 首为播放列表…")
+                                    }
+                                    (Lang::Zh, false) => "导出曲目为播放列表…".to_string(),
                                 };
                                 fn collect_batch_targets(t: &mut LinvernoApp, seq: usize) -> Vec<usize> {
                                     if t.selected_seqs.contains(&seq) && t.selected_seqs.len() > 1 {
@@ -450,11 +465,14 @@ impl LinvernoApp {
                                     }
                                 }
                                 let mut m = menu.min_w(px(210.0))
-                                    .item(PopupMenuItem::new("Play Now").on_click(
-                                        move |_, win, app| {
-                                            e_play.update(app, |t, cx| t.play_seq(seq, true, win, cx));
-                                        },
-                                    ))
+                                    .item(
+                                        PopupMenuItem::new(lang.pick("Play Now", "立即播放"))
+                                            .on_click(move |_, win, app| {
+                                                e_play.update(app, |t, cx| {
+                                                    t.play_seq(seq, true, win, cx)
+                                                });
+                                            }),
+                                    )
                                     .item(PopupMenuItem::new(next_lbl).on_click(
                                         move |_, _, app| {
                                             e_next.update(app, |t, cx| {
@@ -485,36 +503,44 @@ impl LinvernoApp {
                                             });
                                         },
                                     ))
-                                    .item(PopupMenuItem::new("Reveal in Explorer").on_click(
-                                        move |_, _, app| {
+                                    .item(
+                                        PopupMenuItem::new(lang.pick(
+                                            "Reveal in Explorer",
+                                            "在资源管理器中显示",
+                                        ))
+                                        .on_click(move |_, _, app| {
                                             let p = p_rev.clone();
                                             e_rev.update(app, |t, _| t.reveal_in_explorer(&p));
-                                        },
-                                    ))
-                                    .item(PopupMenuItem::new("Track Info…").on_click(
-                                        move |_, _, app| {
-                                            e_info.update(app, |t, cx| {
-                                                t.track_info_seq = Some(seq);
-                                                cx.notify();
-                                            });
-                                        },
-                                    ))
+                                        }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(lang.pick("Track Info…", "曲目信息…"))
+                                            .on_click(move |_, _, app| {
+                                                e_info.update(app, |t, cx| {
+                                                    t.track_info_seq = Some(seq);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
                                     .separator()
-                                    .item(PopupMenuItem::new("Remove from Library").on_click(
-                                        move |_, win, app| {
+                                    .item(
+                                        PopupMenuItem::new(
+                                            lang.pick("Remove from Library", "从曲库移除"),
+                                        )
+                                        .on_click(move |_, win, app| {
                                             e_rem.update(app, |t, cx| {
                                                 if !t.selected_seqs.contains(&seq) {
                                                     t.select_single(seq);
                                                 }
                                                 t.remove_selected_track(win, cx);
                                             });
-                                        },
-                                    ));
+                                        }),
+                                    );
                                 if offline_count_menu > 0 {
                                     m = m.item(
-                                        PopupMenuItem::new(format!(
-                                            "Clean All Offline ({offline_count_menu})"
-                                        ))
+                                        PopupMenuItem::new(
+                                            lang.format_clean_offline_menu(offline_count_menu),
+                                        )
                                         .on_click(move |_, win, app| {
                                             e_off.update(app, |t, cx| {
                                                 t.remove_offline_tracks(win, cx);
@@ -578,11 +604,11 @@ impl LinvernoApp {
                                                 .bg(pal.panel_alt)
                                                 .border_1()
                                                 .border_color(pal.line)
-                                                .font_family(FONT_MONO)
+                                                .when(lang == Lang::En, |d| d.font_family(FONT_MONO))
                                                 .text_size(px(9.5))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(pal.muted)
-                                                .child("OFFLINE"),
+                                                .child(lang.pick("OFFLINE", "离线")),
                                         )
                                     })
                                     .when(is_queued && !is_cur, |this| {
@@ -595,11 +621,11 @@ impl LinvernoApp {
                                                 .bg(pal.accent_soft)
                                                 .border_1()
                                                 .border_color(pal.accent.alpha(0.45))
-                                                .font_family(FONT_MONO)
+                                                .when(lang == Lang::En, |d| d.font_family(FONT_MONO))
                                                 .text_size(px(9.5))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(pal.accent)
-                                                .child("NEXT"),
+                                                .child(lang.pick("NEXT", "待播")),
                                         )
                                     })
                                     .when(is_cur, |this| {
@@ -612,14 +638,14 @@ impl LinvernoApp {
                                                 .bg(pal.amber_soft)
                                                 .border_1()
                                                 .border_color(pal.amber.alpha(0.5))
-                                                .font_family(FONT_MONO)
+                                                .when(lang == Lang::En, |d| d.font_family(FONT_MONO))
                                                 .text_size(px(9.5))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(pal.amber)
                                                 .child(if is_playing {
-                                                    "PLAYING"
+                                                    lang.pick("PLAYING", "播放中")
                                                 } else {
-                                                    "PAUSED"
+                                                    lang.pick("PAUSED", "已暂停")
                                                 }),
                                         )
                                     }),
@@ -678,28 +704,15 @@ impl LinvernoApp {
         };
 
         let sel_count = self.selected_seqs.len().max(usize::from(self.selected_seq.is_some()));
-        let remove_lbl = if sel_count > 1 {
-            format!("Remove ({sel_count})")
-        } else {
-            "Remove".to_string()
-        };
+        let remove_lbl = lang.format_remove_btn(sel_count);
         let clear_confirm = self.is_clear_confirm_active();
         let offline_count = self.offline_count;
         let q_count = self.up_next.len();
-        let track_noun = if self.tracks.len() == 1 {
-            "TRACK"
-        } else {
-            "TRACKS"
-        };
         let is_filtered = !self.search_query.trim().is_empty();
         let vis_dur_secs = self.visible_dur_secs;
-        let base_count = if is_filtered {
-            format!("{} / {} {}", sorted.len(), self.tracks.len(), track_noun)
-        } else {
-            format!("{} {}", self.tracks.len(), track_noun)
-        };
+        let base_count = lang.format_track_count(sorted.len(), self.tracks.len(), is_filtered);
         let stats = if sel_count > 1 {
-            format!("{base_count}  ·  {sel_count} SELECTED")
+            format!("{base_count}  ·  {}", lang.format_selected_count(sel_count))
         } else if let Some(ref hint) = self.status_hint {
             format!("{base_count}  ·  {hint}")
         } else if vis_dur_secs >= 1.0 {
@@ -739,7 +752,7 @@ impl LinvernoApp {
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if is_open { pal.accent } else { pal.text })
-                            .child("Playlist"),
+                            .child(lang.pick("Playlist", "播放列表")),
                     )
                     .child(
                         Icon::new(if is_open {
@@ -809,17 +822,18 @@ impl LinvernoApp {
                             .px(px(8.0))
                             .pt(px(3.0))
                             .pb(px(4.0))
-                            .font_family(FONT_MONO)
-                            .text_size(px(10.0))
+                            .when(lang == Lang::En, |d| d.font_family(FONT_MONO))
+                            .text_size(px(if lang == Lang::En { 10.0 } else { 11.0 }))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.muted)
-                            .child("PLAYLIST"),
+                            .child(lang.pick("PLAYLIST", "播放列表")),
                     )
                     .child(
                         make_row(
                             "pl-act-load-replace",
                             IconName::FolderInput,
-                            "New Library from Playlist…".to_string(),
+                            lang.pick("New Library from Playlist…", "从播放列表新建曲库…")
+                                .to_string(),
                             true,
                         )
                         .on_click(pop_cx.listener(move |state, _, win, cx| {
@@ -833,7 +847,8 @@ impl LinvernoApp {
                         make_row(
                             "pl-act-import-append",
                             IconName::ListPlus,
-                            "Import Playlist (Append)…".to_string(),
+                            lang.pick("Import Playlist (Append)…", "导入播放列表（追加）…")
+                                .to_string(),
                             true,
                         )
                         .on_click(pop_cx.listener(move |state, _, win, cx| {
@@ -851,10 +866,13 @@ impl LinvernoApp {
                             .bg(pal.line.alpha(0.6)),
                     )
                     .child({
-                        let lbl = if can_export_all {
-                            format!("Export Library ({total_tracks_count})…")
-                        } else {
-                            "Export Library…".to_string()
+                        let lbl = match (lang, can_export_all) {
+                            (Lang::En, true) => format!("Export Library ({total_tracks_count})…"),
+                            (Lang::En, false) => "Export Library…".to_string(),
+                            (Lang::Zh, true) => {
+                                format!("导出全部曲库 ({total_tracks_count})…")
+                            }
+                            (Lang::Zh, false) => "导出全部曲库…".to_string(),
                         };
                         let row = make_row(
                             "pl-act-export-all",
@@ -884,7 +902,14 @@ impl LinvernoApp {
                         make_row(
                             "pl-act-export-filtered",
                             IconName::ListFilter,
-                            format!("Export Filtered View ({filtered_tracks_count})…"),
+                            match lang {
+                                Lang::En => {
+                                    format!("Export Filtered View ({filtered_tracks_count})…")
+                                }
+                                Lang::Zh => {
+                                    format!("导出当前筛选 ({filtered_tracks_count})…")
+                                }
+                            },
                             true,
                         )
                         .on_click(pop_cx.listener(move |state, _, win, cx| {
@@ -906,7 +931,10 @@ impl LinvernoApp {
                         make_row(
                             "pl-act-export-selected",
                             IconName::FileDown,
-                            format!("Export Selected ({sel_count})…"),
+                            match lang {
+                                Lang::En => format!("Export Selected ({sel_count})…"),
+                                Lang::Zh => format!("导出已选曲目 ({sel_count})…"),
+                            },
                             true,
                         )
                         .on_click(pop_cx.listener(move |state, _, win, cx| {
@@ -968,7 +996,10 @@ impl LinvernoApp {
                                                             .text_size(px(12.0))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(pal.text)
-                                                            .child("Add Files"),
+                                                            .child(lang.pick(
+                                                                "Add Files",
+                                                                "添加文件",
+                                                            )),
                                                     ),
                                             ),
                                     )
@@ -993,7 +1024,10 @@ impl LinvernoApp {
                                                             .text_size(px(12.0))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(pal.text)
-                                                            .child("Add Folder"),
+                                                            .child(lang.pick(
+                                                                "Add Folder",
+                                                                "添加文件夹",
+                                                            )),
                                                     ),
                                             ),
                                     )
@@ -1042,9 +1076,9 @@ impl LinvernoApp {
                                                     pal.muted
                                                 })
                                                 .child(if clear_confirm {
-                                                    "Confirm Clear?"
+                                                    lang.pick("Confirm Clear?", "确认清空？")
                                                 } else {
-                                                    "Clear"
+                                                    lang.pick("Clear", "清空")
                                                 }),
                                         ),
                                     ),
@@ -1059,11 +1093,11 @@ impl LinvernoApp {
                                         }))
                                         .child(
                                             div()
-                                                .font_family(FONT_MONO)
+                                                .when(lang == Lang::En, |d| d.font_family(FONT_MONO))
                                                 .text_size(px(11.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(pal.amber)
-                                                .child(format!("Clean {offline_count} Offline")),
+                                                .child(lang.format_clean_offline_btn(offline_count)),
                                         ),
                                 )
                             })
@@ -1078,14 +1112,17 @@ impl LinvernoApp {
                                         .bg(pal.accent_soft)
                                         .border_1()
                                         .border_color(pal.accent.alpha(0.45))
-                                        .font_family(FONT_MONO)
+                                        .when(lang == Lang::En, |d| d.font_family(FONT_MONO))
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(pal.accent)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.clear_up_next(cx);
                                         }))
-                                        .child(format!("NEXT {q_count} ×")),
+                                        .child(format!(
+                                            "{} {q_count} ×",
+                                            lang.pick("NEXT", "待播")
+                                        )),
                                 )
                             })
                             .child(
@@ -1148,7 +1185,7 @@ impl LinvernoApp {
                             .pr(px(10.0))
                             .child(header_cell(
                                 "hdr-title",
-                                "TITLE",
+                                lang.pick("TITLE", "标题"),
                                 0.33,
                                 sort_mode == SortMode::TitleAsc,
                                 sort_mode == SortMode::TitleDesc,
@@ -1156,7 +1193,7 @@ impl LinvernoApp {
                             ))
                             .child(header_cell(
                                 "hdr-artist",
-                                "ARTIST",
+                                lang.pick("ARTIST", "艺术家"),
                                 0.21,
                                 sort_mode == SortMode::ArtistAsc,
                                 sort_mode == SortMode::ArtistDesc,
@@ -1164,7 +1201,7 @@ impl LinvernoApp {
                             ))
                             .child(header_cell(
                                 "hdr-album",
-                                "ALBUM",
+                                lang.pick("ALBUM", "专辑"),
                                 0.20,
                                 sort_mode == SortMode::AlbumAsc,
                                 sort_mode == SortMode::AlbumDesc,
@@ -1178,12 +1215,12 @@ impl LinvernoApp {
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(pal.muted)
-                                    .child("SPEC"),
+                                    .child(lang.pick("SPEC", "规格")),
                             )
                             .child(
                                 header_cell(
                                     "hdr-time",
-                                    "TIME",
+                                    lang.pick("TIME", "时长"),
                                     0.08,
                                     sort_mode == SortMode::DurationAsc,
                                     sort_mode == SortMode::DurationDesc,
@@ -1229,14 +1266,21 @@ impl LinvernoApp {
                 let playing = has_track && self.snap.is_playing;
                 let mini_title = cur
                     .map(|t| t.meta.title.clone())
-                    .unwrap_or_else(|| "— NO DISC —".to_string());
+                    .unwrap_or_else(|| lang.no_disc().to_string());
                 let mini_sub = match cur {
                     Some(t) if !t.meta.artist.is_empty() => {
                         format!("{}  ·  {}", t.meta.artist, t.spec)
                     }
                     Some(t) => t.spec.clone(),
-                    None if has_library => "Select a track or press Play".to_string(),
-                    None => "Add files or open a playlist to begin".to_string(),
+                    None if has_library => lang
+                        .pick("Select a track or press Play", "请选择一首曲目或点击播放")
+                        .to_string(),
+                    None => lang
+                        .pick(
+                            "Add files or open a playlist to begin",
+                            "添加音频文件或打开播放列表开始聆听",
+                        )
+                        .to_string(),
                 };
                 let play_tone = if playing {
                     StudioKeyTone::Amber
@@ -1501,6 +1545,7 @@ impl LinvernoApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.lang;
         let m = &entry.meta;
         let path_str = m.path.display().to_string();
         let path_open = m.path.clone();
@@ -1513,21 +1558,9 @@ impl LinvernoApp {
         } else {
             format!("{} B", m.file_size)
         };
-        let disc_trk = match (m.disc_number, m.track_number) {
-            (d, t) if d > 0 && t > 0 => format!("Disc {d} · Track {t:02}"),
-            (0, t) if t > 0 => format!("Track {t:02}"),
-            _ => "—".to_string(),
-        };
-        let rg_track = match (m.rg_gain_db, m.rg_peak) {
-            (Some(g), Some(p)) => format!("{g:+.2} dB (peak {p:.4})"),
-            (Some(g), None) => format!("{g:+.2} dB"),
-            _ => "None".to_string(),
-        };
-        let rg_album = match (m.rg_album_gain_db, m.rg_album_peak) {
-            (Some(g), Some(p)) => format!("{g:+.2} dB (peak {p:.4})"),
-            (Some(g), None) => format!("{g:+.2} dB"),
-            _ => "None".to_string(),
-        };
+        let disc_trk = lang.format_disc_track(m.disc_number, m.track_number);
+        let rg_track = lang.format_rg_value(m.rg_gain_db, m.rg_peak);
+        let rg_album = lang.format_rg_value(m.rg_album_gain_db, m.rg_album_peak);
         let lufs_key = loudness::cache_key_for(
             &m.path,
             m.cue_start_secs.unwrap_or(0.0),
@@ -1535,10 +1568,11 @@ impl LinvernoApp {
         );
         let r128_str = match loudness::cache_get_key(&m.path, &lufs_key) {
             Some((lufs, pk_db)) => format!("{lufs:.2} LUFS  ·  Peak {pk_db:+.2} dBFS"),
-            None => "Not scanned".to_string(),
+            None => lang.pick("Not scanned", "未扫描").to_string(),
         };
 
         let info_row = |label: &'static str, val: String, mono: bool| {
+            let use_mono = mono && val.is_ascii();
             h_flex()
                 .w_full()
                 .items_start()
@@ -1555,7 +1589,7 @@ impl LinvernoApp {
                     div()
                         .flex_1()
                         .min_w(px(0.0))
-                        .when(mono, |d| d.font_family(FONT_MONO))
+                        .when(use_mono, |d| d.font_family(FONT_MONO))
                         .text_xs()
                         .text_color(pal.text)
                         .child(val),
@@ -1594,11 +1628,11 @@ impl LinvernoApp {
                             .border_color(pal.line.alpha(0.7))
                             .child(
                                 div()
-                                    .font_family(FONT_MONO)
+                                    .when(lang == Lang::En, |d| d.font_family(FONT_MONO))
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(pal.accent)
-                                    .child("TRACK INFORMATION"),
+                                    .child(lang.pick("TRACK INFORMATION", "曲目信息")),
                             )
                             .child(
                                 div()
@@ -1613,28 +1647,28 @@ impl LinvernoApp {
                                     .child("ESC"),
                             ),
                     )
-                    .child(info_row("Title", m.title.clone(), false))
+                    .child(info_row(lang.pick("Title", "标题"), m.title.clone(), false))
                     .child(info_row(
-                        "Artist",
+                        lang.pick("Artist", "艺术家"),
                         if m.artist.is_empty() { "—".into() } else { m.artist.clone() },
                         false,
                     ))
                     .child(info_row(
-                        "Album",
+                        lang.pick("Album", "专辑"),
                         if m.album.is_empty() { "—".into() } else { m.album.clone() },
                         false,
                     ))
-                    .child(info_row("Disc / Track", disc_trk, true))
-                    .child(info_row("Audio Spec", entry.spec.clone(), true))
+                    .child(info_row(lang.pick("Disc / Track", "碟片 / 音轨"), disc_trk, true))
+                    .child(info_row(lang.pick("Audio Spec", "音频规格"), entry.spec.clone(), true))
                     .child(info_row(
-                        "Duration / Size",
+                        lang.pick("Duration / Size", "时长 / 大小"),
                         format!("{}  ·  {}", fmt_time(m.duration_secs), size_str),
                         true,
                     ))
-                    .child(info_row("RG Track", rg_track, true))
-                    .child(info_row("RG Album", rg_album, true))
+                    .child(info_row(lang.pick("RG Track", "ReplayGain 单曲"), rg_track, true))
+                    .child(info_row(lang.pick("RG Album", "ReplayGain 专辑"), rg_album, true))
                     .child(info_row("EBU R128", r128_str, true))
-                    .child(info_row("File Path", path_str, true))
+                    .child(info_row(lang.pick("File Path", "文件路径"), path_str, true))
                     .child(
                         h_flex()
                             .w_full()
@@ -1653,7 +1687,10 @@ impl LinvernoApp {
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.text)
-                                            .child("Reveal in Explorer"),
+                                            .child(lang.pick(
+                                                "Reveal in Explorer",
+                                                "在资源管理器中显示",
+                                            )),
                                     ),
                             )
                             .child(
@@ -1669,7 +1706,7 @@ impl LinvernoApp {
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.accent)
-                                            .child("Close"),
+                                            .child(lang.pick("Close", "关闭")),
                                     ),
                             ),
                     ),

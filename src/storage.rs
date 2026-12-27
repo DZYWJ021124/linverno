@@ -22,10 +22,16 @@ fn default_split_spectrum_style() -> String {
     "bars".to_string()
 }
 
+fn default_language() -> String {
+    "en".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub dark: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
     pub volume_pct: f32,
     pub db_floor: f32,
     #[serde(default = "default_analyzer_view")]
@@ -60,6 +66,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             dark: true,
+            language: default_language(),
             volume_pct: 80.0,
             db_floor: -72.0,
             analyzer_view: default_analyzer_view(),

@@ -161,10 +161,10 @@ impl LinvernoApp {
         self.engine.clear_preload();
         if valid.len() == 1 {
             if let Some(t) = self.tracks.iter().find(|t| t.seq == valid[0]) {
-                self.status_hint = Some(format!("Play next: {}", t.meta.title));
+                self.status_hint = Some(self.lang.format_play_next_one(&t.meta.title));
             }
         } else {
-            self.status_hint = Some(format!("Play next: {} tracks", valid.len()));
+            self.status_hint = Some(self.lang.format_play_next_many(valid.len()));
         }
         cx.notify();
     }
@@ -186,7 +186,7 @@ impl LinvernoApp {
             self.preloaded_for_seq = None;
             self.engine.clear_preload();
         }
-        self.status_hint = Some(format!("Up Next: {} queued", self.up_next.len()));
+        self.status_hint = Some(self.lang.format_up_next_queued(self.up_next.len()));
         cx.notify();
     }
 
@@ -257,7 +257,11 @@ impl LinvernoApp {
         self.up_next.clear();
         self.preloaded_for_seq = None;
         self.engine.clear_preload();
-        self.status_hint = Some("Up Next queue cleared".into());
+        self.status_hint = Some(
+            self.lang
+                .pick("Up Next queue cleared", "已清空待播队列")
+                .into(),
+        );
         cx.notify();
     }
 

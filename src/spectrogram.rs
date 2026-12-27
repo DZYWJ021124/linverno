@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use gpui_kit::*;
 
-use crate::fonts::FONT_MONO;
+use crate::fonts::mono_canvas_font;
+use crate::i18n::Lang;
 use crate::spectrum::{
     DB_CEIL, HIRES_TOTAL, SpectrumState, fft_hairline_px, format_freq_hz, freq_grid,
     hires_col_freq_bounds,
@@ -212,6 +213,7 @@ pub fn render_fused_spec_canvas(
     sono: Rc<RefCell<SpectrogramState>>,
     tex_cache: Rc<RefCell<SpectrogramTexCache>>,
     hover_pos: Option<Point<Pixels>>,
+    lang: Lang,
     pal: Palette,
 ) -> impl IntoElement {
     canvas(
@@ -262,8 +264,7 @@ pub fn render_fused_spec_canvas(
                 seam_x - norm * reach
             };
 
-            let mut font = window.text_style().font();
-            font.family = FONT_MONO.into();
+            let font = mono_canvas_font(window, FontWeight::NORMAL);
             let line_w_phys = scale.round().max(1.0);
             let line_w = line_w_phys / scale;
 
@@ -460,14 +461,28 @@ pub fn render_fused_spec_canvas(
             });
 
             // 6. Bottom time-flow labels under Spectrogram (`NOW →` ... `PAST (-12s)`)
-            paint_mono_text(window, cx, &font, 10.0, pal.accent, "NOW →", seam_x + 4.0, base_y + 6.0, MonoAlign::Left);
+            paint_mono_text(
+                window,
+                cx,
+                &font,
+                10.0,
+                pal.accent,
+                lang.pick("NOW →", "当前 →"),
+                seam_x + 4.0,
+                base_y + 6.0,
+                MonoAlign::Left,
+            );
             paint_mono_text(
                 window,
                 cx,
                 &font,
                 10.0,
                 pal.muted,
-                format!("PAST (-{:.0}s)", (SONO_COLS as f32) * SONO_STEP_SECS),
+                format!(
+                    "{} (-{:.0}s)",
+                    lang.pick("PAST", "过去"),
+                    (SONO_COLS as f32) * SONO_STEP_SECS
+                ),
                 x0 + total_w,
                 base_y + 6.0,
                 MonoAlign::Right,
@@ -481,7 +496,7 @@ pub fn render_fused_spec_canvas(
                     &font,
                     11.5,
                     pal.muted.alpha(0.65),
-                    "AWAITING SIGNAL  ·  DROP AUDIO FILES OR OPEN LIBRARY",
+                    lang.awaiting_signal_watermark(),
                     seam_x + sono_w * 0.5,
                     y0 + area_h * 0.5 - 7.0,
                     MonoAlign::Center,

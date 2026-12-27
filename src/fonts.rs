@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::io::Read;
 
 use flate2::read::DeflateDecoder;
-use gpui_kit::{App, FontFallbacks};
+use gpui_kit::{App, Font, FontFallbacks, FontWeight, Window};
 
 /// App brand wordmark ("L'inverno"): Cormorant Garamond Bold Italic.
 pub const FONT_BRAND: &str = "Cormorant Garamond";
@@ -12,6 +12,26 @@ pub const FONT_TITLE: &str = "Pa1 Serif SC";
 pub const FONT_UI: &str = "Noto Sans SC";
 /// Crisp tabular monospace telemetry (dB volume, timecodes, NORM gain badge, SPEC column): Roboto Mono.
 pub const FONT_MONO: &str = "Roboto Mono";
+
+/// Sans-serif CJK fallback chain for `FONT_MONO` (`Roboto Mono` is an ASCII/Latin subset) so any
+/// mixed telemetry/canvas string containing Chinese characters renders in bundled `Noto Sans SC`
+/// instead of falling back to Windows system `SimSun` / `Microsoft YaHei`.
+pub fn mono_font_fallbacks() -> FontFallbacks {
+    static FALLBACKS: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
+    FALLBACKS
+        .get_or_init(|| FontFallbacks::from_fonts(vec![FONT_UI.to_string()]))
+        .clone()
+}
+
+/// Builds a `FONT_MONO` (`Roboto Mono`) canvas `Font` pre-configured with `mono_font_fallbacks()`
+/// (`Noto Sans SC`) so ASCII digits/units remain tabular monospace while CJK glyphs stay crisp.
+pub fn mono_canvas_font(window: &Window, weight: FontWeight) -> Font {
+    let mut font = window.text_style().font();
+    font.family = FONT_MONO.into();
+    font.weight = weight;
+    font.fallbacks = Some(mono_font_fallbacks());
+    font
+}
 
 /// Serif fallback chain for `FONT_TITLE` (`Pa1 Serif SC`) so characters outside the CJK/ASCII
 /// subset (e.g. Greek `Λ Ω Δ Σ`, Cyrillic, Extended Latin, math symbols `∧`) stay in matching

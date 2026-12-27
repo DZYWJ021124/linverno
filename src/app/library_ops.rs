@@ -183,7 +183,11 @@ impl LinvernoApp {
 
         let existing: HashSet<String> = self.tracks.iter().map(|t| t.path_key.clone()).collect();
         let first_input_key = inputs.first().map(|p| crate::library::canonical_key(p));
-        self.status_hint = Some("Scanning audio files...".into());
+        self.status_hint = Some(
+            self.lang
+                .pick("Scanning audio files...", "正在扫描音频文件…")
+                .into(),
+        );
         cx.notify();
 
         let win_handle = window.window_handle();
@@ -212,11 +216,7 @@ impl LinvernoApp {
                         }
                         this.mark_library_dirty();
                         this.persist_library();
-                        this.status_hint = Some(if skipped > 0 {
-                            format!("+{added_count} added · {skipped} skipped")
-                        } else {
-                            format!("+{added_count} added")
-                        });
+                        this.status_hint = Some(this.lang.format_added_hint(added_count, skipped));
                         if force_play_first {
                             let target = first_new_seq.or_else(|| {
                                 first_input_key.as_ref().and_then(|k| {
@@ -244,6 +244,7 @@ impl LinvernoApp {
 
     pub(crate) fn open_add_files_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let start_dir = self.last_dir.clone();
+        let lang = self.lang;
         let win_handle = window.window_handle();
         cx.spawn(async move |weak, cx| {
             let picked = cx
@@ -251,13 +252,16 @@ impl LinvernoApp {
                 .spawn(async move {
                     let mut dlg = rfd::FileDialog::new()
                         .add_filter(
-                            "Audio & Playlists",
+                            lang.pick("Audio & Playlists", "音频与播放列表"),
                             &[
                                 "flac", "wav", "mp3", "m4a", "alac", "aac", "ogg", "aiff", "aif",
                                 "dsf", "dff", "m3u", "m3u8", "pls", "cue",
                             ],
                         )
-                        .add_filter("Playlists & CUE", &["m3u8", "m3u", "pls", "cue"]);
+                        .add_filter(
+                            lang.pick("Playlists & CUE", "播放列表与 CUE"),
+                            &["m3u8", "m3u", "pls", "cue"],
+                        );
                     if let Some(dir) = start_dir {
                         if dir.exists() {
                             dlg = dlg.set_directory(dir);
@@ -316,15 +320,22 @@ impl LinvernoApp {
         cx: &mut Context<Self>,
     ) {
         let start_dir = self.last_dir.clone();
+        let lang = self.lang;
         let win_handle = window.window_handle();
         cx.spawn(async move |weak, cx| {
             let picked = cx
                 .background_executor()
                 .spawn(async move {
                     let mut dlg = rfd::FileDialog::new()
-                        .set_title("New Library from Standard Playlist")
+                        .set_title(lang.pick(
+                            "New Library from Standard Playlist",
+                            "从标准播放列表新建曲库",
+                        ))
                         .add_filter(
-                            "Standard Playlists (*.m3u8, *.m3u, *.pls, *.cue)",
+                            lang.pick(
+                                "Standard Playlists (*.m3u8, *.m3u, *.pls, *.cue)",
+                                "标准播放列表 (*.m3u8, *.m3u, *.pls, *.cue)",
+                            ),
                             &["m3u8", "m3u", "pls", "cue"],
                         );
                     if let Some(dir) = start_dir {
@@ -363,7 +374,7 @@ impl LinvernoApp {
             .and_then(|n| n.to_str())
             .unwrap_or("playlist")
             .to_string();
-        self.status_hint = Some(format!("Loading {file_label}…"));
+        self.status_hint = Some(self.lang.format_loading_file(&file_label));
         cx.notify();
 
         let win_handle = window.window_handle();
@@ -376,11 +387,10 @@ impl LinvernoApp {
                 let _ = win_handle.update(app, |_, window, app| {
                     let _ = weak.update(app, |this, cx| {
                         if result.metas.is_empty() {
-                            this.status_hint = Some(if result.missing_count > 0 {
-                                format!("No reachable files in {file_label} ({} missing)", result.missing_count)
-                            } else {
-                                format!("No playable tracks found in {file_label}")
-                            });
+                            this.status_hint = Some(
+                                this.lang
+                                    .format_playlist_empty(&file_label, result.missing_count),
+                            );
                             cx.notify();
                             return;
                         }
@@ -420,11 +430,11 @@ impl LinvernoApp {
                         }
 
                         let loaded = this.tracks.len();
-                        this.status_hint = Some(if result.missing_count > 0 {
-                            format!("Loaded {loaded} tracks · {} missing", result.missing_count)
-                        } else {
-                            format!("Loaded {loaded} tracks · {file_label}")
-                        });
+                        this.status_hint = Some(this.lang.format_playlist_loaded(
+                            loaded,
+                            result.missing_count,
+                            &file_label,
+                        ));
                         this.persist_library();
                         this.persist_settings();
                         if this.page != Page::Library {
@@ -446,15 +456,22 @@ impl LinvernoApp {
         cx: &mut Context<Self>,
     ) {
         let start_dir = self.last_dir.clone();
+        let lang = self.lang;
         let win_handle = window.window_handle();
         cx.spawn(async move |weak, cx| {
             let picked = cx
                 .background_executor()
                 .spawn(async move {
                     let mut dlg = rfd::FileDialog::new()
-                        .set_title("Import Playlist into Library")
+                        .set_title(lang.pick(
+                            "Import Playlist into Library",
+                            "导入播放列表到曲库",
+                        ))
                         .add_filter(
-                            "Standard Playlists (*.m3u8, *.m3u, *.pls, *.cue)",
+                            lang.pick(
+                                "Standard Playlists (*.m3u8, *.m3u, *.pls, *.cue)",
+                                "标准播放列表 (*.m3u8, *.m3u, *.pls, *.cue)",
+                            ),
                             &["m3u8", "m3u", "pls", "cue"],
                         );
                     if let Some(dir) = start_dir {
@@ -520,12 +537,13 @@ impl LinvernoApp {
         };
 
         if metas.is_empty() {
-            self.status_hint = Some("No tracks to export".into());
+            self.status_hint = Some(self.lang.pick("No tracks to export", "没有可导出的曲目").into());
             cx.notify();
             return;
         }
 
         let start_dir = self.last_dir.clone();
+        let lang = self.lang;
         let default_name = match scope {
             PlaylistExportScope::Selected => "L'inverno Selection.m3u8",
             PlaylistExportScope::VisibleFiltered => "L'inverno Filtered.m3u8",
@@ -538,11 +556,23 @@ impl LinvernoApp {
                 .background_executor()
                 .spawn(async move {
                     let mut dlg = rfd::FileDialog::new()
-                        .set_title("Export Standard Playlist")
+                        .set_title(lang.pick("Export Standard Playlist", "导出标准播放列表"))
                         .set_file_name(default_name)
-                        .add_filter("Extended M3U8 Playlist (*.m3u8)", &["m3u8"])
-                        .add_filter("M3U Playlist (*.m3u)", &["m3u"])
-                        .add_filter("PLS Playlist (*.pls)", &["pls"]);
+                        .add_filter(
+                            lang.pick(
+                                "Extended M3U8 Playlist (*.m3u8)",
+                                "扩展 M3U8 播放列表 (*.m3u8)",
+                            ),
+                            &["m3u8"],
+                        )
+                        .add_filter(
+                            lang.pick("M3U Playlist (*.m3u)", "M3U 播放列表 (*.m3u)"),
+                            &["m3u"],
+                        )
+                        .add_filter(
+                            lang.pick("PLS Playlist (*.pls)", "PLS 播放列表 (*.pls)"),
+                            &["pls"],
+                        );
                     if let Some(dir) = start_dir {
                         if dir.exists() {
                             dlg = dlg.set_directory(dir);
@@ -578,14 +608,12 @@ impl LinvernoApp {
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("playlist");
                             this.status_hint = Some(match write_res {
-                                Ok(stats) if stats.cue_collapsed > 0 => format!(
-                                    "Exported {} files → {file_label} ({} CUE slices merged)",
-                                    stats.written, stats.cue_collapsed
+                                Ok(stats) => this.lang.format_export_done(
+                                    stats.written,
+                                    stats.cue_collapsed,
+                                    file_label,
                                 ),
-                                Ok(stats) => {
-                                    format!("Exported {} tracks → {file_label}", stats.written)
-                                }
-                                Err(e) => format!("Export failed: {e}"),
+                                Err(e) => this.lang.format_export_failed(&e),
                             });
                             cx.notify();
                         });
@@ -717,7 +745,7 @@ impl LinvernoApp {
         }
 
         if removed_count > 0 {
-            self.status_hint = Some(format!("-{removed_count} removed"));
+            self.status_hint = Some(self.lang.format_removed_hint(removed_count));
         }
         self.preloaded_for_seq = None;
         self.engine.clear_preload();
@@ -757,7 +785,7 @@ impl LinvernoApp {
         self.mark_library_dirty();
         self.preloaded_for_seq = None;
         self.engine.clear_preload();
-        self.status_hint = Some(format!("-{count} offline cleaned"));
+        self.status_hint = Some(self.lang.format_offline_cleaned_hint(count));
         self.persist_library();
         window.focus(&self.focus_handle, cx);
         cx.notify();

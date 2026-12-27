@@ -3,7 +3,8 @@ use std::sync::{Arc, OnceLock};
 
 use gpui_kit::*;
 
-use crate::fonts::FONT_MONO;
+use crate::fonts::mono_canvas_font;
+use crate::i18n::Lang;
 use crate::spectrum::normalize_db_floor;
 use crate::theme::{Palette, lerp_color};
 use crate::ui::{
@@ -56,11 +57,14 @@ impl AnalyzerViewMode {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Split => "Split (Spectrum + Field)",
-            Self::Spectrum => "Spectrum + Spectrogram",
-            Self::Loudness => "Loudness & Dynamics (LUFS)",
+    pub fn label_for(self, lang: Lang) -> &'static str {
+        match (lang, self) {
+            (Lang::En, Self::Split) => "Split (Spectrum + Field)",
+            (Lang::En, Self::Spectrum) => "Spectrum + Spectrogram",
+            (Lang::En, Self::Loudness) => "Loudness & Dynamics (LUFS)",
+            (Lang::Zh, Self::Split) => "SPLIT（频谱 + 声场）",
+            (Lang::Zh, Self::Spectrum) => "SPEC（频谱 + 声谱图）",
+            (Lang::Zh, Self::Loudness) => "LUFS（响度与动态）",
         }
     }
 
@@ -566,6 +570,7 @@ struct StereoPainter<'a, 'w, 'c> {
     sig_active: bool,
     font: &'a Font,
     font_bold: &'a Font,
+    lang: Lang,
     pal: Palette,
     d: f32,
 }
@@ -1053,7 +1058,15 @@ impl<'a, 'w, 'c> StereoPainter<'a, 'w, 'c> {
         } else {
             "—".into()
         };
-        self.draw_text(true, 9.5, self.pal.muted, "PHASE CORRELATION", x, y, StereoTextAlign::Left);
+        self.draw_text(
+            true,
+            9.5,
+            self.pal.muted,
+            self.lang.pick("PHASE CORRELATION", "相位相关性"),
+            x,
+            y,
+            StereoTextAlign::Left,
+        );
         self.draw_text(true, 10.5, corr_col, corr_str, x + w, y - 0.5, StereoTextAlign::Right);
         self.paint_bipolar_bar(x, y + 15.0, w, 9.0, corr_val, corr_col);
         self.draw_text(false, 8.5, self.pal.danger.alpha(0.75), "-1", x, y + 27.0, StereoTextAlign::Left);
@@ -1068,7 +1081,15 @@ impl<'a, 'w, 'c> StereoPainter<'a, 'w, 'c> {
         } else {
             "—".into()
         };
-        self.draw_text(true, 9.5, self.pal.muted, "L / R BALANCE", x, y, StereoTextAlign::Left);
+        self.draw_text(
+            true,
+            9.5,
+            self.pal.muted,
+            self.lang.pick("L / R BALANCE", "左右平衡 (L/R)"),
+            x,
+            y,
+            StereoTextAlign::Left,
+        );
         self.draw_text(true, 10.0, self.pal.accent, bal_str, x + w, y - 0.5, StereoTextAlign::Right);
         self.paint_bipolar_bar(x, y + 15.0, w, 8.0, self.state.balance, self.pal.accent);
         self.draw_text(false, 8.5, self.pal.muted, "L", x, y + 26.0, StereoTextAlign::Left);
@@ -1095,7 +1116,15 @@ impl<'a, 'w, 'c> StereoPainter<'a, 'w, 'c> {
         } else {
             format!("{wid_pct}%").into()
         };
-        self.draw_text(true, 9.5, self.pal.muted, "STEREO WIDTH", x, y, StereoTextAlign::Left);
+        self.draw_text(
+            true,
+            9.5,
+            self.pal.muted,
+            self.lang.pick("STEREO WIDTH", "声场宽度"),
+            x,
+            y,
+            StereoTextAlign::Left,
+        );
         self.draw_text(true, 10.0, wid_col, wid_tag, x + w, y - 0.5, StereoTextAlign::Right);
         self.paint_unipolar_bar(
             x,
@@ -1145,7 +1174,15 @@ impl<'a, 'w, 'c> StereoPainter<'a, 'w, 'c> {
 
     fn paint_band_phase_block(&mut self, x: f32, y: f32, w: f32, row_h: f32) -> f32 {
         let high_col = high_band_color(self.pal);
-        self.draw_text(true, 9.0, self.pal.muted, "BAND PHASE", x, y, StereoTextAlign::Left);
+        self.draw_text(
+            true,
+            9.0,
+            self.pal.muted,
+            self.lang.pick("BAND PHASE", "分频相位"),
+            x,
+            y,
+            StereoTextAlign::Left,
+        );
         let mut cur_y = y + 15.0;
         for (lbl, band_col, cval) in [
             ("LOW   20–250 Hz", self.pal.amber, self.state.corr_low),
@@ -1235,6 +1272,7 @@ pub fn render_stereo_canvas(
     state: Arc<StereoState>,
     hover_pos: Option<Point<Pixels>>,
     layout: StereoLayout,
+    lang: Lang,
     pal: Palette,
 ) -> impl IntoElement {
     canvas(
@@ -1250,10 +1288,8 @@ pub fn render_stereo_canvas(
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
 
-            let mut font = window.text_style().font();
-            font.family = FONT_MONO.into();
-            let mut font_bold = font.clone();
-            font_bold.weight = FontWeight::BOLD;
+            let font = mono_canvas_font(window, FontWeight::NORMAL);
+            let font_bold = mono_canvas_font(window, FontWeight::BOLD);
             let sig_active = state.rms > 2e-4;
 
             let mut painter = StereoPainter {
@@ -1263,6 +1299,7 @@ pub fn render_stereo_canvas(
                 sig_active,
                 font: &font,
                 font_bold: &font_bold,
+                lang,
                 pal,
                 d,
             };
@@ -1456,7 +1493,9 @@ mod tests {
         assert_eq!(AnalyzerViewMode::from_str("dynamics"), AnalyzerViewMode::Loudness);
         for &mode in &AnalyzerViewMode::ALL {
             assert_eq!(AnalyzerViewMode::from_str(mode.as_str()), mode);
-            assert!(!mode.label().is_empty());
+            for &lang in &crate::i18n::Lang::ALL {
+                assert!(!mode.label_for(lang).is_empty());
+            }
             assert!(!mode.short_label().is_empty());
         }
         assert_eq!(AnalyzerViewMode::Split.next(), AnalyzerViewMode::Spectrum);

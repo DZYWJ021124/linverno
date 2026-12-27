@@ -219,6 +219,8 @@ impl LinvernoApp {
             self.spectrogram
                 .borrow_mut()
                 .step(dt, self.snap.is_playing, &self.spectrum);
+            self.loudness
+                .step(dt, self.snap.is_playing, &self.snap.loudness);
             if self.analyzer_view.shows_stereo() {
                 self.stereo.step(
                     dt,

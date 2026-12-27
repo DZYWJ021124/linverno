@@ -562,22 +562,31 @@ impl FftAnalyzer {
 
         // Feed DAC-aligned stereo frames continuously into the live EBU R128 loudness & True Peak
         // meter (always runs cheaply during playback so switching to `LUFS` shows live history).
+        // Guard against sub-ms Shared WASAPI padding-interpolation jitter so samples are never double-fed.
         self.live_loudness.set_sample_rate(sample_rate);
-        let lufs_start = if self.last_lufs_pos > 0
-            && center >= self.last_lufs_pos
-            && (center - self.last_lufs_pos) <= max_scan_back
+        let jitter_guard = (sample_rate as i64 / 20).max(512);
+        if self.last_lufs_pos > 0
+            && center < self.last_lufs_pos
+            && (self.last_lufs_pos - center) <= jitter_guard
         {
-            self.last_lufs_pos.max(oldest)
+            self.live_loudness.refresh_phase();
         } else {
-            // Initial frame after start/resume/seek: step back at most ~20 ms
-            (center - (sample_rate as i64 / 50).max(256)).max(oldest)
-        };
-        for idx in lufs_start..center {
-            let [vl, vr] = self.lr_ring[(idx as usize) & mask];
-            self.live_loudness.push_stereo(vl, vr);
+            let lufs_start = if self.last_lufs_pos > 0
+                && center >= self.last_lufs_pos
+                && (center - self.last_lufs_pos) <= max_scan_back
+            {
+                self.last_lufs_pos.max(oldest)
+            } else {
+                // Initial frame after start/resume/seek: step back at most ~20 ms
+                (center - (sample_rate as i64 / 50).max(256)).max(oldest)
+            };
+            for idx in lufs_start..center {
+                let [vl, vr] = self.lr_ring[(idx as usize) & mask];
+                self.live_loudness.push_stereo(vl, vr);
+            }
+            self.live_loudness.refresh_phase();
+            self.last_lufs_pos = center;
         }
-        self.live_loudness.refresh_phase();
-        self.last_lufs_pos = center;
 
         // Brief ~62 ms latch so 30/60 FPS UI snapshots never miss a transient over
         // while still turning off crisply right after the hit.

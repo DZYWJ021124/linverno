@@ -1,6 +1,10 @@
+use std::sync::Arc;
+
 use gpui_kit::*;
 
-use crate::audio::loudness::{LUFS_HISTORY_LEN, LiveLoudnessSnapshot};
+use crate::audio::loudness::{
+    LUFS_HISTORY_LEN, LUFS_POINT_SECS, LiveLoudnessSnapshot, LoudnessPoint,
+};
 use crate::fonts::FONT_MONO;
 use crate::spectrum::trace_exact_curve_x;
 use crate::stereo::high_band_color;
@@ -9,6 +13,117 @@ use crate::ui::{lerp_f32, paint_3d_unipolar_meter, pal_darkness};
 
 const LUFS_MIN_DB: f32 = -42.0;
 const LUFS_MAX_DB: f32 = 0.0;
+
+/// UI-side frame-rate-matched loudness display state (mirroring `SpectrumState` and `StereoState`).
+/// Stepped on every display VSync frame in `on_animation_frame(dt)` so the 36 s scrolling curve,
+/// 3D telemetry meters, and live numeric readouts track the active Refresh Rate (`30 / 60 / 90 /
+/// 120 / MAX` up to 240+ FPS) smoothly with zero 10 Hz / 60 Hz stairstepping.
+#[derive(Clone)]
+pub struct LoudnessState {
+    pub st_lufs: f32,
+    pub mom_lufs: f32,
+    pub int_lufs: f32,
+    pub lra_lu: f32,
+    pub cur_tp_dbtp: f32,
+    pub max_tp_dbtp: f32,
+    pub psr_lu: f32,
+    pub sub_phase: f32,
+    pub has_signal: bool,
+    pub has_integrated: bool,
+    pub has_lra: bool,
+    pub history: Arc<Vec<LoudnessPoint>>,
+    last_history_ver: u64,
+}
+
+impl Default for LoudnessState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoudnessState {
+    pub fn new() -> Self {
+        Self {
+            st_lufs: -70.0,
+            mom_lufs: -70.0,
+            int_lufs: -70.0,
+            lra_lu: 0.0,
+            cur_tp_dbtp: -96.0,
+            max_tp_dbtp: -96.0,
+            psr_lu: 0.0,
+            sub_phase: 0.0,
+            has_signal: false,
+            has_integrated: false,
+            has_lra: false,
+            history: Arc::new(Vec::new()),
+            last_history_ver: 0,
+        }
+    }
+
+    pub fn step(&mut self, dt: f32, playing: bool, src: &LiveLoudnessSnapshot) {
+        // Hard reset (Stop / Load / Seek / Gapless track change)
+        if !src.has_signal && src.history.is_empty() {
+            if self.has_signal || !self.history.is_empty() || self.last_history_ver != src.history_ver
+            {
+                *self = Self::new();
+                self.last_history_ver = src.history_ver;
+            }
+            return;
+        }
+
+        let was_signal = self.has_signal;
+        self.has_signal = src.has_signal;
+        self.has_integrated = src.has_integrated;
+        self.has_lra = src.has_lra;
+        self.int_lufs = src.int_lufs;
+        self.lra_lu = src.lra_lu;
+        self.max_tp_dbtp = src.max_tp_dbtp;
+
+        let dt_c = dt.clamp(0.001, 0.1);
+        let ver_changed = src.history_ver != self.last_history_ver;
+        if ver_changed {
+            self.last_history_ver = src.history_ver;
+            self.history = Arc::clone(&src.history);
+            self.sub_phase = src.sub_phase.clamp(0.0, 0.999);
+        } else if playing {
+            // Advance scroll phase smoothly every VSync frame, phase-locked to the audio clock
+            // without ever stepping backward within the same `history_ver`.
+            let step_p = dt_c / LUFS_POINT_SECS;
+            let pred = (self.sub_phase + step_p).clamp(0.0, 0.999);
+            let target = src.sub_phase.clamp(0.0, 0.999);
+            self.sub_phase = if target >= pred {
+                pred + (target - pred) * 0.35
+            } else if (pred - target) > 0.25 {
+                self.sub_phase + step_p * 0.35
+            } else {
+                pred
+            }
+            .clamp(0.0, 0.999);
+        }
+
+        if !was_signal && src.has_signal {
+            // Snap cleanly on first audible signal (no slow ramp up from -70 LUFS)
+            self.st_lufs = src.st_lufs;
+            self.mom_lufs = src.mom_lufs;
+            self.cur_tp_dbtp = src.cur_tp_dbtp;
+            self.psr_lu = src.psr_lu;
+        } else if playing {
+            // Ultra-responsive frame-rate-independent tracking of 300 Hz audio updates
+            let k_fast = 1.0 - (-dt_c / 0.016).exp();
+            self.st_lufs += (src.st_lufs - self.st_lufs) * k_fast;
+            self.mom_lufs += (src.mom_lufs - self.mom_lufs) * k_fast;
+            self.psr_lu += (src.psr_lu - self.psr_lu) * k_fast;
+
+            // Instant peak attack + smooth 120 ms ballistic release for live True Peak readout
+            if src.cur_tp_dbtp >= self.cur_tp_dbtp {
+                self.cur_tp_dbtp = src.cur_tp_dbtp;
+            } else {
+                let k_rel = 1.0 - (-dt_c / 0.12).exp();
+                self.cur_tp_dbtp += (src.cur_tp_dbtp - self.cur_tp_dbtp) * k_rel;
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum TextAlignH {
@@ -63,7 +178,7 @@ fn draw_mono(
 /// - **Right (`216 px`)**: Sculpted 3D studio telemetry sidebar (`SHORT-TERM`, `MOMENTARY`,
 ///   `INTEGRATED`, `LRA RANGE`, `DYNAMICS (PSR)`, and `TRUE PEAK`).
 pub fn render_loudness_canvas(
-    snap: LiveLoudnessSnapshot,
+    snap: LoudnessState,
     target_lufs: f32,
     has_content: bool,
     hover_pos: Option<Point<Pixels>>,
@@ -201,15 +316,14 @@ pub fn render_loudness_canvas(
                 TextAlignH::Left,
             );
 
-            // 4. Rolling EBU R128 curves (`history` committed at 100 ms, smoothly shifted left by
-            //    `snap.sub_phase` at ~166 Hz, with live 60 Hz head pinned right at `NOW`)
+            // 4. Rolling EBU R128 curves (`history` committed at 50 ms / 20 Hz, shifted left on
+            //    every display frame by `snap.sub_phase`, with live 300 Hz head pinned at `NOW`)
             let hist = &snap.history;
             let high_col = high_band_color(pal);
             let n_hist = hist.len();
             if n_hist >= 1 {
                 let max_slots = (LUFS_HISTORY_LEN - 1) as f32;
                 let phase = snap.sub_phase.clamp(0.0, 0.999);
-                let has_live_head = phase > 0.02;
 
                 let mut st_pts = Vec::with_capacity(n_hist + 1);
                 let mut mom_pts = Vec::with_capacity(n_hist + 1);
@@ -220,7 +334,7 @@ pub fn render_loudness_canvas(
                     let age = (n_hist - 1 - i) as f32 + phase;
                     if age > max_slots {
                         // Interpolate exact clip crossing at the left boundary (`x = gx0`) so
-                        // the curve glides smoothly out the left wall with zero 100 ms jitter.
+                        // the curve glides smoothly out the left wall with zero jitter.
                         if let Some(next_pt) = hist.get(i + 1) {
                             let next_age = (n_hist - 1 - (i + 1)) as f32 + phase;
                             if next_age <= max_slots {
@@ -242,12 +356,31 @@ pub fn render_loudness_canvas(
                     tp_pts.push((x, y_for_db(pt.tp_dbtp)));
                     tp_over_flags.push(pt.tp_dbtp > -1.0);
                 }
-                if has_live_head {
-                    let x_now = gx0 + gw;
-                    st_pts.push((x_now, y_for_db(snap.st_lufs)));
-                    mom_pts.push((x_now, y_for_db(snap.mom_lufs)));
-                    tp_pts.push((x_now, y_for_db(snap.cur_tp_dbtp)));
-                    tp_over_flags.push(snap.cur_tp_dbtp > -1.0);
+
+                // Always pin live right-edge head smoothly to `NOW` without creating degenerate slivers
+                let x_now = gx0 + gw;
+                let live_st = (x_now, y_for_db(snap.st_lufs));
+                let live_mom = (x_now, y_for_db(snap.mom_lufs));
+                let live_tp = (x_now, y_for_db(snap.cur_tp_dbtp));
+                let live_over = snap.cur_tp_dbtp > -1.0;
+                if let Some(last) = st_pts.last_mut() {
+                    if (x_now - last.0) < 0.35 {
+                        *last = live_st;
+                        if let Some(m) = mom_pts.last_mut() {
+                            *m = live_mom;
+                        }
+                        if let Some(t) = tp_pts.last_mut() {
+                            *t = live_tp;
+                        }
+                        if let Some(f) = tp_over_flags.last_mut() {
+                            *f = *f || live_over;
+                        }
+                    } else {
+                        st_pts.push(live_st);
+                        mom_pts.push(live_mom);
+                        tp_pts.push(live_tp);
+                        tp_over_flags.push(live_over);
+                    }
                 }
 
                 let n_pts = st_pts.len();
@@ -355,7 +488,7 @@ pub fn render_loudness_canvas(
                                     border_style: BorderStyle::Solid,
                                 });
 
-                                let age_s = (age_slots as f32 + phase) * 0.1;
+                                let age_s = (age_slots as f32 + phase) * LUFS_POINT_SECS;
                                 let readout = format!(
                                     "-{age_s:.1}s  ·  ST {:.1}  ·  MOM {:.1}  ·  TP {:+.1}  ·  PSR {:.1} LU",
                                     pt.st_lufs, pt.mom_lufs, pt.tp_dbtp, pt.psr_lu
@@ -674,4 +807,72 @@ pub fn render_loudness_canvas(
         },
     )
     .size_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::LoudnessState;
+    use crate::audio::loudness::{LiveLoudnessSnapshot, LoudnessPoint};
+
+    #[test]
+    fn loudness_state_advances_smoothly_at_high_refresh_and_resets_cleanly() {
+        let mut st = LoudnessState::new();
+        let pt = LoudnessPoint {
+            st_lufs: -18.0,
+            mom_lufs: -16.0,
+            tp_dbtp: -2.0,
+            psr_lu: 14.0,
+        };
+        let mut src = LiveLoudnessSnapshot {
+            st_lufs: -18.0,
+            mom_lufs: -16.0,
+            int_lufs: -18.0,
+            lra_lu: 6.5,
+            cur_tp_dbtp: -2.0,
+            max_tp_dbtp: -1.5,
+            psr_lu: 14.0,
+            sub_phase: 0.0,
+            history_ver: 1,
+            has_signal: true,
+            has_integrated: true,
+            has_lra: true,
+            history: Arc::new(vec![pt]),
+        };
+
+        // First frame snaps cleanly to live audio signal (no ramp up from -70 LUFS)
+        st.step(1.0 / 144.0, true, &src);
+        assert!((st.st_lufs - (-18.0)).abs() < 1e-4);
+        assert_eq!(st.sub_phase, 0.0);
+
+        // Consecutive 240 Hz frames advance `sub_phase` monotonically even between engine hops
+        let mut prev_phase = st.sub_phase;
+        for _ in 0..6 {
+            st.step(1.0 / 240.0, true, &src);
+            assert!(
+                st.sub_phase > prev_phase,
+                "240 Hz frame must advance sub_phase smoothly: {prev_phase} -> {}",
+                st.sub_phase
+            );
+            prev_phase = st.sub_phase;
+        }
+
+        // Instant peak attack + smooth ballistic decay
+        src.cur_tp_dbtp = -0.3;
+        st.step(1.0 / 144.0, true, &src);
+        assert!((st.cur_tp_dbtp - (-0.3)).abs() < 1e-4);
+        src.cur_tp_dbtp = -12.0;
+        st.step(1.0 / 144.0, true, &src);
+        assert!(st.cur_tp_dbtp < -0.3 && st.cur_tp_dbtp > -6.0);
+
+        // Reset snapshot clears display cleanly
+        let reset_snap = LiveLoudnessSnapshot {
+            history_ver: 2,
+            ..LiveLoudnessSnapshot::default()
+        };
+        st.step(1.0 / 144.0, false, &reset_snap);
+        assert!(!st.has_signal);
+        assert!(st.history.is_empty());
+    }
 }

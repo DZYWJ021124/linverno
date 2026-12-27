@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,6 +42,7 @@ struct PlaybackWorker {
     devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
     fft_active: Arc<AtomicBool>,
     stereo_active: Arc<AtomicBool>,
+    analysis_interval_ms: Arc<AtomicU32>,
     scan_gen: Arc<AtomicU64>,
     playing_flag: Arc<AtomicBool>,
     event_gen: Arc<AtomicU64>,
@@ -97,6 +98,7 @@ impl PlaybackWorker {
         devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
         fft_active: Arc<AtomicBool>,
         stereo_active: Arc<AtomicBool>,
+        analysis_interval_ms: Arc<AtomicU32>,
         scan_gen: Arc<AtomicU64>,
         playing_flag: Arc<AtomicBool>,
         event_gen: Arc<AtomicU64>,
@@ -116,6 +118,7 @@ impl PlaybackWorker {
             devices,
             fft_active,
             stereo_active,
+            analysis_interval_ms,
             scan_gen,
             playing_flag,
             event_gen,
@@ -1029,10 +1032,15 @@ impl PlaybackWorker {
         };
         let mut fade_rem = self.fade_out.as_ref().map_or(0, |fo| fo.rem);
 
+        let interval_ms = self
+            .analysis_interval_ms
+            .load(Ordering::Relaxed)
+            .clamp(4, 16) as u64;
+
         if let (Some(s), Some(src)) = (self.stream.as_mut(), self.source.as_mut()) {
-            let wait_ms = 6_u64
+            let wait_ms = interval_ms
                 .saturating_sub(self.last_fft_t.elapsed().as_millis() as u64)
-                .clamp(1, 6) as u32;
+                .clamp(1, interval_ms) as u32;
             let should_write = if let Some(ref ev) = s.event {
                 let signaled = ev.wait_for_event(wait_ms).is_ok();
                 should_write_after_wait(s.is_exclusive_events, signaled)
@@ -1115,7 +1123,7 @@ impl PlaybackWorker {
 
         if !lost
             && self.fade_out.is_none()
-            && (self.last_fft_t.elapsed() >= Duration::from_millis(6)
+            && (self.last_fft_t.elapsed() >= Duration::from_millis(interval_ms)
                 || gapless_committed.is_some())
         {
             if let Some(ref s) = self.stream {
@@ -1270,6 +1278,7 @@ pub(super) fn audio_thread_main(
     devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
     fft_active: Arc<AtomicBool>,
     stereo_active: Arc<AtomicBool>,
+    analysis_interval_ms: Arc<AtomicU32>,
     scan_gen: Arc<AtomicU64>,
     playing_flag: Arc<AtomicBool>,
     event_gen: Arc<AtomicU64>,
@@ -1289,6 +1298,7 @@ pub(super) fn audio_thread_main(
         devices,
         fft_active,
         stereo_active,
+        analysis_interval_ms,
         scan_gen,
         playing_flag,
         event_gen,

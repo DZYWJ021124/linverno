@@ -6,8 +6,8 @@ use gpui_kit::*;
 
 use crate::fonts::FONT_MONO;
 use crate::spectrum::{
-    BAND_HIRES_N, BAND_N, DB_CEIL, SpectrumState, SpectrumStyle, band_curve_smoothness,
-    format_probe_freq, freq_grid, trace_exact_curve_y,
+    BAND_HIRES_N, BAND_N, DB_CEIL, SpectrumState, band_curve_smoothness, format_probe_freq,
+    freq_grid, trace_exact_curve_y,
 };
 use crate::theme::{Palette, lerp_color};
 use crate::ui::{lerp_f32, mix_col, pal_darkness};
@@ -199,22 +199,13 @@ fn build_spectrogram_image(
     Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
 }
 
-#[inline]
-fn push_rect(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32) {
-    pb.move_to(point(px(x), px(y)));
-    pb.line_to(point(px(x + w), px(y)));
-    pb.line_to(point(px(x + w), px(y + h)));
-    pb.line_to(point(px(x), px(y + h)));
-    pb.close();
-}
-
 /// Renders the fused `SPEC` Analyzer view:
-/// - **Left pane (~23% width)**: Seam-anchored Vertical Real-Time Spectrum whose `-72/-60/-96 dB`
-///   baseline sits flush against the emitting seam and whose `0 dB` scale grows **leftward**
-///   (supporting both `Bars` and `Smooth Curve` global spectrum styles + peak hold).
+/// - **Left pane (~23% width)**: Seam-anchored Vertical Real-Time Smooth Curve whose
+///   `-72/-60/-96 dB` baseline sits flush against the emitting seam and whose `0 dB` scale grows
+///   **leftward** (pure live exact 3-band monotone cubic Hermite curve, no peak-hold clutter).
 /// - **Right pane (~77% width)**: 2D Scrolling Spectrogram emerging directly out of the shared
 ///   seam (`NOW → PAST`) on a 1:1 pixel-aligned logarithmic frequency Y-axis (`20 Hz–24 kHz`,
-///   auto-extending to `48 kHz` for `>48 kHz` Hi-Res playback).
+///   auto-extending to `48 kHz` for `>48 kHz` Hi-Res playback) with clean exterior frequency ticks.
 pub fn render_fused_spec_canvas(
     spectrum: Arc<SpectrumState>,
     sono: Rc<RefCell<SpectrogramState>>,
@@ -352,7 +343,7 @@ pub fn render_fused_spec_canvas(
                 false,
             );
 
-            // 3. Left Seam-Anchored Vertical Spectrum (1:1 frequency row-aligned, growing LEFTWARD)
+            // 3. Left Seam-Anchored Vertical Smooth Curve (1:1 frequency row-aligned, growing LEFTWARD)
             let mut max_disp_db = db_floor;
             for i in 0..n_bands {
                 if spectrum.band_disp(i) > max_disp_db {
@@ -368,197 +359,97 @@ pub fn render_fused_spec_canvas(
                 pal.accent
             };
 
-            if spectrum.style == SpectrumStyle::Curve {
-                // Pure live exact 3-band monotone cubic Hermite vertical curve anchored FLUSH along
-                // `seam_x` (no peak-hold envelope clutter so live curve & emitting seam read cleanly).
-                let mut live_pts = Vec::with_capacity(n_bands);
-                let mut band_smooth = Vec::with_capacity(n_bands);
-                for r in 0..n_bands {
-                    let b = n_bands - 1 - r;
-                    let cy = band_to_y(b);
-                    live_pts.push((db_to_left_x(spectrum.band_disp(b)), cy));
-                    band_smooth.push(band_curve_smoothness(b));
-                }
-
-                // Solid-bonded glacier gradient fill from seam (right) to leftward crest (left)
-                let mut fill_pb = PathBuilder::fill();
-                fill_pb.move_to(point(px(seam_x), px(y0)));
-                trace_exact_curve_y(&mut fill_pb, &live_pts, Some(&band_smooth), 0.22, false);
-                fill_pb.line_to(point(px(seam_x), px(base_y)));
-                fill_pb.close();
-                if let Ok(path) = fill_pb.build() {
-                    let grad = linear_gradient(
-                        90.0,
-                        linear_color_stop(live_col.alpha(lerp_f32(0.38, 0.38, d)), 0.0),
-                        linear_color_stop(pal.accent_dim.alpha(lerp_f32(0.16, 0.14, d)), 1.0),
-                    );
-                    window.paint_path(path, grad);
-                }
-
-                // Razor-fine 1.0 px live vertical curve edge so high-frequency spikes stay sharp
-                let mut crest_pb = PathBuilder::stroke(px(1.0));
-                trace_exact_curve_y(&mut crest_pb, &live_pts, Some(&band_smooth), 0.22, true);
-                if let Ok(path) = crest_pb.build() {
-                    window.paint_path(path, live_col);
-                }
-            } else {
-                // Horizontal bars anchored FLUSH on `seam_x`, growing LEFTWARD toward `0 dB`
-                // Group into crisp visual bar slots so vertical bars never become thin Moiré lines
-                let n_bars = ((area_h / 3.6).floor() as usize).clamp(48, n_bands);
-                let slot_h = area_h / n_bars as f32;
-                let bar_h = (slot_h * 0.74).max(1.2);
-                let mut bars_pb = PathBuilder::fill();
-                let mut hold_cool = PathBuilder::fill();
-                let mut hold_hot = PathBuilder::fill();
-                let mut n_cool = 0_usize;
-                let mut n_hot = 0_usize;
-
-                for slot in 0..n_bars {
-                    // slot 0 = top (high freq), slot n_bars-1 = bottom (20 Hz)
-                    let r0 = (slot * n_bands) / n_bars;
-                    let r1 = (((slot + 1) * n_bands) / n_bars).max(r0 + 1).min(n_bands);
-                    let mut max_d = db_floor;
-                    let mut max_p = db_floor;
-                    for r in r0..r1 {
-                        let b = n_bands - 1 - r;
-                        let dv = spectrum.band_disp(b);
-                        let pv = spectrum.band_peak(b);
-                        if dv > max_d {
-                            max_d = dv;
-                        }
-                        if pv > max_p {
-                            max_p = pv;
-                        }
-                    }
-                    let norm = ((max_d - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
-                    let bw = (norm * reach).max(1.5);
-                    let by = y0 + slot as f32 * slot_h + (slot_h - bar_h) * 0.5;
-                    push_rect(&mut bars_pb, seam_x - bw, by, bw, bar_h);
-
-                    if max_p > db_floor + 0.3 {
-                        let pnorm = ((max_p - db_floor) / (DB_CEIL - db_floor)).clamp(0.0, 1.0);
-                        let px_pos = (seam_x - pnorm * reach - 2.0).max(x0 + 1.0);
-                        if pnorm > 0.80 {
-                            push_rect(&mut hold_hot, px_pos, by, 2.0, bar_h);
-                            n_hot += 1;
-                        } else {
-                            push_rect(&mut hold_cool, px_pos, by, 2.0, bar_h);
-                            n_cool += 1;
-                        }
-                    }
-                }
-
-                if let Ok(path) = bars_pb.build() {
-                    let grad = linear_gradient(
-                        90.0,
-                        linear_color_stop(live_col, 0.0),
-                        linear_color_stop(pal.accent_dim.alpha(lerp_f32(0.62, 0.52, d)), 1.0),
-                    );
-                    window.paint_path(path, grad);
-                }
-                if n_cool > 0 {
-                    if let Ok(path) = hold_cool.build() {
-                        let col = lerp_color(pal.amber, rgb(0xe8fcff).into(), d)
-                            .alpha(lerp_f32(0.84, 0.88, d));
-                        window.paint_path(path, col);
-                    }
-                }
-                if n_hot > 0 {
-                    if let Ok(path) = hold_hot.build() {
-                        window.paint_path(path, pal.amber.alpha(lerp_f32(0.90, 0.94, d)));
-                    }
-                }
+            let mut live_pts = Vec::with_capacity(n_bands);
+            let mut band_smooth = Vec::with_capacity(n_bands);
+            for r in 0..n_bands {
+                let b = n_bands - 1 - r;
+                let cy = band_to_y(b);
+                live_pts.push((db_to_left_x(spectrum.band_disp(b)), cy));
+                band_smooth.push(band_curve_smoothness(b));
             }
 
-            // 4. Shared continuous horizontal logarithmic frequency grid across BOTH panes
-            let sono_grid_col = mix_col(
-                pal.text.alpha(0.11),
-                rgb(0xe8f0f8).into(),
-                d,
-            )
-            .alpha(lerp_f32(0.11, 0.12, d));
+            // Solid-bonded glacier gradient fill from seam (right) to leftward crest (left)
+            let mut fill_pb = PathBuilder::fill();
+            fill_pb.move_to(point(px(seam_x), px(y0)));
+            trace_exact_curve_y(&mut fill_pb, &live_pts, Some(&band_smooth), 0.22, false);
+            fill_pb.line_to(point(px(seam_x), px(base_y)));
+            fill_pb.close();
+            if let Ok(path) = fill_pb.build() {
+                let grad = linear_gradient(
+                    90.0,
+                    linear_color_stop(live_col.alpha(lerp_f32(0.38, 0.38, d)), 0.0),
+                    linear_color_stop(pal.accent_dim.alpha(lerp_f32(0.16, 0.14, d)), 1.0),
+                );
+                window.paint_path(path, grad);
+            }
 
+            // Razor-fine 1.0 px live vertical curve edge so high-frequency spikes stay sharp
+            let mut crest_pb = PathBuilder::stroke(px(1.0));
+            trace_exact_curve_y(&mut crest_pb, &live_pts, Some(&band_smooth), 0.22, true);
+            if let Ok(path) = crest_pb.build() {
+                window.paint_path(path, live_col);
+            }
+
+            // 4. Clean exterior right-side Y-axis frequency scale ticks & labels (no horizontal
+            //    logarithmic grid lines drawn across the curve or spectrogram)
             let mut last_lbl_y = f32::NEG_INFINITY;
-            let paint_freq_mark = |window: &mut Window,
-                                   cx: &mut App,
-                                   band_idx: usize,
-                                   lbl: Option<&str>,
-                                   major: bool,
-                                   is_audible_edge: bool,
-                                   last_lbl_y: &mut f32| {
+            let paint_freq_label = |window: &mut Window,
+                                    cx: &mut App,
+                                    band_idx: usize,
+                                    txt: &str,
+                                    is_audible_edge: bool,
+                                    last_lbl_y: &mut f32| {
                 let cy = band_to_y(band_idx);
                 let gy = (cy * scale).round() / scale;
-
-                // Hairline across Left SPEC
-                if is_audible_edge {
-                    let mut dash = PathBuilder::stroke(px(1.0)).dash_array(&[px(4.0), px(4.0)]);
-                    dash.move_to(point(px(x0), px(gy)));
-                    dash.line_to(point(px(x0 + total_w), px(gy)));
-                    if let Ok(p) = dash.build() {
-                        window.paint_path(p, pal.accent.alpha(lerp_f32(0.55, 0.62, d)));
-                    }
-                } else {
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(x0), px(gy)), size(px(seam_x - x0), px(line_w))),
-                        if major { pal.grid_major } else { pal.grid },
-                    ));
-                    // Only draw labeled / major ticks over the spectrogram so the heatmap stays crisp
-                    if lbl.is_some() || major {
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(seam_x), px(gy)), size(px(sono_w), px(line_w))),
-                            if major {
-                                sono_grid_col.alpha(lerp_f32(0.18, 0.19, d))
-                            } else {
-                                sono_grid_col
-                            },
-                        ));
-                    }
+                // Guard against cramped overlap on very short windows
+                if (gy - *last_lbl_y).abs() < 13.0 {
+                    return;
                 }
-
-                if let Some(txt) = lbl {
-                    // Guard against cramped overlap on very short windows
-                    if (gy - *last_lbl_y).abs() >= 13.0 {
-                        *last_lbl_y = gy;
-                        let col = if is_audible_edge { pal.accent } else { pal.muted };
-                        let run = TextRun {
-                            len: txt.len(),
-                            font: font.clone(),
-                            color: col,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let shaped = window
-                            .text_system()
-                            .shape_line(txt.to_string().into(), axis_font_size, &[run], None);
-                        let _ = shaped.paint(
-                            point(px(x0 + total_w + 7.0), px(gy - 6.0)),
-                            px(12.0),
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
-                    }
-                }
+                *last_lbl_y = gy;
+                let col = if is_audible_edge { pal.accent } else { pal.muted };
+                // Subtle 3 px exterior tick on the right edge of the outer border
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(x0 + total_w), px(gy)),
+                        size(px(3.0), px(line_w)),
+                    ),
+                    if is_audible_edge {
+                        pal.accent.alpha(lerp_f32(0.68, 0.78, d))
+                    } else {
+                        pal.line.alpha(lerp_f32(0.95, 0.85, d))
+                    },
+                ));
+                let run = TextRun {
+                    len: txt.len(),
+                    font: font.clone(),
+                    color: col,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(txt.to_string().into(), axis_font_size, &[run], None);
+                let _ = shaped.paint(
+                    point(px(x0 + total_w + 7.0), px(gy - 6.0)),
+                    px(12.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             };
 
             // Paint from top (high freq) downward so high-freq ticks (40K / 20K) always get priority
             if hi_res {
                 // Exact ISO 40K band index: 10^((65+165)/50) = 39.81 kHz
-                paint_freq_mark(window, cx, 165, Some("40K"), true, false, &mut last_lbl_y);
+                paint_freq_label(window, cx, 165, "40K", false, &mut last_lbl_y);
             }
             for mark in freq_grid().iter().rev() {
-                let is_20k_hi = hi_res && mark.band_idx == 150;
-                paint_freq_mark(
-                    window,
-                    cx,
-                    mark.band_idx,
-                    mark.label,
-                    mark.major,
-                    is_20k_hi,
-                    &mut last_lbl_y,
-                );
+                if let Some(txt) = mark.label {
+                    let is_20k_hi = hi_res && mark.band_idx == 150;
+                    paint_freq_label(window, cx, mark.band_idx, txt, is_20k_hi, &mut last_lbl_y);
+                }
             }
 
             // 5. Crisp emitting seam + clean outer border
@@ -689,7 +580,6 @@ pub fn render_fused_spec_canvas(
                     } else {
                         // Inspect live vertical SPEC band
                         let disp_db = spectrum.band_disp(band_idx);
-                        let pk_db = spectrum.band_peak(band_idx);
                         let bx = db_to_left_x(disp_db).clamp(x0, seam_x);
                         window.paint_quad(PaintQuad {
                             bounds: Bounds::new(
@@ -703,14 +593,7 @@ pub fn render_fused_spec_canvas(
                             border_color: transparent_black(),
                             border_style: BorderStyle::Solid,
                         });
-                        if spectrum.style == SpectrumStyle::Bars
-                            && pk_db > disp_db + 0.45
-                            && pk_db > db_floor + 0.25
-                        {
-                            format!("{freq_str}  ·  {disp_db:.1} dB  ·  PK {pk_db:.1} dB")
-                        } else {
-                            format!("{freq_str}  ·  {disp_db:.1} dB")
-                        }
+                        format!("{freq_str}  ·  {disp_db:.1} dB")
                     };
 
                     let mut pfont = font.clone();

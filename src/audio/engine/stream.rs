@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -20,6 +21,8 @@ pub(super) struct ActiveStream {
     pub(super) buffer_frames: usize,
     pub(super) last_write_t: Option<Instant>,
     pub(super) needs_prefill: bool,
+    shared_pad_base: Cell<usize>,
+    shared_pad_t: Cell<Option<Instant>>,
     pub(super) out_rate: u32,
     pub(super) fft_rate: u32,
     pub(super) out_channels: usize,
@@ -80,6 +83,8 @@ impl ActiveStream {
             buffer_frames,
             last_write_t: None,
             needs_prefill: true,
+            shared_pad_base: Cell::new(0),
+            shared_pad_t: Cell::new(None),
             out_rate,
             fft_rate,
             out_channels,
@@ -187,6 +192,7 @@ impl ActiveStream {
         self.pcm_lookahead.clear();
         self.dsd_lookahead.clear();
         self.source_eof = false;
+        self.shared_pad_t.set(None);
         if let Some(ref mut g) = self.active_scan_guard {
             g.reset_filters();
         }
@@ -224,9 +230,10 @@ impl ActiveStream {
 
     /// Estimated unplayed frames currently buffered inside the WASAPI endpoint.
     ///
-    /// In `EventsExclusive`, `IAudioClient::GetCurrentPadding()` does not reflect smooth sub-period
-    /// progress on many drivers (`usbaudio2.sys`), so we interpolate linearly across the active
-    /// period since the last hardware write event.
+    /// - In `EventsExclusive`, `IAudioClient::GetCurrentPadding()` does not reflect smooth sub-period
+    ///   progress on many drivers (`usbaudio2.sys`), so we interpolate across the active period.
+    /// - In Shared mode, the Windows audio mixer drains in 10 ms quanta; interpolating sub-period
+    ///   elapsed time (clamped to `<= 11 ms`) eliminates 100 Hz stairstepping on 120/144/240 Hz displays.
     pub(super) fn estimated_hw_padding_frames(&self) -> usize {
         if self.is_exclusive_events {
             match self.last_write_t {
@@ -238,7 +245,21 @@ impl ActiveStream {
                 None => 0,
             }
         } else {
-            self.audio_client.get_current_padding().unwrap_or(0) as usize
+            let raw = self.audio_client.get_current_padding().unwrap_or(0) as usize;
+            let prev = self.shared_pad_base.get();
+            let now = Instant::now();
+            if raw != prev || self.shared_pad_t.get().is_none() {
+                self.shared_pad_base.set(raw);
+                self.shared_pad_t.set(Some(now));
+                raw
+            } else if let Some(t0) = self.shared_pad_t.get() {
+                let dt_frames =
+                    (t0.elapsed().as_secs_f64() * self.out_rate.max(1) as f64).round() as usize;
+                let max_step = ((self.out_rate as f64) * 0.011).round() as usize;
+                raw.saturating_sub(dt_frames.min(max_step))
+            } else {
+                raw
+            }
         }
     }
 
@@ -620,6 +641,7 @@ impl ActiveStream {
                 self.render_client
                     .write_to_device(out_bytes, None)
                     .map_err(|e| format!("WASAPI write failed: {e}"))?;
+                self.shared_pad_t.set(None);
                 return Ok((eof, off_frames + written_data, false));
             }
         }
@@ -765,6 +787,7 @@ impl ActiveStream {
         self.render_client
             .write_to_device(out_bytes, None)
             .map_err(|e| format!("WASAPI write failed: {e}"))?;
+        self.shared_pad_t.set(None);
         Ok((eof, written_frames, gapless_crossed))
     }
 

@@ -17,9 +17,10 @@ use gpui_kit::*;
 
 use crate::audio::{AudioEngine, AudioSnapshot, DsdMode};
 use crate::library::{SortMode, TrackEntry, collect_track_metas, track_key};
+use crate::loudness_view::LoudnessState;
 use crate::shuffle::ShuffleRng;
 use crate::spectrogram::{SpectrogramState, SpectrogramTexCache};
-use crate::spectrum::{SpectrumState, SpectrumStyle};
+use crate::spectrum::SpectrumState;
 use crate::stereo::{AnalyzerViewMode, StereoState};
 use crate::storage::{
     AppSettings, flush_library_saves, load_library, save_library_async, save_settings,
@@ -266,11 +267,12 @@ pub(crate) struct LinvernoApp {
     pub(crate) title_hovered: bool,
     pub(crate) title_overflow: Rc<Cell<bool>>,
 
-    // Spectrum, 2D Spectrogram, Polar Stereo Field & on-demand RAF loop
+    // Spectrum, 2D Spectrogram, Polar Stereo Field, Live LUFS & on-demand RAF loop
     pub(crate) spectrum: SpectrumState,
     pub(crate) spectrogram: Rc<RefCell<SpectrogramState>>,
     pub(crate) spectrogram_tex: Rc<RefCell<SpectrogramTexCache>>,
     pub(crate) stereo: StereoState,
+    pub(crate) loudness: LoudnessState,
     pub(crate) wave_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     theme_anim: Option<ThemeTransition>,
     pub(crate) tab_anim: SlideAnim,  // 0.0 = Analyzer, 1.0 = Library
@@ -321,6 +323,7 @@ impl LinvernoApp {
             no_save,
         );
         engine.set_stereo_active(analyzer_view.shows_stereo());
+        engine.set_refresh_rate_hz(settings.fps_cap);
 
         let vol_slider = cx.new(|_| {
             SliderState::new()
@@ -448,8 +451,7 @@ impl LinvernoApp {
 
         let now = Instant::now();
         let initial_view_pos = analyzer_view.slide_pos();
-        let mut spectrum_state = SpectrumState::new(settings.db_floor);
-        spectrum_state.style = SpectrumStyle::from_str(&settings.spectrum_style);
+        let spectrum_state = SpectrumState::new(settings.db_floor);
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             engine,
@@ -515,6 +517,7 @@ impl LinvernoApp {
             spectrogram: Rc::new(RefCell::new(SpectrogramState::new())),
             spectrogram_tex: Rc::new(RefCell::new(SpectrogramTexCache::default())),
             stereo: StereoState::new(settings.db_floor),
+            loudness: LoudnessState::new(),
             wave_bounds: Rc::new(Cell::new(None)),
             theme_anim: None,
             tab_anim: SlideAnim::new(0.0, 0.24),
@@ -834,7 +837,6 @@ impl LinvernoApp {
             volume_pct: self.volume_pct,
             db_floor: self.spectrum.db_floor,
             analyzer_view: self.analyzer_view.as_str().to_string(),
-            spectrum_style: self.spectrum.style.as_str().to_string(),
             fps_cap: self.fps_cap,
             exclusive: self.exclusive,
             dsd_mode: self.dsd_mode.as_str().to_string(),

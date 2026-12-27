@@ -1135,7 +1135,7 @@ impl LinvernoApp {
                             .into_any_element()
                     }
                     AnalyzerViewMode::Loudness => {
-                        let lufs_snap = self.snap.loudness.clone();
+                        let lufs_state = self.loudness.clone();
                         let target_lufs = self.norm_target_lufs as f32;
                         let has_content = self.spectrum.has_content;
                         div()
@@ -1155,7 +1155,7 @@ impl LinvernoApp {
                                 cx.notify();
                             }))
                             .child(render_loudness_canvas(
-                                lufs_snap,
+                                lufs_state,
                                 target_lufs,
                                 has_content,
                                 self.lufs_hover_pos,

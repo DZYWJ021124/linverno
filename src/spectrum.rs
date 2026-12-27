@@ -20,47 +20,6 @@ pub const BAND_HIRES_EXTRA: usize = 15;
 pub const BAND_HIRES_N: usize = BAND_N + BAND_HIRES_EXTRA; // 170 bands -> 19.95 Hz .. 47.86 kHz
 pub const DB_CEIL: f32 = 0.0;
 
-/// Vertical `SPEC` spectrum rendering style (persisted in `settings.json`; `SPLIT` always stays
-/// classic discrete bars).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum SpectrumStyle {
-    #[default]
-    Bars,
-    Curve,
-}
-
-impl SpectrumStyle {
-    pub const ALL: [Self; 2] = [Self::Bars, Self::Curve];
-
-    pub fn from_str(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "curve" | "smooth" | "line" => Self::Curve,
-            _ => Self::Bars,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Bars => "bars",
-            Self::Curve => "curve",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Bars => "SPEC: Bars",
-            Self::Curve => "SPEC: Smooth Curve",
-        }
-    }
-
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Bars => "Bars",
-            Self::Curve => "Curve",
-        }
-    }
-}
-
 const F_MIN: f32 = 20.0;
 const F_MAX: f32 = 24_000.0;
 
@@ -146,12 +105,8 @@ pub struct SpectrumState {
     /// Ultrasonic Hi-Res extension (`BAND_N..BAND_HIRES_N`: 24 kHz .. 48 kHz) active when
     /// `fft_sample_rate > 48_000`.
     pub hi_disp: [f32; BAND_HIRES_EXTRA],
-    pub hi_peak: [f32; BAND_HIRES_EXTRA],
-    pub hi_peak_hold: [f32; BAND_HIRES_EXTRA],
-    pub hi_peak_vel: [f32; BAND_HIRES_EXTRA],
     pub hi_res_active: bool,
     pub sample_rate: u32,
-    pub style: SpectrumStyle,
     pub db_floor: f32,
     pub level_l: f32,
     pub level_r: f32,
@@ -177,12 +132,8 @@ impl SpectrumState {
             peak_hold: [0.0; BAND_N],
             peak_vel: [0.0; BAND_N],
             hi_disp: [floor; BAND_HIRES_EXTRA],
-            hi_peak: [floor; BAND_HIRES_EXTRA],
-            hi_peak_hold: [0.0; BAND_HIRES_EXTRA],
-            hi_peak_vel: [0.0; BAND_HIRES_EXTRA],
             hi_res_active: false,
             sample_rate: 48_000,
-            style: SpectrumStyle::Bars,
             db_floor: floor,
             level_l: 0.0,
             level_r: 0.0,
@@ -218,15 +169,6 @@ impl SpectrumState {
         }
     }
 
-    #[inline]
-    pub fn band_peak(&self, idx: usize) -> f32 {
-        if idx < BAND_N {
-            self.peak[idx]
-        } else {
-            self.hi_peak[(idx - BAND_N).min(BAND_HIRES_EXTRA - 1)]
-        }
-    }
-
     pub fn set_db_floor(&mut self, floor: f32) {
         let floor = normalize_db_floor(floor);
         self.db_floor = floor;
@@ -242,10 +184,6 @@ impl SpectrumState {
         for i in 0..BAND_HIRES_EXTRA {
             if self.hi_disp[i] < floor {
                 self.hi_disp[i] = floor;
-            }
-            if self.hi_peak[i] < floor {
-                self.hi_peak[i] = floor;
-                self.hi_peak_vel[i] = 0.0;
             }
         }
         self.settled = false;
@@ -298,24 +236,7 @@ impl SpectrumState {
             if !has_sig && self.hi_disp[i] < floor + 0.08 {
                 self.hi_disp[i] = floor;
             }
-            if self.hi_disp[i] >= self.hi_peak[i] {
-                self.hi_peak[i] = self.hi_disp[i];
-                self.hi_peak_hold[i] = PEAK_HOLD_SECS;
-                self.hi_peak_vel[i] = 0.0;
-            } else if self.hi_peak_hold[i] > 0.0 {
-                self.hi_peak_hold[i] = (self.hi_peak_hold[i] - dt_c).max(0.0);
-            } else {
-                self.hi_peak_vel[i] =
-                    (self.hi_peak_vel[i] + PEAK_GRAVITY_DB_S2 * dt_c).min(PEAK_MAX_VEL_DB_S);
-                let next_pk = self.hi_peak[i] - self.hi_peak_vel[i] * dt_c;
-                if next_pk <= self.hi_disp[i] {
-                    self.hi_peak[i] = self.hi_disp[i];
-                    self.hi_peak_vel[i] = 0.0;
-                } else {
-                    self.hi_peak[i] = next_pk;
-                }
-            }
-            if self.hi_disp[i] > floor + 0.05 || self.hi_peak[i] > floor + 0.05 {
+            if self.hi_disp[i] > floor + 0.05 {
                 self.settled = false;
             }
         }

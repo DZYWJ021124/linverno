@@ -5,7 +5,7 @@ mod wasapi_io;
 mod worker;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -254,6 +254,7 @@ pub struct AudioEngine {
     devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
     fft_active: Arc<AtomicBool>,
     stereo_active: Arc<AtomicBool>,
+    analysis_interval_ms: Arc<AtomicU32>,
     wave_scan_gen: Arc<AtomicU64>,
     playing_flag: Arc<AtomicBool>,
     event_gen: Arc<AtomicU64>,
@@ -277,6 +278,7 @@ impl AudioEngine {
         let devices = Arc::new(Mutex::new(Vec::new()));
         let fft_active = Arc::new(AtomicBool::new(true));
         let stereo_active = Arc::new(AtomicBool::new(false));
+        let analysis_interval_ms = Arc::new(AtomicU32::new(6));
         let wave_scan_gen = Arc::new(AtomicU64::new(0));
         let playing_flag = Arc::new(AtomicBool::new(false));
         let event_gen = Arc::new(AtomicU64::new(0));
@@ -286,6 +288,7 @@ impl AudioEngine {
         let devices_bg = devices.clone();
         let fft_bg = fft_active.clone();
         let stereo_bg = stereo_active.clone();
+        let interval_bg = analysis_interval_ms.clone();
         let scan_gen_bg = wave_scan_gen.clone();
         let playing_bg = playing_flag.clone();
         let event_gen_bg = event_gen.clone();
@@ -300,6 +303,7 @@ impl AudioEngine {
                     devices_bg,
                     fft_bg,
                     stereo_bg,
+                    interval_bg,
                     scan_gen_bg,
                     playing_bg,
                     event_gen_bg,
@@ -321,6 +325,7 @@ impl AudioEngine {
             devices,
             fft_active,
             stereo_active,
+            analysis_interval_ms,
             wave_scan_gen,
             playing_flag,
             event_gen,
@@ -358,6 +363,19 @@ impl AudioEngine {
 
     pub fn set_stereo_active(&self, active: bool) {
         self.stereo_active.store(active, Ordering::Relaxed);
+    }
+
+    /// Matches audio-thread FFT / Stereo / LUFS snapshot cadence to the active UI refresh rate
+    /// (`0` = Monitor MAX / `120+ FPS` -> 4 ms / ~250 Hz, `90` -> 5 ms, `60` -> 6 ms, `30` -> 10 ms).
+    pub fn set_refresh_rate_hz(&self, fps_cap: u32) {
+        let interval_ms = match fps_cap {
+            0 | 120.. => 4,
+            90..=119 => 5,
+            60..=89 => 6,
+            _ => 10,
+        };
+        self.analysis_interval_ms
+            .store(interval_ms, Ordering::Relaxed);
     }
 
     #[allow(clippy::too_many_arguments)]

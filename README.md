@@ -18,9 +18,9 @@ Built with Rust 2024, GPUI (Direct3D 11), WASAPI, and Symphonia — distributed 
 
 ## Official Promo Video
 
-[![Watch L'inverno Official Promo (01:54 · 1080p 60fps)](docs/images/promo-poster.png)](https://github.com/DZYWJ021124/linverno/releases/download/Op.1-No.1/Linverno_Official_Promo_1080p60.mp4)
+https://github.com/user-attachments/assets/dcdf6c98-4555-486e-a1ca-52563d72e86d
 
-> Click the preview above to watch or download the full **1080p 60fps** live-capture promo (`Linverno_Official_Promo_1080p60.mp4`, driven in real time by Chopin's *Étude Op. 25, No. 11 "Winter Wind"*).
+> Full **1080p 60fps** master version available in [Releases (`Linverno_Official_Promo_1080p60.mp4`)](https://github.com/DZYWJ021124/linverno/releases/download/Op.1-No.1/Linverno_Official_Promo_1080p60.mp4) — captured live from `Linverno.exe` and driven in real time by Chopin's *Étude Op. 25, No. 11 "Winter Wind"*.
 
 ## Overview
 

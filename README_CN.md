@@ -18,9 +18,9 @@
 
 ## 宣传演示视频
 
-[![观看 L'inverno 实机宣传片（01:54 · 1080p 60fps）](docs/images/promo-poster.png)](https://github.com/DZYWJ021124/linverno/releases/download/Op.1-No.1/Linverno_Official_Promo_1080p60.mp4)
+https://github.com/user-attachments/assets/dcdf6c98-4555-486e-a1ca-52563d72e86d
 
-> 点击封面观看或下载完整 **1080p 60fps** 实机宣传片（`Linverno_Official_Promo_1080p60.mp4`，全片由肖邦《冬风练习曲》实时驱动）。
+> 完整 **1080p 60fps** 高码率母版可在 [Releases（`Linverno_Official_Promo_1080p60.mp4`）](https://github.com/DZYWJ021124/linverno/releases/download/Op.1-No.1/Linverno_Official_Promo_1080p60.mp4) 下载观看，全片由肖邦《冬风练习曲》实时驱动实机录制。
 
 ## 简介
 

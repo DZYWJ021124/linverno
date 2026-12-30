@@ -47,9 +47,8 @@ mod win {
         DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
     };
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HWND, POINT,
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HWND,
     };
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
     use windows::Win32::Storage::FileSystem::{PIPE_ACCESS_INBOUND, ReadFile};
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::System::Pipes::{
@@ -67,13 +66,18 @@ mod win {
     use windows::core::{HSTRING, PCWSTR};
 
     const MUTEX_NAME: &str = "Local\\Linverno_SingleInstance_v1";
-    const PIPE_NAME: &str = r"\\.\pipe\Linverno_IPC_v1";
+
+    fn ipc_pipe_name() -> String {
+        let sid = hwnd_dwm::current_session_id();
+        format!(r"\\.\pipe\Linverno_IPC_v1_s{sid}")
+    }
 
     // Lightweight Win32 HWND discovery, DWM dark-mode sync & DirectComposition swapchain resync
     // (zero extra `windows` crate feature bloat; shares the native Win32 module cleanly).
     mod hwnd_dwm {
         use std::ffi::c_void;
         use std::ptr::null_mut;
+        use std::sync::atomic::{AtomicIsize, Ordering};
 
         type RawHwnd = *mut c_void;
         type Bool = i32;
@@ -84,7 +88,10 @@ mod win {
         const WM_SIZE: u32 = 0x0005;
         const SIZE_RESTORED: Wparam = 0;
         const SIZE_MAXIMIZED: Wparam = 2;
+        const GW_OWNER: u32 = 4;
         const DWMWA_USE_IMMERSIVE_DARK_MODE: Dword = 20;
+
+        static CACHED_MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
         #[repr(C)]
         #[derive(Default, Clone, Copy)]
@@ -98,13 +105,17 @@ mod win {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetCurrentProcessId() -> Dword;
+            fn ProcessIdToSessionId(dw_process_id: Dword, p_session_id: *mut Dword) -> Bool;
         }
 
         #[link(name = "user32")]
         unsafe extern "system" {
             fn GetActiveWindow() -> RawHwnd;
             fn GetForegroundWindow() -> RawHwnd;
+            fn GetWindow(hwnd: RawHwnd, cmd: u32) -> RawHwnd;
+            fn GetClassNameW(hwnd: RawHwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
             fn GetWindowThreadProcessId(hwnd: RawHwnd, pid: *mut Dword) -> Dword;
+            fn IsWindow(hwnd: RawHwnd) -> Bool;
             fn IsWindowVisible(hwnd: RawHwnd) -> Bool;
             fn EnumWindows(
                 cb: unsafe extern "system" fn(RawHwnd, Lparam) -> Bool,
@@ -127,6 +138,51 @@ mod win {
             ) -> i32;
         }
 
+        pub fn current_session_id() -> u32 {
+            let mut sid: Dword = 0;
+            unsafe {
+                let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut sid);
+            }
+            sid
+        }
+
+        /// Returns `true` strictly for the app's primary top-level GPUI window (including while
+        /// minimized), rejecting owned child popups and Win32 `#32770` file dialogs (`rfd`).
+        fn is_main_app_hwnd(hwnd: RawHwnd, my_pid: Dword) -> bool {
+            if hwnd.is_null() {
+                return false;
+            }
+            unsafe {
+                if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+                    return false;
+                }
+                let mut pid: Dword = 0;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid != my_pid {
+                    return false;
+                }
+                if !GetWindow(hwnd, GW_OWNER).is_null() {
+                    return false;
+                }
+                let mut cls = [0u16; 32];
+                let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+                if n == 6 {
+                    // Reject standard Win32 dialog class `#32770` (e.g. rfd::FileDialog)
+                    const DIALOG_CLS: [u16; 6] = [b'#' as u16, b'3' as u16, b'2' as u16, b'7' as u16, b'7' as u16, b'0' as u16];
+                    if cls[..6] == DIALOG_CLS {
+                        return false;
+                    }
+                }
+                if IsIconic(hwnd) != 0 {
+                    return true;
+                }
+                let mut rc = Rect::default();
+                GetClientRect(hwnd, &mut rc) != 0
+                    && (rc.right - rc.left) >= 200
+                    && (rc.bottom - rc.top) >= 200
+            }
+        }
+
         struct FindState {
             pid: Dword,
             found: RawHwnd,
@@ -135,45 +191,29 @@ mod win {
         unsafe extern "system" fn enum_cb(hwnd: RawHwnd, lparam: Lparam) -> Bool {
             unsafe {
                 let state = &mut *(lparam as *mut FindState);
-                if IsWindowVisible(hwnd) == 0 {
-                    return 1;
-                }
-                let mut pid: Dword = 0;
-                GetWindowThreadProcessId(hwnd, &mut pid);
-                if pid == state.pid {
-                    let mut rc = Rect::default();
-                    if GetClientRect(hwnd, &mut rc) != 0
-                        && (rc.right - rc.left) >= 200
-                        && (rc.bottom - rc.top) >= 200
-                    {
-                        state.found = hwnd;
-                        return 0;
-                    }
+                if is_main_app_hwnd(hwnd, state.pid) {
+                    state.found = hwnd;
+                    return 0;
                 }
                 1
-            }
-        }
-
-        fn owns_hwnd(hwnd: RawHwnd, my_pid: Dword) -> bool {
-            if hwnd.is_null() {
-                return false;
-            }
-            unsafe {
-                let mut pid: Dword = 0;
-                GetWindowThreadProcessId(hwnd, &mut pid);
-                pid == my_pid && IsWindowVisible(hwnd) != 0
             }
         }
 
         fn find_app_hwnd() -> Option<RawHwnd> {
             unsafe {
                 let my_pid = GetCurrentProcessId();
+                let cached = CACHED_MAIN_HWND.load(Ordering::Relaxed) as RawHwnd;
+                if is_main_app_hwnd(cached, my_pid) {
+                    return Some(cached);
+                }
                 let active = GetActiveWindow();
-                if owns_hwnd(active, my_pid) {
+                if is_main_app_hwnd(active, my_pid) {
+                    CACHED_MAIN_HWND.store(active as isize, Ordering::Relaxed);
                     return Some(active);
                 }
                 let fg = GetForegroundWindow();
-                if owns_hwnd(fg, my_pid) {
+                if is_main_app_hwnd(fg, my_pid) {
+                    CACHED_MAIN_HWND.store(fg as isize, Ordering::Relaxed);
                     return Some(fg);
                 }
                 let mut state = FindState {
@@ -182,6 +222,7 @@ mod win {
                 };
                 EnumWindows(enum_cb, (&mut state as *mut FindState) as Lparam);
                 if !state.found.is_null() {
+                    CACHED_MAIN_HWND.store(state.found as isize, Ordering::Relaxed);
                     Some(state.found)
                 } else {
                     None
@@ -329,13 +370,15 @@ mod win {
     }
 
     fn forward_to_primary(paths: &[PathBuf]) -> bool {
+        let pipe_name = ipc_pipe_name();
         // Retry briefly in case the primary is currently resetting its pipe instance
         for _ in 0..8 {
-            if let Ok(mut f) = OpenOptions::new().write(true).open(PIPE_NAME) {
+            if let Ok(mut f) = OpenOptions::new().write(true).open(&pipe_name) {
                 let mut payload = String::from("ACTIVATE\n");
                 for p in paths {
+                    let abs = std::path::absolute(p).unwrap_or_else(|_| p.clone());
                     payload.push_str("PATH\t");
-                    payload.push_str(&p.to_string_lossy());
+                    payload.push_str(&abs.to_string_lossy());
                     payload.push('\n');
                 }
                 if f.write_all(payload.as_bytes()).is_ok() {
@@ -349,7 +392,7 @@ mod win {
     }
 
     fn ipc_pipe_server(tx: mpsc::Sender<IpcEvent>, wake_flag: Arc<AtomicBool>) {
-        let wide_pipe = to_wide_null(PIPE_NAME);
+        let wide_pipe = to_wide_null(&ipc_pipe_name());
         loop {
             let pipe = unsafe {
                 CreateNamedPipeW(
@@ -444,20 +487,6 @@ mod win {
             }
             let _ = SetForegroundWindow(hwnd);
         }
-    }
-
-    /// Checks whether a candidate window rectangle's titlebar center lies on any active monitor.
-    pub fn is_window_rect_visible(x: f32, y: f32, w: f32, h: f32) -> bool {
-        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
-            return false;
-        }
-        if w < 600.0 || h < 420.0 || w > 8000.0 || h > 5000.0 {
-            return false;
-        }
-        let cx = (x + w * 0.5).round() as i32;
-        let cy = (y + 32.0).round() as i32;
-        let hmon = unsafe { MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONULL) };
-        !hmon.is_invalid()
     }
 
     /// Native Windows 10/11 System Media Transport Controls bridge.
@@ -599,12 +628,12 @@ mod win {
             }
         }
 
-        pub fn update_status(&mut self, is_loaded: bool, is_playing: bool) {
+        pub fn update_status(&mut self, is_loaded: bool, is_playing: bool, is_stopped: bool) {
             if self.smtc.is_none() {
                 self.try_attach();
             }
             let Some(ref smtc) = self.smtc else { return };
-            let status = if !is_loaded {
+            let status = if !is_loaded || is_stopped {
                 MediaPlaybackStatus::Stopped
             } else if is_playing {
                 MediaPlaybackStatus::Playing
@@ -706,53 +735,82 @@ mod win {
             }
         }
 
-        fn ensure_init(&mut self) -> Option<(ITaskbarList3, HWND)> {
+        fn ensure_init(&mut self) -> bool {
             if self.hwnd_raw.is_none() {
                 self.hwnd_raw = find_app_hwnd_raw();
             }
-            let raw = self.hwnd_raw?;
+            if self.hwnd_raw.is_none() {
+                return false;
+            }
             if self.taskbar.is_none() {
-                let tb: ITaskbarList3 =
-                    unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()? };
-                unsafe {
-                    let _ = tb.HrInit();
+                let Ok(tb) = (unsafe {
+                    CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+                }) else {
+                    return false;
+                };
+                if unsafe { tb.HrInit() }.is_err() {
+                    return false;
                 }
                 self.taskbar = Some(tb);
             }
-            Some((self.taskbar.as_ref()?.clone(), HWND(raw as *mut c_void)))
+            self.taskbar.is_some()
         }
 
-        pub fn update(&mut self, is_loaded: bool, is_playing: bool, pos_secs: f32, dur_secs: f32) {
-            let Some((tb, hwnd)) = self.ensure_init() else {
+        pub fn update(
+            &mut self,
+            is_loaded: bool,
+            is_playing: bool,
+            is_stopped: bool,
+            pos_secs: f32,
+            dur_secs: f32,
+        ) {
+            let last_state = self.last_state;
+            let last_permille = self.last_permille;
+            let (flag, permille) =
+                if !is_loaded || is_stopped || !dur_secs.is_finite() || dur_secs <= 0.1 {
+                    (TBPF_NOPROGRESS, 0_u64)
+                } else {
+                    let pos = if pos_secs.is_finite() { pos_secs } else { 0.0 };
+                    let ratio = (pos / dur_secs).clamp(0.0, 1.0);
+                    let p = (ratio * 1000.0).round() as u64;
+                    if is_playing {
+                        (TBPF_NORMAL, p)
+                    } else {
+                        (TBPF_PAUSED, p)
+                    }
+                };
+            if last_state == flag.0 && (flag == TBPF_NOPROGRESS || last_permille == permille) {
+                return;
+            }
+            if !self.ensure_init() {
+                return;
+            }
+            let (Some(tb), Some(raw)) = (self.taskbar.as_ref(), self.hwnd_raw) else {
                 return;
             };
-            let (flag, permille) = if !is_loaded || dur_secs <= 0.1 {
-                (TBPF_NOPROGRESS, 0_u64)
-            } else {
-                let ratio = (pos_secs / dur_secs).clamp(0.0, 1.0);
-                let p = (ratio * 1000.0).round() as u64;
-                if is_playing {
-                    (TBPF_NORMAL, p)
-                } else {
-                    (TBPF_PAUSED, p)
-                }
-            };
-            if self.last_state != flag.0 {
+            let hwnd = HWND(raw as *mut c_void);
+            let mut new_state = last_state;
+            let mut new_permille = last_permille;
+            if last_state != flag.0 {
                 unsafe {
                     let _ = tb.SetProgressState(hwnd, flag);
                 }
-                self.last_state = flag.0;
+                new_state = flag.0;
                 if flag == TBPF_NOPROGRESS {
-                    self.last_permille = u64::MAX;
+                    new_permille = u64::MAX;
+                    self.last_state = new_state;
+                    self.last_permille = new_permille;
                     return;
                 }
             }
-            if flag != TBPF_NOPROGRESS && self.last_permille != permille {
+            if flag != TBPF_NOPROGRESS && last_permille != permille {
                 unsafe {
                     let _ = tb.SetProgressValue(hwnd, permille, 1000);
                 }
-                self.last_permille = permille;
+                new_permille = permille;
             }
+            self.last_state = new_state;
+            self.last_permille = new_permille;
         }
     }
 
@@ -769,9 +827,8 @@ mod win {
 
 #[cfg(target_os = "windows")]
 pub use win::{
-    SingleInstanceGuard, SmtcBridge, TaskbarProgress, is_window_rect_visible,
-    post_swapchain_sync, restore_and_focus_window, sync_dwm_dark_mode,
-    try_acquire_single_instance,
+    SingleInstanceGuard, SmtcBridge, TaskbarProgress, post_swapchain_sync,
+    restore_and_focus_window, sync_dwm_dark_mode, try_acquire_single_instance,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -804,10 +861,6 @@ mod fallback {
         0
     }
 
-    pub fn is_window_rect_visible(_x: f32, _y: f32, _w: f32, _h: f32) -> bool {
-        true
-    }
-
     pub struct SmtcBridge {
         pub rx: mpsc::Receiver<MediaKeyCommand>,
         pub wake_flag: Arc<AtomicBool>,
@@ -822,7 +875,7 @@ mod fallback {
             }
         }
         pub fn try_attach(&mut self) {}
-        pub fn update_status(&mut self, _is_loaded: bool, _is_playing: bool) {}
+        pub fn update_status(&mut self, _is_loaded: bool, _is_playing: bool, _is_stopped: bool) {}
         pub fn update_timeline(&mut self, _pos_secs: f32, _dur_secs: f32) {}
         pub fn update_metadata(
             &mut self,
@@ -840,13 +893,20 @@ mod fallback {
         pub fn new() -> Self {
             Self
         }
-        pub fn update(&mut self, _is_loaded: bool, _is_playing: bool, _pos_secs: f32, _dur_secs: f32) {}
+        pub fn update(
+            &mut self,
+            _is_loaded: bool,
+            _is_playing: bool,
+            _is_stopped: bool,
+            _pos_secs: f32,
+            _dur_secs: f32,
+        ) {
+        }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 pub use fallback::{
-    SingleInstanceGuard, SmtcBridge, TaskbarProgress, is_window_rect_visible,
-    post_swapchain_sync, restore_and_focus_window, sync_dwm_dark_mode,
-    try_acquire_single_instance,
+    SingleInstanceGuard, SmtcBridge, TaskbarProgress, post_swapchain_sync,
+    restore_and_focus_window, sync_dwm_dark_mode, try_acquire_single_instance,
 };

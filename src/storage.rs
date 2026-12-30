@@ -93,13 +93,55 @@ impl Default for AppSettings {
     }
 }
 
+impl AppSettings {
+    /// Clamps and repairs any non-finite or out-of-range numeric settings loaded from disk.
+    pub fn sanitized(mut self) -> Self {
+        self.volume_pct = if self.volume_pct.is_finite() {
+            self.volume_pct.clamp(0.0, 100.0)
+        } else {
+            80.0
+        };
+        self.db_floor = if self.db_floor.is_finite() {
+            self.db_floor.clamp(-120.0, -48.0)
+        } else {
+            -72.0
+        };
+        self.norm_target_lufs = if self.norm_target_lufs.is_finite() {
+            self.norm_target_lufs.clamp(-24.0, -9.0)
+        } else {
+            DEFAULT_TARGET_LUFS
+        };
+        self.av_sync_offset_ms = self.av_sync_offset_ms.clamp(-50, 200);
+        self.last_pos_secs = if self.last_pos_secs.is_finite() {
+            self.last_pos_secs.max(0.0)
+        } else {
+            0.0
+        };
+        if !self.win_x.is_some_and(f32::is_finite)
+            || !self.win_y.is_some_and(f32::is_finite)
+            || !self.win_w.is_some_and(|w| w.is_finite() && w >= 400.0)
+            || !self.win_h.is_some_and(|h| h.is_finite() && h >= 300.0)
+        {
+            self.win_x = None;
+            self.win_y = None;
+            self.win_w = None;
+            self.win_h = None;
+        }
+        self
+    }
+}
+
 pub fn data_dir() -> PathBuf {
-    let base = dirs::config_dir()
-        .or_else(dirs::data_local_dir)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("Linverno");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = dirs::config_dir()
+            .or_else(dirs::data_local_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir = base.join("Linverno");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    })
+    .clone()
 }
 
 /// Returns `(mtime_secs, file_size)` for cache validation across tags, waveform & loudness stores.
@@ -118,7 +160,7 @@ pub fn file_sig(path: &Path) -> Option<(u64, u64)> {
 /// or power loss never leaves a half-written JSON/binary cache file on disk.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }
     let pid = std::process::id();
@@ -155,8 +197,9 @@ pub fn load_settings() -> AppSettings {
     let p = data_dir().join("settings.json");
     fs::read_to_string(p)
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
         .unwrap_or_default()
+        .sanitized()
 }
 
 pub fn save_settings(settings: &AppSettings) {
@@ -166,25 +209,76 @@ pub fn save_settings(settings: &AppSettings) {
     }
 }
 
-/// Non-blocking settings persistence for periodic checkpoints & UI interaction: coalesces rapid
-/// updates on a single dedicated background writer thread so the UI thread never stalls on disk I/O.
-pub fn save_settings_async(settings: AppSettings) {
-    static TX: OnceLock<mpsc::Sender<AppSettings>> = OnceLock::new();
-    let tx = TX.get_or_init(|| {
+struct SettingsWriter {
+    tx: mpsc::Sender<AppSettings>,
+    pending: Arc<(Mutex<usize>, Condvar)>,
+}
+
+static SETTINGS_WRITER: OnceLock<SettingsWriter> = OnceLock::new();
+
+fn settings_writer() -> &'static SettingsWriter {
+    SETTINGS_WRITER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<AppSettings>();
+        let pending = Arc::new((Mutex::new(0_usize), Condvar::new()));
+        let pend_bg = pending.clone();
         let _ = std::thread::Builder::new()
             .name("linverno-settings-io".into())
             .spawn(move || {
                 while let Ok(mut latest) = rx.recv() {
+                    let mut batch = 1_usize;
                     while let Ok(newer) = rx.try_recv() {
                         latest = newer;
+                        batch += 1;
                     }
                     save_settings(&latest);
+                    let (lock, cv) = &*pend_bg;
+                    if let Ok(mut cnt) = lock.lock() {
+                        *cnt = cnt.saturating_sub(batch);
+                        if *cnt == 0 {
+                            cv.notify_all();
+                        }
+                    }
                 }
             });
-        tx
-    });
-    let _ = tx.send(settings);
+        SettingsWriter { tx, pending }
+    })
+}
+
+/// Non-blocking settings persistence for periodic checkpoints & UI interaction: coalesces rapid
+/// updates on a single dedicated background writer thread so the UI thread never stalls on disk I/O.
+pub fn save_settings_async(settings: AppSettings) {
+    let w = settings_writer();
+    let (lock, _) = &*w.pending;
+    if let Ok(mut cnt) = lock.lock() {
+        *cnt += 1;
+    }
+    if w.tx.send(settings).is_err() {
+        if let Ok(mut cnt) = lock.lock() {
+            *cnt = cnt.saturating_sub(1);
+        }
+    }
+}
+
+/// Waits briefly on clean window close so the latest queued `settings.json` write finishes
+/// without racing the background writer thread.
+pub fn flush_settings_saves() {
+    let Some(w) = SETTINGS_WRITER.get() else {
+        return;
+    };
+    let (lock, cv) = &*w.pending;
+    if let Ok(mut cnt) = lock.lock() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while *cnt > 0 {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match cv.wait_timeout(cnt, rem) {
+                Ok((g, _)) => cnt = g,
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 pub fn load_library() -> Vec<TrackMeta> {
@@ -301,5 +395,31 @@ mod tests {
         assert!(leftovers.is_empty(), "stray temp files: {leftovers:?}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_settings_sanitized_clamps_corrupt_values() {
+        let bad = AppSettings {
+            volume_pct: f32::NAN,
+            db_floor: -45.0,
+            win_w: Some(100.0),
+            win_h: Some(f32::INFINITY),
+            win_x: Some(f32::NAN),
+            win_y: Some(120.0),
+            last_pos_secs: -5.0,
+            norm_target_lufs: -2.0,
+            av_sync_offset_ms: 999,
+            ..AppSettings::default()
+        };
+        let s = bad.sanitized();
+        assert_eq!(s.volume_pct, 80.0);
+        assert_eq!(s.db_floor, -48.0);
+        assert_eq!(s.win_w, None);
+        assert_eq!(s.win_h, None);
+        assert_eq!(s.win_x, None);
+        assert_eq!(s.win_y, None);
+        assert_eq!(s.last_pos_secs, 0.0);
+        assert_eq!(s.norm_target_lufs, -9.0);
+        assert_eq!(s.av_sync_offset_ms, 200);
     }
 }

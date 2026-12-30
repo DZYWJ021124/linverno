@@ -15,11 +15,17 @@ pub const FONT_UI: &str = "Noto Sans SC";
 /// Crisp tabular monospace telemetry (dB volume, timecodes, NORM gain badge, SPEC column): Roboto Mono.
 pub const FONT_MONO: &str = "Roboto Mono";
 
-/// Returns `true` if `c` is directly covered by our bundled 102-glyph `Roboto Mono` subset
-/// (printable ASCII `0x20..=0x7E` + `NBSP ° × – — − ∞`).
+/// Returns `true` if `c` is directly covered by our bundled `Roboto Mono` subset
+/// (ASCII + `NBSP ° × – — − ∞`).
 #[inline]
 pub fn is_in_bundled_mono(c: char) -> bool {
     c.is_ascii() || matches!(c, '\u{00A0}' | '°' | '×' | '–' | '—' | '−' | '∞')
+}
+
+/// Returns `true` if every character in `s` is covered by the bundled `Roboto Mono` subset.
+#[inline]
+pub fn all_in_bundled_mono(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(is_in_bundled_mono)
 }
 
 #[inline]
@@ -106,7 +112,8 @@ fn build_canvas_text_runs(text: &str, mono_font: &Font, color: Hsla) -> Vec<Text
 
 /// Shapes a canvas label cleanly using bundled `FONT_MONO` (`Roboto Mono`) for pure numeric/ASCII
 /// telemetry and bundled `FONT_UI` (`Noto Sans SC`) for CJK labels and non-mono symbols (`·`, `→`,
-/// `Φ`, `…`) with zero DirectWrite fallback collision.
+/// `Φ`, `…`) with zero DirectWrite fallback collision. Uses a zero-heap stack `[TextRun; 1]` fast
+/// path for the common single-run case (~95% of 60–240 FPS canvas labels).
 pub fn shape_canvas_line(
     window: &Window,
     text: impl Into<SharedString>,
@@ -115,7 +122,40 @@ pub fn shape_canvas_line(
     color: Hsla,
 ) -> ShapedLine {
     let s: SharedString = text.into();
-    let runs = build_canvas_text_runs(s.as_ref(), mono_font, color);
+    let raw = s.as_ref();
+    if raw.is_empty() {
+        return window.text_system().shape_line(s, px(size_px), &[], None);
+    }
+    if has_cjk(raw) {
+        let mut f = mono_font.clone();
+        f.family = FONT_UI.into();
+        f.fallbacks = None;
+        let run = [TextRun {
+            len: raw.len(),
+            font: f,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        return window
+            .text_system()
+            .shape_line(s, px(size_px), &run, None);
+    }
+    if raw.chars().all(is_in_bundled_mono) {
+        let run = [TextRun {
+            len: raw.len(),
+            font: mono_font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        return window
+            .text_system()
+            .shape_line(s, px(size_px), &run, None);
+    }
+    let runs = build_canvas_text_runs(raw, mono_font, color);
     window
         .text_system()
         .shape_line(s, px(size_px), &runs, None)
@@ -153,27 +193,36 @@ fn inflate(compressed: &[u8], est_cap: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decompresses all bundled fonts in parallel and registers them into GPUI's DirectWrite
-/// in-memory font collection. Runs once at startup (~28 ms across cores; zero disk temp files).
+/// Decompresses all bundled fonts and registers them into GPUI's DirectWrite in-memory font
+/// collection. Large CJK fonts inflate in parallel across worker threads while tiny Latin/mono
+/// subsets inflate inline on the main thread (~25 ms startup; zero disk temp files).
 pub fn register_bundled_fonts(cx: &App) {
-    let specs: [(&[u8], usize); 6] = [
-        (BRAND_BOLD_ITALIC_Z, 460_000),
-        (MONO_REGULAR_Z, 20_000),
-        (MONO_BOLD_Z, 20_000),
+    let large_specs: [(&[u8], usize); 3] = [
         (TITLE_SERIF_Z, 23_500_000),
         (UI_REGULAR_Z, 10_300_000),
         (UI_BOLD_Z, 10_300_000),
     ];
+    let small_specs: [(&[u8], usize); 3] = [
+        (BRAND_BOLD_ITALIC_Z, 460_000),
+        (MONO_REGULAR_Z, 20_000),
+        (MONO_BOLD_Z, 20_000),
+    ];
 
     let fonts: Vec<Cow<'static, [u8]>> = std::thread::scope(|s| {
-        let handles: Vec<_> = specs
+        let handles: Vec<_> = large_specs
             .iter()
             .map(|&(bytes, cap)| s.spawn(move || inflate(bytes, cap)))
             .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok().flatten().map(Cow::Owned))
-            .collect()
+        let mut out: Vec<Cow<'static, [u8]>> = small_specs
+            .iter()
+            .filter_map(|&(bytes, cap)| inflate(bytes, cap).map(Cow::Owned))
+            .collect();
+        for h in handles {
+            if let Ok(Some(buf)) = h.join() {
+                out.push(Cow::Owned(buf));
+            }
+        }
+        out
     });
 
     if !fonts.is_empty() {

@@ -41,7 +41,7 @@ impl ShuffleRng {
         z ^ (z >> 31)
     }
 
-    /// Unbiased uniform integer in `0..upper` (Lemire's rejection-free/near-divisionless method).
+    /// Unbiased uniform integer in `0..upper` via rejection sampling (`u.wrapping_neg() % u`).
     #[inline]
     pub fn gen_range(&mut self, upper: usize) -> usize {
         if upper <= 1 {

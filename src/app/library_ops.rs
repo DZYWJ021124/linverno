@@ -1,15 +1,18 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
 use crate::library::{
-    PlaylistExportScope, SortMode, TrackEntry, collect_track_metas, load_playlist_tracks,
-    write_playlist_file,
+    PlaylistExportScope, SortMode, TrackEntry, canonical_key, collect_track_metas,
+    load_playlist_tracks, write_playlist_file,
 };
-use crate::tags::TrackMeta;
+use crate::stereo::StereoState;
+use crate::tags::{AUDIO_EXTS, PLAYLIST_EXTS, TrackMeta};
+use crate::waveform::WaveformData;
 
 use super::{LinvernoApp, Page};
 
@@ -18,32 +21,44 @@ impl LinvernoApp {
         if self.tracks.is_empty() {
             return;
         }
-        let paths: Vec<(usize, PathBuf)> = self
-            .tracks
-            .iter()
-            .map(|t| (t.seq, t.meta.path.clone()))
-            .collect();
+        // Deduplicate backing file paths (CUE slices share one file) & key by path instead of seq
+        let mut unique_paths: Vec<(String, PathBuf)> = Vec::new();
+        let mut seen = HashSet::new();
+        for t in &self.tracks {
+            let k = canonical_key(&t.meta.path);
+            if seen.insert(k.clone()) {
+                unique_paths.push((k, t.meta.path.clone()));
+            }
+        }
+        let check_gen = self.library_gen;
         cx.spawn(async move |weak, cx| {
-            let missing: HashSet<usize> = cx
+            let missing_keys: HashSet<String> = cx
                 .background_executor()
                 .spawn(async move {
-                    paths
+                    unique_paths
                         .into_iter()
-                        .filter_map(|(seq, p)| if p.exists() { None } else { Some(seq) })
+                        .filter_map(|(k, p)| if p.exists() { None } else { Some(k) })
                         .collect()
                 })
                 .await;
-            if missing.is_empty() {
+            if missing_keys.is_empty() {
                 return;
             }
             let _ = weak.update(cx, |this, cx| {
+                if this.library_gen != check_gen {
+                    return;
+                }
+                let mut changed = false;
                 for t in &mut this.tracks {
-                    if missing.contains(&t.seq) {
+                    if missing_keys.contains(&canonical_key(&t.meta.path)) && !t.offline {
                         t.offline = true;
+                        changed = true;
                     }
                 }
-                this.mark_library_dirty();
-                cx.notify();
+                if changed {
+                    this.mark_library_dirty();
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -54,7 +69,8 @@ impl LinvernoApp {
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let arg = format!("/select,\"{}\"", path.display());
+            let norm = path.to_string_lossy().replace('/', "\\");
+            let arg = format!("/select,\"{norm}\"");
             let _ = std::process::Command::new("explorer.exe")
                 .raw_arg(arg)
                 .creation_flags(CREATE_NO_WINDOW)
@@ -64,6 +80,24 @@ impl LinvernoApp {
 
     pub(crate) fn mark_library_dirty(&mut self) {
         self.visible_cache_dirty = true;
+    }
+
+    /// Prunes hidden tracks out of `selected_seqs`/`selected_seq`/`selection_anchor` whenever the
+    /// active search filter changes so `Delete`, `Enter`, `Ctrl+A`, and `Export Selected` only act
+    /// on visible tracks.
+    pub(crate) fn prune_selection_to_visible(&mut self) {
+        self.ensure_visible_cache();
+        let vis_set: HashSet<usize> = self.visible_entries_cache.iter().map(|t| t.seq).collect();
+        self.selected_seqs.retain(|s| vis_set.contains(s));
+        if self.selected_seq.is_some_and(|s| !vis_set.contains(&s)) {
+            self.selected_seq = self.selected_seqs.iter().next().copied();
+        }
+        if self
+            .selection_anchor
+            .is_some_and(|s| !vis_set.contains(&s))
+        {
+            self.selection_anchor = self.selected_seq;
+        }
     }
 
     pub(crate) fn ensure_visible_cache(&mut self) {
@@ -84,17 +118,34 @@ impl LinvernoApp {
         self.visible_cache_dirty = false;
     }
 
-    /// Stops playback and clears all active-track UI state (including cover lightbox & in-flight
-    /// artwork loads) whenever the playing track is removed or the library is cleared.
+    /// Unloads the audio engine and clears all active-track UI state (including waveform, duration,
+    /// cover lightbox & in-flight artwork loads) whenever the playing track is removed or cleared.
     fn clear_current_track_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop(window, cx);
+        self.engine.unload();
+        self.snap.is_loaded = false;
+        self.snap.is_playing = false;
+        self.snap.position_secs = 0.0;
+        self.snap.duration_secs = 0.0;
+        self.snap.waveform = Arc::new(WaveformData::empty());
+        self.snap.wave_scanning = false;
+        self.is_stopped = true;
+        self.wave_scrubbing = false;
+        self.wave_hover_ratio = None;
+        self.preloaded_for_seq = None;
         self.current_seq = None;
+        self.spectrum.has_content = false;
+        self.spectrum.settled = false;
+        self.spec_snapshot_dirty = true;
+        self.stereo = StereoState::new(self.stereo.db_floor);
+        self.spectrogram.borrow_mut().clear();
         self.cover_gen = self.cover_gen.wrapping_add(1);
         self.cover_lightbox_gen = self.cover_lightbox_gen.wrapping_add(1);
         self.cover_image = None;
         self.cover_png = None;
         self.cover_lightbox = None;
         self.sync_smtc();
+        self.persist_settings();
+        self.ensure_raf(window, cx);
     }
 
     fn sort_track_refs(&self, list: &mut Vec<&TrackEntry>) {
@@ -183,6 +234,7 @@ impl LinvernoApp {
 
         let existing: HashSet<String> = self.tracks.iter().map(|t| t.path_key.clone()).collect();
         let first_input_key = inputs.first().map(|p| crate::library::canonical_key(p));
+        let req_lib_gen = self.library_gen;
         self.status_hint = Some(
             self.lang
                 .pick("Scanning audio files...", "正在扫描音频文件…")
@@ -203,16 +255,29 @@ impl LinvernoApp {
             let _ = cx.update(|app| {
                 let _ = win_handle.update(app, |_, window, app| {
                     let _ = weak.update(app, |this, cx| {
-                        let (added, skipped) = metas;
-                        let added_count = added.len();
+                        if this.library_gen != req_lib_gen {
+                            return;
+                        }
+                        let (added, mut skipped) = metas;
+                        // Re-deduplicate against live `this.tracks` to prevent duplicates from
+                        // concurrent imports finishing back-to-back.
+                        let mut live_keys: HashSet<String> =
+                            this.tracks.iter().map(|t| t.path_key.clone()).collect();
+                        let mut added_count = 0_usize;
                         let mut first_new_seq = None;
                         for meta in added {
+                            let key = crate::library::track_key(&meta);
+                            if !live_keys.insert(key) {
+                                skipped += 1;
+                                continue;
+                            }
                             let seq = this.next_seq;
                             if first_new_seq.is_none() {
                                 first_new_seq = Some(seq);
                             }
                             this.tracks.push(TrackEntry::new(seq, meta));
                             this.next_seq += 1;
+                            added_count += 1;
                         }
                         this.mark_library_dirty();
                         this.persist_library();
@@ -250,17 +315,17 @@ impl LinvernoApp {
             let picked = cx
                 .background_executor()
                 .spawn(async move {
+                    let mut all_exts: Vec<&str> = Vec::with_capacity(AUDIO_EXTS.len() + PLAYLIST_EXTS.len());
+                    all_exts.extend_from_slice(AUDIO_EXTS);
+                    all_exts.extend_from_slice(PLAYLIST_EXTS);
                     let mut dlg = rfd::FileDialog::new()
                         .add_filter(
                             lang.pick("Audio & Playlists", "音频与播放列表"),
-                            &[
-                                "flac", "wav", "mp3", "m4a", "alac", "aac", "ogg", "aiff", "aif",
-                                "dsf", "dff", "m3u", "m3u8", "pls", "cue",
-                            ],
+                            &all_exts,
                         )
                         .add_filter(
                             lang.pick("Playlists & CUE", "播放列表与 CUE"),
-                            &["m3u8", "m3u", "pls", "cue"],
+                            PLAYLIST_EXTS,
                         );
                     if let Some(dir) = start_dir {
                         if dir.exists() {
@@ -336,7 +401,7 @@ impl LinvernoApp {
                                 "Standard Playlists (*.m3u8, *.m3u, *.pls, *.cue)",
                                 "标准播放列表 (*.m3u8, *.m3u, *.pls, *.cue)",
                             ),
-                            &["m3u8", "m3u", "pls", "cue"],
+                            PLAYLIST_EXTS,
                         );
                     if let Some(dir) = start_dir {
                         if dir.exists() {
@@ -369,6 +434,8 @@ impl LinvernoApp {
             self.last_dir = Some(parent.to_path_buf());
             self.persist_settings();
         }
+        self.library_gen = self.library_gen.wrapping_add(1);
+        let req_lib_gen = self.library_gen;
         let file_label = playlist_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -386,6 +453,9 @@ impl LinvernoApp {
             let _ = cx.update(|app| {
                 let _ = win_handle.update(app, |_, window, app| {
                     let _ = weak.update(app, |this, cx| {
+                        if this.library_gen != req_lib_gen {
+                            return;
+                        }
                         if result.metas.is_empty() {
                             this.status_hint = Some(
                                 this.lang
@@ -395,10 +465,12 @@ impl LinvernoApp {
                             return;
                         }
 
-                        // Replace current library cleanly while preserving playlist track order.
+                        // Replace current library cleanly while preserving playlist track order
+                        // (keep `next_seq` monotonic so stale seqs never collide across libraries).
                         this.clear_current_track_state(window, cx);
                         this.tracks.clear();
-                        this.next_seq = 0;
+                        this.shuffle_deck.clear();
+                        this.shuffle_pos = 0;
                         this.up_next.clear();
                         this.clear_confirm_until = None;
                         this.track_info_seq = None;
@@ -472,7 +544,7 @@ impl LinvernoApp {
                                 "Standard Playlists (*.m3u8, *.m3u, *.pls, *.cue)",
                                 "标准播放列表 (*.m3u8, *.m3u, *.pls, *.cue)",
                             ),
-                            &["m3u8", "m3u", "pls", "cue"],
+                            PLAYLIST_EXTS,
                         );
                     if let Some(dir) = start_dir {
                         if dir.exists() {
@@ -823,8 +895,11 @@ impl LinvernoApp {
     }
 
     pub(crate) fn clear_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.library_gen = self.library_gen.wrapping_add(1);
         self.clear_current_track_state(window, cx);
         self.tracks.clear();
+        self.shuffle_deck.clear();
+        self.shuffle_pos = 0;
         self.mark_library_dirty();
         self.up_next.clear();
         self.clear_confirm_until = None;

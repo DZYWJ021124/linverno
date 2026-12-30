@@ -46,7 +46,9 @@ impl LinvernoApp {
             || marquee_active
             || (!self.was_hidden
                 && (!self.spectrum.settled
-                    || (self.analyzer_view.shows_stereo() && !self.stereo.settled)))
+                    || (self.page == Page::Analyzer
+                        && self.analyzer_view.shows_stereo()
+                        && !self.stereo.settled)))
     }
 
     pub(crate) fn switch_page(&mut self, target: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -54,6 +56,14 @@ impl LinvernoApp {
             Page::Analyzer => 0.0_f32,
             Page::Library => 1.0_f32,
         };
+        if self.page == Page::Analyzer && target != Page::Analyzer {
+            self.wave_scrubbing = false;
+            self.wave_hover_ratio = None;
+            self.spec_hover_pos = None;
+            self.stereo_hover_pos = None;
+            self.lufs_hover_pos = None;
+            self.spectrogram_tex.borrow_mut().evict(window);
+        }
         self.page = target;
         self.tab_anim.animate_to(target_pos);
         if target == Page::Analyzer {
@@ -96,14 +106,24 @@ impl LinvernoApp {
     ) -> PlaybackSyncOutcome {
         let prev_playing = self.snap.is_playing;
         let prev_lost = self.snap.device_lost;
-        self.snap = self.engine.snapshot();
-        if let Some(ref f) = self.device_lost_poll {
-            f.store(self.snap.device_lost, Ordering::Relaxed);
+        let fresh = self.engine.snapshot();
+        let pending = fresh.applied_gen < self.engine.pending_gen();
+        if pending {
+            // A UI transport command (Load/Play/Pause/Stop/Seek/Unload) is still in flight on the
+            // audio thread: silently advance stale EOF/gapless counters without firing handlers or
+            // overwriting optimistic UI state / pushing stale state back to Windows SMTC.
+            self.last_ended_gen = fresh.track_ended_gen;
+            self.last_gapless_gen = fresh.gapless_advanced_gen;
+            return PlaybackSyncOutcome::default();
         }
+        self.snap = fresh;
 
         let mut outcome = PlaybackSyncOutcome::default();
         if prev_lost != self.snap.device_lost {
             outcome.state_changed = true;
+        }
+        if self.snap.is_playing {
+            self.is_stopped = false;
         }
 
         // Seamless gapless track advance (zero WASAPI reopen!)
@@ -218,12 +238,13 @@ impl LinvernoApp {
                 self.snap.rms_r,
                 self.snap.clipped,
             );
+            self.spec_snapshot_dirty = true;
             self.spectrogram
                 .borrow_mut()
                 .step(dt, self.snap.is_playing, &self.spectrum);
             self.loudness
                 .step(dt, self.snap.is_playing, &self.snap.loudness);
-            if self.analyzer_view.shows_stereo() {
+            if self.page == Page::Analyzer && self.analyzer_view.shows_stereo() {
                 self.stereo.step(
                     dt,
                     self.snap.is_playing,
@@ -241,7 +262,7 @@ impl LinvernoApp {
             if let Some(final_dark) = anim.step(dt) {
                 finished_dark = Some(final_dark);
                 self.theme_anim = None;
-                false
+                true
             } else {
                 mid_pal = Some((anim.current_palette(), anim.take_midpoint_dwm_sync()));
                 true
@@ -343,10 +364,16 @@ impl Render for LinvernoApp {
             (Palette::for_mode(self.dark), None)
         };
 
-        let spec_arc = Arc::new(self.spectrum.clone());
+        if self.spec_snapshot_dirty {
+            self.spec_snapshot_cache = Arc::new(self.spectrum.clone());
+            self.spec_snapshot_dirty = false;
+        }
+        let spec_arc = Arc::clone(&self.spec_snapshot_cache);
         let lang = self.lang;
         let is_settled = self.spectrum.settled
-            && (!self.analyzer_view.shows_stereo() || self.stereo.settled)
+            && (self.page != Page::Analyzer
+                || !self.analyzer_view.shows_stereo()
+                || self.stereo.settled)
             && !self.view_anim.is_active()
             && !self.split_style_anim.is_active();
 
@@ -372,7 +399,7 @@ impl Render for LinvernoApp {
                     .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                         if this.wave_scrubbing {
                             if !ev.dragging() {
-                                this.commit_waveform_scrub(ev.position.x, cx);
+                                this.cancel_waveform_scrub(cx);
                             } else {
                                 this.update_waveform_scrub_hover(ev.position.x, cx);
                             }

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use gpui_kit::*;
 
 use crate::library::TrackEntry;
+use crate::stereo::StereoState;
 use crate::tags::{TrackMeta, read_cover_art, read_cover_art_hires};
 use crate::ui::format_volume_db;
 
@@ -38,7 +39,7 @@ impl LinvernoApp {
         self.vol_slider
             .update(cx, |s, cx| s.set_value(clamped, window, cx));
         self.engine.set_volume_pct(clamped);
-        self.persist_settings();
+        self.persist_settings_debounced(cx);
         cx.notify();
     }
 
@@ -97,10 +98,16 @@ impl LinvernoApp {
 
     /// Seeks the active track and immediately synchronizes SMTC timeline & Taskbar progress.
     pub(crate) fn seek_to(&mut self, secs: f64, cx: &mut Context<Self>) {
-        let dur = self.snap.duration_secs.max(0.0) as f64;
-        let target = secs.clamp(0.0, dur);
+        let dur = self.effective_duration_secs().max(0.0) as f64;
+        let target = if secs.is_finite() {
+            secs.clamp(0.0, dur)
+        } else {
+            0.0
+        };
         self.engine.seek(target);
+        self.engine.clear_preload();
         self.snap.position_secs = target as f32;
+        self.is_stopped = false;
         self.preloaded_for_seq = None;
         self.spectrogram.borrow_mut().clear();
         self.sync_smtc_timeline(true);
@@ -129,8 +136,17 @@ impl LinvernoApp {
             .wave_x_to_ratio(mouse_x)
             .or(self.wave_hover_ratio)
             .unwrap_or(0.0);
-        let target = (self.snap.duration_secs.max(0.0) * ratio) as f64;
+        self.wave_hover_ratio = None;
+        let target = (self.effective_duration_secs().max(0.0) * ratio) as f64;
         self.seek_to(target, cx);
+    }
+
+    pub(crate) fn cancel_waveform_scrub(&mut self, cx: &mut Context<Self>) {
+        if self.wave_scrubbing || self.wave_hover_ratio.is_some() {
+            self.wave_scrubbing = false;
+            self.wave_hover_ratio = None;
+            cx.notify();
+        }
     }
 
     pub(crate) fn update_waveform_scrub_hover(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
@@ -144,10 +160,11 @@ impl LinvernoApp {
     }
 
     pub(crate) fn queue_play_next_many(&mut self, seqs: &[usize], cx: &mut Context<Self>) {
+        let all_seqs: HashSet<usize> = self.tracks.iter().map(|t| t.seq).collect();
         let valid: Vec<usize> = seqs
             .iter()
             .copied()
-            .filter(|&seq| self.tracks.iter().any(|t| t.seq == seq))
+            .filter(|seq| all_seqs.contains(seq))
             .collect();
         if valid.is_empty() {
             return;
@@ -170,10 +187,11 @@ impl LinvernoApp {
     }
 
     pub(crate) fn queue_add_back_many(&mut self, seqs: &[usize], cx: &mut Context<Self>) {
+        let all_seqs: HashSet<usize> = self.tracks.iter().map(|t| t.seq).collect();
         let valid: Vec<usize> = seqs
             .iter()
             .copied()
-            .filter(|&seq| self.tracks.iter().any(|t| t.seq == seq))
+            .filter(|seq| all_seqs.contains(seq))
             .collect();
         if valid.is_empty() {
             return;
@@ -344,46 +362,69 @@ impl LinvernoApp {
 
     /// Shared sequential / AlbumOrder / RepeatAll track stepping used by both live track
     /// stepping (`pick_next_seq`) and gapless lookahead preloading (`peek_next_seq_for_gapless`).
+    /// Borrows `visible` directly (zero `album` String clones) and skips offline tracks when `auto`.
     fn step_linear_order(
         &self,
-        list: &[(usize, String)],
+        visible: &[TrackEntry],
         cur_seq: Option<usize>,
         delta: isize,
         auto: bool,
     ) -> Option<usize> {
-        if list.is_empty() {
+        if visible.is_empty() {
             return None;
         }
+        let step_pool = |pool: &[(usize, bool)]| -> Option<usize> {
+            let n = pool.len() as isize;
+            if n == 0 {
+                return None;
+            }
+            let cur_idx = cur_seq.and_then(|s| pool.iter().position(|&(seq, _)| seq == s));
+            let mut idx = match cur_idx {
+                Some(i) => i as isize + delta,
+                None if delta >= 0 => 0,
+                None => n - 1,
+            };
+            let wrap = !auto || self.order == PlayOrder::RepeatAll;
+            let step = if delta >= 0 { 1 } else { -1 };
+            for _ in 0..pool.len() {
+                if !wrap && (idx < 0 || idx >= n) {
+                    return None;
+                }
+                let w = idx.rem_euclid(n) as usize;
+                let (cand, offline) = pool[w];
+                if !auto || !offline {
+                    return Some(cand);
+                }
+                idx += step;
+            }
+            None
+        };
+
         if self.order == PlayOrder::AlbumOrder {
             if let Some(cur) = self.current_track() {
                 let alb = &cur.meta.album;
-                let pool: Vec<usize> = list
-                    .iter()
-                    .filter(|(_, a)| a == alb)
-                    .map(|(s, _)| *s)
-                    .collect();
-                if !pool.is_empty() {
-                    let pos = pool
+                if !alb.is_empty() {
+                    let mut album_tracks: Vec<&TrackEntry> = visible
                         .iter()
-                        .position(|&s| Some(s) == cur_seq)
-                        .unwrap_or(0) as isize;
-                    let next = pos + delta;
-                    if auto && (next < 0 || next >= pool.len() as isize) {
-                        return None;
+                        .filter(|t| &t.meta.album == alb)
+                        .collect();
+                    if !album_tracks.is_empty() {
+                        album_tracks.sort_by(|a, b| {
+                            a.meta
+                                .disc_number
+                                .cmp(&b.meta.disc_number)
+                                .then_with(|| a.meta.track_number.cmp(&b.meta.track_number))
+                                .then_with(|| a.seq.cmp(&b.seq))
+                        });
+                        let pool: Vec<(usize, bool)> =
+                            album_tracks.iter().map(|t| (t.seq, t.offline)).collect();
+                        return step_pool(&pool);
                     }
-                    let wrapped = next.rem_euclid(pool.len() as isize) as usize;
-                    return Some(pool[wrapped]);
                 }
             }
         }
-        let cur_idx = cur_seq.and_then(|s| list.iter().position(|(seq, _)| *seq == s));
-        let pos = cur_idx.unwrap_or(0) as isize;
-        let next = pos + delta;
-        if auto && self.order != PlayOrder::RepeatAll && (next < 0 || next >= list.len() as isize) {
-            return None;
-        }
-        let wrapped = next.rem_euclid(list.len() as isize) as usize;
-        Some(list[wrapped].0)
+        let pool: Vec<(usize, bool)> = visible.iter().map(|t| (t.seq, t.offline)).collect();
+        step_pool(&pool)
     }
 
     /// Peeks the next automatic track for gapless preloading without breaking shuffle history.
@@ -395,21 +436,24 @@ impl LinvernoApp {
         if let Some(&queued) = self
             .up_next
             .iter()
-            .find(|&&s| self.tracks.iter().any(|t| t.seq == s))
+            .find(|&&s| self.tracks.iter().any(|t| t.seq == s && !t.offline))
         {
             return Some(queued);
         }
         self.ensure_visible_cache();
-        let list: Vec<(usize, String)> = self
-            .visible_entries_cache
-            .iter()
-            .map(|t| (t.seq, t.meta.album.clone()))
-            .collect();
-        if list.is_empty() {
+        let vis = self.visible_entries_cache.clone();
+        if vis.is_empty() {
             return None;
         }
         if self.order == PlayOrder::Shuffle {
-            let visible: Vec<usize> = list.iter().map(|(s, _)| *s).collect();
+            let visible: Vec<usize> = vis
+                .iter()
+                .filter(|t| !t.offline || Some(t.seq) == self.current_seq)
+                .map(|t| t.seq)
+                .collect();
+            if visible.is_empty() {
+                return None;
+            }
             if visible.len() == 1 {
                 return Some(visible[0]);
             }
@@ -419,7 +463,7 @@ impl LinvernoApp {
             }
             return None;
         }
-        self.step_linear_order(&list, Some(cur_seq), 1, true)
+        self.step_linear_order(&vis, Some(cur_seq), 1, true)
     }
 
     pub(crate) fn set_play_order(&mut self, order: PlayOrder, cx: &mut Context<Self>) {
@@ -440,9 +484,16 @@ impl LinvernoApp {
 
     pub(super) fn on_gapless_advanced(&mut self, next_seq: usize, cx: &mut Context<Self>) {
         let Some(track) = self.tracks.iter().find(|t| t.seq == next_seq).cloned() else {
+            self.engine.unload();
+            self.current_seq = None;
+            self.is_stopped = true;
+            self.wave_scrubbing = false;
+            self.wave_hover_ratio = None;
+            self.sync_smtc();
+            cx.notify();
             return;
         };
-        if self.up_next.front() == Some(&next_seq) {
+        if self.order != PlayOrder::RepeatOne && self.up_next.front() == Some(&next_seq) {
             self.up_next.pop_front();
         }
         if self.order == PlayOrder::Shuffle {
@@ -453,6 +504,9 @@ impl LinvernoApp {
         self.current_seq = Some(next_seq);
         self.select_single(next_seq);
         self.preloaded_for_seq = None;
+        self.wave_scrubbing = false;
+        self.wave_hover_ratio = None;
+        self.is_stopped = false;
         self.title_marquee_secs = 0.0;
         self.status_hint = None;
         self.spectrogram.borrow_mut().clear();
@@ -473,6 +527,7 @@ impl LinvernoApp {
         if let Some(next) = self.pick_next_seq(1, true) {
             self.play_seq(next, true, window, cx);
         } else {
+            self.is_stopped = true;
             self.spectrum.settled = false;
             self.sync_smtc();
             self.ensure_raf(window, cx);
@@ -483,22 +538,29 @@ impl LinvernoApp {
     fn pick_next_seq(&mut self, delta: isize, auto: bool) -> Option<usize> {
         if delta > 0 {
             while let Some(queued) = self.up_next.pop_front() {
-                if self.tracks.iter().any(|t| t.seq == queued) {
+                if self
+                    .tracks
+                    .iter()
+                    .any(|t| t.seq == queued && (!auto || !t.offline))
+                {
                     return Some(queued);
                 }
             }
         }
         self.ensure_visible_cache();
-        let list: Vec<(usize, String)> = self
-            .visible_entries_cache
-            .iter()
-            .map(|t| (t.seq, t.meta.album.clone()))
-            .collect();
-        if list.is_empty() {
+        let vis = self.visible_entries_cache.clone();
+        if vis.is_empty() {
             return None;
         }
         if self.order == PlayOrder::Shuffle {
-            let visible: Vec<usize> = list.iter().map(|(s, _)| *s).collect();
+            let visible: Vec<usize> = vis
+                .iter()
+                .filter(|t| !auto || !t.offline || Some(t.seq) == self.current_seq)
+                .map(|t| t.seq)
+                .collect();
+            if visible.is_empty() {
+                return None;
+            }
             if visible.len() == 1 {
                 return Some(visible[0]);
             }
@@ -519,7 +581,7 @@ impl LinvernoApp {
             }
         }
 
-        self.step_linear_order(&list, self.current_seq, delta, auto)
+        self.step_linear_order(&vis, self.current_seq, delta, auto)
     }
 
     fn spawn_cover_load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -569,9 +631,22 @@ impl LinvernoApp {
         let Some(track) = self.tracks.iter().find(|t| t.seq == seq).cloned() else {
             return;
         };
+        let clamped_pos = if initial_pos_secs.is_finite() {
+            let p = initial_pos_secs.max(0.0);
+            if track.meta.duration_secs > 0.0 {
+                p.min((track.meta.duration_secs as f64 - 0.1).max(0.0))
+            } else {
+                p
+            }
+        } else {
+            0.0
+        };
         self.current_seq = Some(seq);
         self.select_single(seq);
         self.preloaded_for_seq = None;
+        self.wave_scrubbing = false;
+        self.wave_hover_ratio = None;
+        self.is_stopped = !auto_play && clamped_pos <= 0.01;
         self.title_marquee_secs = 0.0;
         self.status_hint = None;
         let (rg_g, rg_p) = self.effective_rg_for(&track.meta);
@@ -583,14 +658,15 @@ impl LinvernoApp {
             self.norm_on,
             track.meta.cue_start_secs.unwrap_or(0.0),
             track.meta.cue_end_secs,
-            initial_pos_secs,
+            clamped_pos,
         );
         self.snap.is_loaded = true;
         self.snap.is_playing = auto_play;
         self.snap.duration_secs = track.meta.duration_secs;
-        self.snap.position_secs = initial_pos_secs as f32;
+        self.snap.position_secs = clamped_pos as f32;
         self.spectrum.has_content = true;
         self.spectrum.settled = false;
+        self.stereo = StereoState::new(self.stereo.db_floor);
         self.spectrogram.borrow_mut().clear();
         self.ensure_raf(window, cx);
         self.spawn_cover_load(track.meta.path, cx);
@@ -632,23 +708,21 @@ impl LinvernoApp {
         let vis_set: HashSet<usize> = visible.iter().copied().collect();
         self.shuffle_deck.retain(|s| vis_set.contains(s));
         let deck_set: HashSet<usize> = self.shuffle_deck.iter().copied().collect();
-        let mut added: Vec<usize> = visible
+        let added: Vec<usize> = visible
             .iter()
             .copied()
             .filter(|s| !deck_set.contains(s))
             .collect();
         if !added.is_empty() {
-            self.shuffle_rng.shuffle(&mut added);
-            for s in added {
-                let tail_start = (self.shuffle_pos + 1).min(self.shuffle_deck.len());
-                let span = self.shuffle_deck.len() - tail_start;
-                let ins = tail_start + self.shuffle_rng.gen_range(span + 1);
-                self.shuffle_deck.insert(ins, s);
-            }
+            let tail_start = (self.shuffle_pos + 1).min(self.shuffle_deck.len());
+            self.shuffle_deck.extend(added);
+            self.shuffle_rng.shuffle(&mut self.shuffle_deck[tail_start..]);
         }
         if let Some(cur) = self.current_seq {
             if let Some(pos) = self.shuffle_deck.iter().position(|&s| s == cur) {
                 self.shuffle_pos = pos;
+            } else {
+                self.shuffle_pos = self.shuffle_pos.min(self.shuffle_deck.len().saturating_sub(1));
             }
         } else {
             self.shuffle_pos = self.shuffle_pos.min(self.shuffle_deck.len().saturating_sub(1));
@@ -673,13 +747,22 @@ impl LinvernoApp {
             self.play_seq(start_seq, true, window, cx);
             return;
         }
+        // Recover cleanly when the active track previously failed to load (e.g. reconnected drive)
+        if !self.snap.is_loaded && self.snap.applied_gen >= self.engine.pending_gen() {
+            if let Some(cur_seq) = self.current_seq {
+                self.play_seq(cur_seq, true, window, cx);
+                return;
+            }
+        }
         if self.snap.is_playing {
             self.engine.pause();
             self.snap.is_playing = false;
+            self.is_stopped = false;
             self.persist_settings();
         } else {
             self.engine.play();
             self.snap.is_playing = true;
+            self.is_stopped = false;
         }
         self.spectrum.settled = false;
         self.sync_smtc();
@@ -691,8 +774,12 @@ impl LinvernoApp {
         self.engine.stop();
         self.snap.is_playing = false;
         self.snap.position_secs = 0.0;
+        self.is_stopped = true;
+        self.wave_scrubbing = false;
+        self.wave_hover_ratio = None;
         self.preloaded_for_seq = None;
         self.spectrum.settled = false;
+        self.stereo = StereoState::new(self.stereo.db_floor);
         self.spectrogram.borrow_mut().clear();
         self.sync_smtc();
         self.persist_settings();

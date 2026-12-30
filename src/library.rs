@@ -145,6 +145,9 @@ pub fn collect_track_metas(
                     }
                 } else if is_audio_file(&target) {
                     let key = canonical_key(&target);
+                    if cue_referenced.contains(&key) {
+                        continue;
+                    }
                     if seen.insert(key) {
                         added.push(read_track_meta(&target));
                     } else {
@@ -171,13 +174,11 @@ pub fn collect_track_metas(
 #[derive(Clone, Debug, Default)]
 pub struct PlaylistLoadResult {
     pub metas: Vec<TrackMeta>,
-    pub total_entries: usize,
     pub missing_count: usize,
-    pub duplicate_count: usize,
 }
 
 /// Loads a single standard playlist file (`.m3u8`, `.m3u`, `.pls`, or `.cue`) in exact playlist
-/// order, returning loaded tracks plus missing/duplicate counts for creating a fresh Library.
+/// order, returning loaded tracks plus missing count for creating a fresh Library.
 pub fn load_playlist_tracks(path: &Path) -> PlaylistLoadResult {
     let mut res = PlaylistLoadResult::default();
     let mut seen = HashSet::new();
@@ -188,13 +189,9 @@ pub fn load_playlist_tracks(path: &Path) -> PlaylistLoadResult {
         .to_ascii_lowercase();
 
     if ext == "cue" {
-        let parsed = parse_cue_file(path);
-        res.total_entries = parsed.len();
-        for m in parsed {
+        for m in parse_cue_file(path) {
             if seen.insert(track_key(&m)) {
                 res.metas.push(m);
-            } else {
-                res.duplicate_count += 1;
             }
         }
         return res;
@@ -208,7 +205,6 @@ pub fn load_playlist_tracks(path: &Path) -> PlaylistLoadResult {
         return res;
     };
 
-    res.total_entries = targets.len();
     for target in targets {
         if !target.exists() {
             res.missing_count += 1;
@@ -228,16 +224,12 @@ pub fn load_playlist_tracks(path: &Path) -> PlaylistLoadResult {
             for m in cue_tracks {
                 if seen.insert(track_key(&m)) {
                     res.metas.push(m);
-                } else {
-                    res.duplicate_count += 1;
                 }
             }
         } else if is_audio_file(&target) {
             let key = canonical_key(&target);
             if seen.insert(key) {
                 res.metas.push(read_track_meta(&target));
-            } else {
-                res.duplicate_count += 1;
             }
         } else {
             res.missing_count += 1;
@@ -246,14 +238,29 @@ pub fn load_playlist_tracks(path: &Path) -> PlaylistLoadResult {
     res
 }
 
+const MAX_DIR_WALK_DEPTH: usize = 64;
+
 fn walk_dir_sorted(dir: &Path, out: &mut Vec<PathBuf>) {
+    walk_dir_sorted_inner(dir, out, 0);
+}
+
+fn walk_dir_sorted_inner(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth >= MAX_DIR_WALK_DEPTH {
+        return;
+    }
     let Ok(rd) = fs::read_dir(dir) else { return };
     let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
-        if p.is_dir() {
-            walk_dir_sorted(&p, out);
-        } else if p.is_file() && (is_audio_file(&p) || is_playlist_file(&p)) {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_dir_sorted_inner(&p, out, depth + 1);
+        } else if meta.is_file() && (is_audio_file(&p) || is_playlist_file(&p)) {
             out.push(p);
         }
     }
@@ -376,6 +383,21 @@ pub fn decode_text_bytes(bytes: &[u8]) -> String {
 
     #[cfg(windows)]
     {
+        // Detect isolated Western European CP1252 diacritics/punctuation (e.g. "Für Elise", "Étude")
+        // where high bytes never appear in consecutive pairs (`>= 0x80` followed by `>= 0x80`),
+        // preventing Shift-JIS/GBK from swallowing the following ASCII letter into CJK mojibake.
+        let has_high_pair = bytes.windows(2).any(|w| w[0] >= 0x80 && w[1] >= 0x80);
+        let all_plausible_cp1252 = !has_high_pair
+            && bytes
+                .iter()
+                .filter(|&&b| b >= 0x80)
+                .all(|&b| b >= 0xA0 || matches!(b, 0x85 | 0x91..=0x97));
+        if all_plausible_cp1252 {
+            if let Some(lat) = decode_windows_codepage(bytes, 1252) {
+                return lat;
+            }
+        }
+
         let sjis = decode_windows_codepage(bytes, 932);
         let gb = decode_windows_codepage(bytes, 54936)
             .or_else(|| decode_windows_codepage(bytes, 936));
@@ -426,11 +448,18 @@ fn normalize_path_lexical(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    // Never climb above filesystem root (`D:\..` -> `D:\`)
+                }
+                _ => {
+                    // Preserve leading `..` chains (`../../foo` -> `../../foo`)
                     out.push(comp.as_os_str());
                 }
-            }
+            },
             other => out.push(other.as_os_str()),
         }
     }
@@ -452,15 +481,19 @@ fn resolve_playlist_entry_path(raw: &str, base_dir: &Path) -> Option<PathBuf> {
     }
     let cleaned = if lower.starts_with("file://") {
         let rest = &line[7..];
-        let rest = rest
-            .strip_prefix("localhost")
-            .or_else(|| rest.strip_prefix("LOCALHOST"))
-            .unwrap_or(rest);
+        let rest_lc = rest.to_ascii_lowercase();
+        let rest = if rest_lc.starts_with("localhost/") || rest_lc.starts_with("localhost\\") {
+            &rest[9..]
+        } else {
+            rest
+        };
         let decoded = percent_decode_utf8(rest);
-        // On Windows, `file:///C:/Music/...` yields `/C:/Music/...`; strip the leading `/` before drive letters.
         let bytes = decoded.as_bytes();
+        // `file:///C:/Music/...` -> `C:/Music/...`; `file://server/share/...` -> `\\server\share\...`
         if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
             decoded[1..].to_string()
+        } else if !decoded.starts_with('/') && !decoded.starts_with('\\') && decoded.contains('/') {
+            format!("\\\\{}", decoded.replace('/', "\\"))
         } else {
             decoded
         }
@@ -577,7 +610,6 @@ impl PlaylistFormat {
 pub struct PlaylistExportStats {
     pub written: usize,
     pub cue_collapsed: usize,
-    pub skipped_duplicates: usize,
 }
 
 /// Formats a track path for playlist output: uses a clean portable relative path when the track
@@ -640,8 +672,6 @@ pub fn serialize_playlist(
         if !seen_files.insert(file_key) {
             if meta.cue_start_secs.is_some() {
                 stats.cue_collapsed += 1;
-            } else {
-                stats.skipped_duplicates += 1;
             }
             continue;
         }
@@ -650,16 +680,20 @@ pub fn serialize_playlist(
     }
     stats.written = entries.len();
 
+    let entry_dur = |meta: &TrackMeta| -> i64 {
+        if meta.duration_secs > 0.0 && meta.duration_secs.is_finite() {
+            meta.duration_secs.round() as i64
+        } else {
+            -1
+        }
+    };
+
     let mut out = String::new();
     match fmt {
         PlaylistFormat::M3u8 => {
             out.push_str("#EXTM3U\n");
             for (meta, path_str) in &entries {
-                let dur = if meta.duration_secs > 0.0 && meta.duration_secs.is_finite() {
-                    meta.duration_secs.round() as i64
-                } else {
-                    -1
-                };
+                let dur = entry_dur(meta);
                 let label = playlist_display_title(meta);
                 out.push_str(&format!("#EXTINF:{dur},{label}\n{path_str}\n"));
             }
@@ -668,11 +702,7 @@ pub fn serialize_playlist(
             // UTF-8 BOM + CRLF ensures legacy Windows media players decode CJK/Unicode titles properly.
             out.push_str("\u{FEFF}#EXTM3U\r\n");
             for (meta, path_str) in &entries {
-                let dur = if meta.duration_secs > 0.0 && meta.duration_secs.is_finite() {
-                    meta.duration_secs.round() as i64
-                } else {
-                    -1
-                };
+                let dur = entry_dur(meta);
                 let label = playlist_display_title(meta);
                 out.push_str(&format!("#EXTINF:{dur},{label}\r\n{path_str}\r\n"));
             }
@@ -681,11 +711,7 @@ pub fn serialize_playlist(
             out.push_str("[playlist]\n");
             for (i, (meta, path_str)) in entries.iter().enumerate() {
                 let n = i + 1;
-                let dur = if meta.duration_secs > 0.0 && meta.duration_secs.is_finite() {
-                    meta.duration_secs.round() as i64
-                } else {
-                    -1
-                };
+                let dur = entry_dur(meta);
                 let label = playlist_display_title(meta);
                 out.push_str(&format!(
                     "File{n}={path_str}\nTitle{n}={label}\nLength{n}={dur}\n"
@@ -728,6 +754,7 @@ struct RawCueTrack {
     performer: String,
     index00: Option<f64>,
     index01: Option<f64>,
+    explicit_end: Option<f64>,
 }
 
 fn parse_cue_timestamp(ts: &str) -> Option<f64> {
@@ -735,17 +762,46 @@ fn parse_cue_timestamp(ts: &str) -> Option<f64> {
     if parts.len() != 3 {
         return None;
     }
-    let mins: f64 = parts[0].parse().ok()?;
-    let secs: f64 = parts[1].parse().ok()?;
-    let frames: f64 = parts[2].parse().ok()?; // 75 CD frames per second
-    Some(mins * 60.0 + secs + frames / 75.0)
+    let mins: u32 = parts[0].parse().ok()?;
+    let secs: u32 = parts[1].parse().ok()?;
+    let frames: u32 = parts[2].parse().ok()?; // 75 CD frames per second
+    if secs >= 60 || frames >= 75 {
+        return None;
+    }
+    Some(mins as f64 * 60.0 + secs as f64 + frames as f64 / 75.0)
+}
+
+fn split_cue_keyword(line: &str) -> (&str, &str) {
+    match line.find(char::is_whitespace) {
+        Some(idx) => (&line[..idx], line[idx..].trim_start()),
+        None => (line, ""),
+    }
 }
 
 fn extract_cue_arg(rest: &str) -> String {
     let r = rest.trim();
     if let Some(after_q) = r.strip_prefix('"') {
         if let Some(end_q) = after_q.find('"') {
+            return crate::tags::sanitize_tag_text(&after_q[..end_q]);
+        }
+    }
+    crate::tags::sanitize_tag_text(r.trim_matches('"'))
+}
+
+fn extract_cue_file_arg(rest: &str) -> String {
+    let r = rest.trim();
+    if let Some(after_q) = r.strip_prefix('"') {
+        if let Some(end_q) = after_q.find('"') {
             return after_q[..end_q].trim().to_string();
+        }
+    }
+    // Unquoted `FILE Album.flac WAVE` -> strip trailing CUE media-type token
+    if let Some((head, tail)) = r.rsplit_once(char::is_whitespace) {
+        if matches!(
+            tail.to_ascii_uppercase().as_str(),
+            "WAVE" | "MP3" | "AIFF" | "BINARY" | "MOTOROLA"
+        ) {
+            return head.trim().trim_matches('"').to_string();
         }
     }
     r.trim_matches('"').trim().to_string()
@@ -767,16 +823,18 @@ fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
         if line.is_empty() {
             continue;
         }
-        let upper = line.to_ascii_uppercase();
-        if upper.starts_with("REM ") {
-            if let Some(rest) = upper.strip_prefix("REM DISCNUMBER ") {
-                if let Ok(d) = rest.trim().trim_matches('"').parse::<u32>() {
+        let (kw, rest) = split_cue_keyword(line);
+        let kw_up = kw.to_ascii_uppercase();
+        if kw_up == "REM" {
+            let (sub_kw, sub_rest) = split_cue_keyword(rest);
+            if sub_kw.eq_ignore_ascii_case("DISCNUMBER") {
+                if let Ok(d) = sub_rest.trim().trim_matches('"').parse::<u32>() {
                     disc_number = d;
                 }
             }
             continue;
-        } else if upper.starts_with("FILE ") {
-            let fname = extract_cue_arg(&line[5..]);
+        } else if kw_up == "FILE" {
+            let fname = extract_cue_file_arg(rest);
             if !fname.is_empty() {
                 let p = PathBuf::from(&fname);
                 let resolved = if p.is_absolute() {
@@ -784,13 +842,14 @@ fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
                 } else {
                     base_dir.join(&p)
                 };
-                // Fallback: if CUE says `Album.wav` but folder actually has `Album.flac`, match stem!
+                // Fallback: if CUE says `CD1/Album.wav` but folder actually has `CD1/Album.flac`, match stem!
                 let resolved = if resolved.exists() {
                     resolved
                 } else if let Some(stem) = resolved.file_stem() {
+                    let parent = resolved.parent().unwrap_or(base_dir);
                     let mut alt = resolved.clone();
-                    for ext in ["flac", "wav", "m4a", "mp3", "dsf"] {
-                        let cand = base_dir.join(format!("{}.{ext}", stem.to_string_lossy()));
+                    for ext in crate::tags::AUDIO_EXTS {
+                        let cand = parent.join(format!("{}.{ext}", stem.to_string_lossy()));
                         if cand.exists() {
                             alt = cand;
                             break;
@@ -800,14 +859,41 @@ fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
                 } else {
                     resolved
                 };
-                cur_file = Some(resolved);
+                cur_file = Some(resolved.clone());
+                // EAC non-compliant multi-file CUE places `FILE "02.flac" WAVE` between Track 02's
+                // `INDEX 00` (pregap on File 1) and `INDEX 01 00:00:00` (main track on File 2).
+                let eac_mid_track = in_track
+                    && raw_tracks
+                        .last()
+                        .is_some_and(|t| t.index01.is_none());
+                if eac_mid_track {
+                    // Carry Track N's INDEX 00 pregap (located at the tail of Track N-1's file)
+                    // over as Track N-1's explicit end boundary before switching Track N to File 2.
+                    if let Some(pregap) = raw_tracks.last().and_then(|t| t.index00) {
+                        if raw_tracks.len() >= 2 {
+                            let prev_idx = raw_tracks.len() - 2;
+                            if canonical_key(&raw_tracks[prev_idx].file)
+                                == canonical_key(&raw_tracks[prev_idx + 1].file)
+                            {
+                                raw_tracks[prev_idx].explicit_end = Some(pregap);
+                            }
+                        }
+                    }
+                    if let Some(tr) = raw_tracks.last_mut() {
+                        tr.file = resolved;
+                        tr.index00 = None;
+                    }
+                } else {
+                    in_track = false;
+                }
+            } else {
+                in_track = false;
             }
-            in_track = false;
-        } else if upper.starts_with("TRACK ") {
-            let toks: Vec<&str> = line.split_whitespace().collect();
-            let tr_no = toks.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        } else if kw_up == "TRACK" {
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            let tr_no = toks.first().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
             let is_audio = toks
-                .get(2)
+                .get(1)
                 .map(|s| s.eq_ignore_ascii_case("AUDIO"))
                 .unwrap_or(true);
             if is_audio {
@@ -819,14 +905,15 @@ fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
                         performer: String::new(),
                         index00: None,
                         index01: None,
+                        explicit_end: None,
                     });
                     in_track = true;
                 }
             } else {
                 in_track = false;
             }
-        } else if upper.starts_with("TITLE ") {
-            let val = extract_cue_arg(&line[6..]);
+        } else if kw_up == "TITLE" {
+            let val = extract_cue_arg(rest);
             if in_track {
                 if let Some(tr) = raw_tracks.last_mut() {
                     tr.title = val;
@@ -834,8 +921,8 @@ fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
             } else if album_title.is_empty() {
                 album_title = val;
             }
-        } else if upper.starts_with("PERFORMER ") {
-            let val = extract_cue_arg(&line[10..]);
+        } else if kw_up == "PERFORMER" {
+            let val = extract_cue_arg(rest);
             if in_track {
                 if let Some(tr) = raw_tracks.last_mut() {
                     tr.performer = val;
@@ -843,12 +930,12 @@ fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
             } else if album_performer.is_empty() {
                 album_performer = val;
             }
-        } else if upper.starts_with("INDEX ") && in_track {
-            let toks: Vec<&str> = line.split_whitespace().collect();
-            if toks.len() >= 3 {
-                if let Some(secs) = parse_cue_timestamp(toks[2]) {
+        } else if kw_up == "INDEX" && in_track {
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            if toks.len() >= 2 {
+                if let Some(secs) = parse_cue_timestamp(toks[1]) {
                     if let Some(tr) = raw_tracks.last_mut() {
-                        match toks[1] {
+                        match toks[0] {
                             "00" => tr.index00 = Some(secs),
                             "01" => tr.index01 = Some(secs),
                             _ => {}
@@ -859,7 +946,18 @@ fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
         }
     }
 
-    // Cache backing-file audio properties (sample rate, bit depth, total duration) once per FILE
+    // Cache backing-file audio properties & per-file track counts once in O(T)
+    let mut file_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let track_keys: Vec<String> = raw_tracks
+        .iter()
+        .map(|t| {
+            let k = canonical_key(&t.file);
+            *file_counts.entry(k.clone()).or_insert(0) += 1;
+            k
+        })
+        .collect();
+
     let mut base_cache: std::collections::HashMap<String, TrackMeta> =
         std::collections::HashMap::new();
     let mut result = Vec::new();
@@ -869,20 +967,22 @@ fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
         if !tr.file.exists() {
             continue;
         }
-        let file_key = canonical_key(&tr.file);
+        let file_key = &track_keys[i];
         let base_meta = base_cache
             .entry(file_key.clone())
             .or_insert_with(|| read_track_meta(&tr.file))
             .clone();
 
         let start_secs = tr.index01.or(tr.index00).unwrap_or(0.0);
-        // End boundary is next track's INDEX 00 / INDEX 01 if it references the SAME backing file
-        let end_secs = raw_tracks.get(i + 1).and_then(|next| {
-            if canonical_key(&next.file) == file_key {
-                next.index00.or(next.index01)
-            } else {
-                None
-            }
+        // End boundary is explicit EAC pregap boundary or next track's INDEX 00 / INDEX 01 on the SAME file
+        let end_secs = tr.explicit_end.or_else(|| {
+            raw_tracks.get(i + 1).and_then(|next| {
+                if &track_keys[i + 1] == file_key {
+                    next.index00.or(next.index01)
+                } else {
+                    None
+                }
+            })
         });
 
         let seg_dur = match end_secs {
@@ -912,10 +1012,7 @@ fn parse_cue_str(text: &str, base_dir: &Path) -> Vec<TrackMeta> {
         }
         meta.duration_secs = seg_dur;
         // Mark as CUE virtual track slice whenever the sheet splits a file or has non-zero offset
-        let same_file_count = raw_tracks
-            .iter()
-            .filter(|t| canonical_key(&t.file) == file_key)
-            .count();
+        let same_file_count = file_counts.get(file_key).copied().unwrap_or(0);
         if same_file_count > 1 || start_secs > 0.0 || end_secs.is_some() {
             meta.cue_start_secs = Some(start_secs);
             meta.cue_end_secs = end_secs;
@@ -1206,5 +1303,54 @@ FILE "FourSeasons.wav" WAVE
         assert_eq!(stats.written, 1);
         assert_eq!(stats.cue_collapsed, 1);
         assert_eq!(parse_m3u_str(&text, Path::new("D:\\Albums")).len(), 1);
+    }
+
+    #[test]
+    fn decode_text_bytes_preserves_windows_1252_latin_diacritics() {
+        // "Für Elise — Étude" in Windows-1252 (ü=0xFC, —=0x97, É=0xC9)
+        let cp1252: &[u8] = &[
+            b'F', 0xFC, b'r', b' ', b'E', b'l', b'i', b's', b'e', b' ', 0x97, b' ', 0xC9, b't',
+            b'u', b'd', b'e',
+        ];
+        assert_eq!(decode_text_bytes(cp1252), "Für Elise — Étude");
+    }
+
+    #[test]
+    fn normalize_path_lexical_handles_parent_traversal_and_drive_roots() {
+        assert_eq!(
+            normalize_path_lexical(Path::new("..\\..\\Music\\a.flac")),
+            PathBuf::from("..\\..\\Music\\a.flac")
+        );
+        assert_eq!(
+            normalize_path_lexical(Path::new("D:\\..\\..\\Music\\a.flac")),
+            PathBuf::from("D:\\Music\\a.flac")
+        );
+        assert_eq!(
+            parse_m3u_str("file://server/share/Album/01.flac\n", Path::new("C:\\")),
+            vec![PathBuf::from("\\\\server\\share\\Album\\01.flac")]
+        );
+    }
+
+    #[test]
+    fn parse_cue_handles_tab_keywords_unquoted_file_and_eac_mid_track_file() {
+        let dir = std::env::temp_dir().join(format!("linverno_cue_eac_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("01.flac");
+        let f2 = dir.join("02.flac");
+        fs::write(&f1, b"fLaC").unwrap();
+        fs::write(&f2, b"fLaC").unwrap();
+
+        let cue = "PERFORMER\t\"Vivaldi\"\nTITLE\t\"Winter\"\nFILE 01.flac WAVE\n  TRACK 01 AUDIO\n    TITLE \"First\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Second\"\n    INDEX 00 02:58:00\nFILE \"02.flac\" WAVE\n    INDEX 01 00:00:00\n";
+        let tracks = parse_cue_str(cue, &dir);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].path, f1);
+        assert_eq!(tracks[0].cue_start_secs, Some(0.0));
+        assert_eq!(tracks[0].cue_end_secs, Some(178.0));
+        assert_eq!(tracks[1].path, f2);
+        assert_eq!(tracks[1].cue_start_secs, None);
+        assert_eq!(tracks[1].cue_end_secs, None);
     }
 }

@@ -88,7 +88,7 @@ impl Lang {
 
     pub const fn drop_or_add_subtitle(self) -> &'static str {
         self.pick(
-            "L'inverno  ·  DROP AUDIO FILES OR CLICK ADD FILES",
+            "L'inverno  ·  DROP AUDIO FILES OR OPEN LIBRARY",
             "L'inverno  ·  拖入音频文件或前往曲库添加",
         )
     }
@@ -255,8 +255,10 @@ impl Lang {
     pub fn format_disc_track(self, disc: u32, track: u32) -> String {
         match (self, disc, track) {
             (Self::En, d, t) if d > 0 && t > 0 => format!("Disc {d} · Track {t:02}"),
+            (Self::En, d, 0) if d > 0 => format!("Disc {d}"),
             (Self::En, 0, t) if t > 0 => format!("Track {t:02}"),
             (Self::Zh, d, t) if d > 0 && t > 0 => format!("第 {d} 碟 · 第 {t:02} 轨"),
+            (Self::Zh, d, 0) if d > 0 => format!("第 {d} 碟"),
             (Self::Zh, 0, t) if t > 0 => format!("第 {t:02} 轨"),
             _ => "—".to_string(),
         }

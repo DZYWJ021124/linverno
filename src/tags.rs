@@ -6,6 +6,7 @@ use std::sync::Arc;
 use gpui_kit::RenderImage;
 use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::picture::PictureType;
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey};
 use serde::{Deserialize, Serialize};
@@ -91,19 +92,46 @@ impl TrackMeta {
     }
 
     pub fn fallback_title(path: &Path) -> String {
-        path.file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Unknown Track")
-            .to_string()
+        sanitize_tag_text(
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Unknown Track"),
+        )
     }
 }
 
-pub fn file_stat(path: &Path) -> (u64, u64) {
+/// Collapses embedded control characters / newlines into single spaces so single-line GPUI
+/// `shape_line` canvases (e.g. marquee title) never panic or render broken multi-line glyphs.
+pub(crate) fn sanitize_tag_text(s: &str) -> String {
+    let trimmed = s.trim();
+    if !trimmed.contains(['\r', '\n', '\t']) {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_ws = false;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+pub(crate) fn file_stat(path: &Path) -> (u64, u64) {
     crate::storage::file_sig(path).unwrap_or((0, 0))
 }
 
 fn parse_db_str(s: &str) -> Option<f32> {
-    let cleaned = s.trim().trim_end_matches("dB").trim_end_matches("db").trim();
+    let mut cleaned = s.trim();
+    if cleaned.len() >= 2 && cleaned[cleaned.len() - 2..].eq_ignore_ascii_case("db") {
+        cleaned = cleaned[..cleaned.len() - 2].trim();
+    }
     cleaned.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
@@ -113,28 +141,29 @@ fn parse_peak_str(s: &str) -> Option<f32> {
 
 /// Applies text metadata, disc/track numbers, and ReplayGain tags from a lofty `Tag` onto `meta`
 /// without overwriting already-populated fields. Shared across PCM containers and DSF ID3v2 chunks.
-fn apply_tag_to_meta(tag: &lofty::tag::Tag, meta: &mut TrackMeta, fallback_title: &str) {
-    if meta.title == fallback_title {
+fn apply_tag_to_meta(tag: &lofty::tag::Tag, meta: &mut TrackMeta, has_title: &mut bool) {
+    if !*has_title {
         if let Some(t) = tag.title() {
-            let s = t.trim();
+            let s = sanitize_tag_text(&t);
             if !s.is_empty() {
-                meta.title = s.to_string();
+                meta.title = s;
+                *has_title = true;
             }
         }
     }
     if meta.artist.is_empty() {
         if let Some(a) = tag.artist() {
-            let s = a.trim();
+            let s = sanitize_tag_text(&a);
             if !s.is_empty() {
-                meta.artist = s.to_string();
+                meta.artist = s;
             }
         }
     }
     if meta.album.is_empty() {
         if let Some(al) = tag.album() {
-            let s = al.trim();
+            let s = sanitize_tag_text(&al);
             if !s.is_empty() {
-                meta.album = s.to_string();
+                meta.album = s;
             }
         }
     }
@@ -235,20 +264,7 @@ pub fn read_track_meta(path: &Path) -> TrackMeta {
                     meta.duration_secs = dur;
                 }
 
-                // Check all tags (primary first, then fallback tags e.g. WAV LIST/INFO + ID3v2)
-                let mut tags: Vec<&lofty::tag::Tag> = Vec::new();
-                if let Some(p) = tagged.primary_tag() {
-                    tags.push(p);
-                }
-                for t in tagged.tags() {
-                    if !tags.iter().any(|existing| std::ptr::eq(*existing, t)) {
-                        tags.push(t);
-                    }
-                }
-                let fallback_title = TrackMeta::fallback_title(path);
-                for tag in tags {
-                    apply_tag_to_meta(tag, &mut meta, &fallback_title);
-                }
+                apply_tagged_file_to_meta(&tagged, &mut meta);
             }
         }
     }
@@ -259,6 +275,36 @@ pub fn read_track_meta(path: &Path) -> TrackMeta {
     }
 
     meta
+}
+
+fn apply_tagged_file_to_meta(tagged: &lofty::file::TaggedFile, meta: &mut TrackMeta) {
+    let mut tags: Vec<&lofty::tag::Tag> = Vec::new();
+    if let Some(p) = tagged.primary_tag() {
+        tags.push(p);
+    }
+    for t in tagged.tags() {
+        if !tags.iter().any(|existing| std::ptr::eq(*existing, t)) {
+            tags.push(t);
+        }
+    }
+    let mut has_title = false;
+    for tag in tags {
+        apply_tag_to_meta(tag, meta, &mut has_title);
+    }
+}
+
+fn pick_best_picture(tagged: &lofty::file::TaggedFile) -> Option<Vec<u8>> {
+    let pick_from_tag = |t: &lofty::tag::Tag| {
+        t.pictures()
+            .iter()
+            .find(|p| p.pic_type() == PictureType::CoverFront)
+            .or_else(|| t.pictures().first())
+            .map(|p| p.data().to_vec())
+    };
+    tagged
+        .primary_tag()
+        .and_then(pick_from_tag)
+        .or_else(|| tagged.tags().iter().find_map(pick_from_tag))
 }
 
 const COVER_IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp"];
@@ -347,13 +393,7 @@ pub fn read_cover_art_raw(path: &Path) -> Option<Vec<u8>> {
             .ok()
             .and_then(|p| p.guess_file_type().ok())
             .and_then(|p| p.options(ParseOptions::new().read_cover_art(true)).read().ok())
-            .and_then(|tagged| {
-                tagged
-                    .primary_tag()
-                    .and_then(|t| t.pictures().first())
-                    .or_else(|| tagged.tags().iter().find_map(|t| t.pictures().first()))
-                    .map(|pic| pic.data().to_vec())
-            })
+            .and_then(|tagged| pick_best_picture(&tagged))
     };
 
     if let Some(bytes) = embedded {
@@ -367,6 +407,20 @@ pub fn read_cover_art_raw(path: &Path) -> Option<Vec<u8>> {
     if bytes.is_empty() { None } else { Some(bytes) }
 }
 
+/// Decodes cover art preferring embedded art, falling back to sibling folder cover if embedded
+/// bytes are corrupt or undecodable.
+fn load_cover_image_with_fallback(path: &Path) -> Option<(image::DynamicImage, Vec<u8>)> {
+    if let Some(raw_bytes) = read_cover_art_raw(path) {
+        if let Ok(img) = image::load_from_memory(&raw_bytes) {
+            return Some((img, raw_bytes));
+        }
+    }
+    let ext_cover = find_folder_cover_path(path)?;
+    let raw_bytes = std::fs::read(ext_cover).ok()?;
+    let img = image::load_from_memory(&raw_bytes).ok()?;
+    Some((img, raw_bytes))
+}
+
 fn dyn_image_to_render_image(img: image::DynamicImage) -> Arc<RenderImage> {
     let mut bgra = img.to_rgba8();
     for pixel in bgra.chunks_exact_mut(4) {
@@ -378,9 +432,8 @@ fn dyn_image_to_render_image(img: image::DynamicImage) -> Arc<RenderImage> {
 /// Extracts album cover art (embedded or sibling folder fallback) for the currently playing track:
 /// - Downscaled 256×256 BGRA `RenderImage` for GPUI (~256 KB RAM, renders immediately on frame 1)
 /// - Compact PNG-encoded thumbnail bytes for Windows SMTC media flyout (reuses the same decode!)
-pub fn read_cover_art(path: &Path) -> Option<(Arc<RenderImage>, Vec<u8>)> {
-    let raw_bytes = read_cover_art_raw(path)?;
-    let dyn_img = image::load_from_memory(&raw_bytes).ok()?;
+pub fn read_cover_art(path: &Path) -> Option<(Arc<RenderImage>, Arc<[u8]>)> {
+    let (dyn_img, raw_bytes) = load_cover_image_with_fallback(path)?;
     let thumb = if dyn_img.width() > 256 || dyn_img.height() > 256 {
         dyn_img.resize_to_fill(256, 256, image::imageops::FilterType::Triangle)
     } else {
@@ -392,21 +445,18 @@ pub fn read_cover_art(path: &Path) -> Option<(Arc<RenderImage>, Vec<u8>)> {
     let _ = thumb.write_to(&mut Cursor::new(&mut smtc_bytes), image::ImageFormat::Png);
 
     let render_img = dyn_image_to_render_image(thumb);
-    Some((
-        render_img,
-        if smtc_bytes.is_empty() {
-            raw_bytes
-        } else {
-            smtc_bytes
-        },
-    ))
+    let smtc_arc: Arc<[u8]> = if smtc_bytes.is_empty() {
+        Arc::from(raw_bytes)
+    } else {
+        Arc::from(smtc_bytes)
+    };
+    Some((render_img, smtc_arc))
 }
 
 /// On-demand high-resolution album artwork decode (up to 1024 px longest edge, aspect preserved)
 /// for the interactive cover lightbox modal. Never kept in memory when the lightbox is closed.
 pub fn read_cover_art_hires(path: &Path) -> Option<(Arc<RenderImage>, u32, u32)> {
-    let raw_bytes = read_cover_art_raw(path)?;
-    let dyn_img = image::load_from_memory(&raw_bytes).ok()?;
+    let (dyn_img, _) = load_cover_image_with_fallback(path)?;
     let (orig_w, orig_h) = (dyn_img.width(), dyn_img.height());
     let fitted = if orig_w > 1024 || orig_h > 1024 {
         dyn_img.resize(1024, 1024, image::imageops::FilterType::Lanczos3)
@@ -417,7 +467,7 @@ pub fn read_cover_art_hires(path: &Path) -> Option<(Arc<RenderImage>, u32, u32)>
 }
 
 /// Probes DSF or DFF container header for (dsd_rate, channels, duration_secs).
-pub fn probe_dsd_header(path: &Path, is_dsf: bool) -> Option<(u32, u32, f32)> {
+pub(crate) fn probe_dsd_header(path: &Path, is_dsf: bool) -> Option<(u32, u32, f32)> {
     let mut f = File::open(path).ok()?;
     if is_dsf {
         let mut hdr = [0u8; 80];
@@ -445,7 +495,12 @@ pub fn probe_dsd_header(path: &Path, is_dsf: bool) -> Option<(u32, u32, f32)> {
         let mut channels = 2_u32;
         let mut dsd_bytes = 0_u64;
         let file_len = f.metadata().ok()?.len();
-        while f.stream_position().ok()? + 12 <= file_len {
+        while f
+            .stream_position()
+            .ok()
+            .and_then(|p| p.checked_add(12))
+            .is_some_and(|p| p <= file_len)
+        {
             let mut ch = [0u8; 12];
             if f.read_exact(&mut ch).is_err() {
                 break;
@@ -453,11 +508,19 @@ pub fn probe_dsd_header(path: &Path, is_dsf: bool) -> Option<(u32, u32, f32)> {
             let id = &ch[0..4];
             let sz = u64::from_be_bytes(ch[4..12].try_into().ok()?);
             let pos = f.stream_position().ok()?;
+            let next_top = pos.checked_add(sz).and_then(|p| p.checked_add(sz & 1));
             if id == b"PROP" && sz >= 4 {
                 let mut ptype = [0u8; 4];
-                let _ = f.read_exact(&mut ptype);
-                let end = pos + sz;
-                while f.stream_position().ok()? + 12 <= end {
+                if f.read_exact(&mut ptype).is_err() {
+                    break;
+                }
+                let end = pos.saturating_add(sz).min(file_len);
+                while f
+                    .stream_position()
+                    .ok()
+                    .and_then(|p| p.checked_add(12))
+                    .is_some_and(|p| p <= end)
+                {
                     let mut sub = [0u8; 12];
                     if f.read_exact(&mut sub).is_err() {
                         break;
@@ -476,14 +539,32 @@ pub fn probe_dsd_header(path: &Path, is_dsf: bool) -> Option<(u32, u32, f32)> {
                             channels = u16::from_be_bytes(b) as u32;
                         }
                     }
-                    let _ = f.seek(SeekFrom::Start(spos + ssz + (ssz & 1)));
+                    let Some(next_sub) = spos
+                        .checked_add(ssz)
+                        .and_then(|p| p.checked_add(ssz & 1))
+                    else {
+                        break;
+                    };
+                    if next_sub <= spos || next_sub > end || f.seek(SeekFrom::Start(next_sub)).is_err() {
+                        break;
+                    }
                 }
-                let _ = f.seek(SeekFrom::Start(end + (sz & 1)));
+                let Some(nt) = next_top else {
+                    break;
+                };
+                if nt <= pos || nt > file_len || f.seek(SeekFrom::Start(nt)).is_err() {
+                    break;
+                }
             } else if id == b"DSD " {
-                dsd_bytes = sz;
+                dsd_bytes = sz.min(file_len.saturating_sub(pos));
                 break;
             } else {
-                let _ = f.seek(SeekFrom::Start(pos + sz + (sz & 1)));
+                let Some(nt) = next_top else {
+                    break;
+                };
+                if nt <= pos || nt > file_len || f.seek(SeekFrom::Start(nt)).is_err() {
+                    break;
+                }
             }
         }
         let samples_per_ch = if channels > 0 {
@@ -500,21 +581,40 @@ pub fn probe_dsd_header(path: &Path, is_dsf: bool) -> Option<(u32, u32, f32)> {
     }
 }
 
+const MAX_DSF_ID3_BYTES: u64 = 64 * 1024 * 1024;
+
 fn read_dsf_id3_tagged(path: &Path, read_cover_art: bool) -> Option<lofty::file::TaggedFile> {
     let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
     let mut hdr = [0u8; 28];
     f.read_exact(&mut hdr).ok()?;
     if &hdr[0..4] != b"DSD " {
         return None;
     }
     let meta_ptr = u64::from_le_bytes(hdr[20..28].try_into().ok()?);
-    if meta_ptr == 0 {
+    if meta_ptr == 0 || meta_ptr.saturating_add(10) > file_len {
         return None;
     }
     f.seek(SeekFrom::Start(meta_ptr)).ok()?;
-    let mut id3_bytes = Vec::new();
-    f.read_to_end(&mut id3_bytes).ok()?;
-    if id3_bytes.len() < 10 || &id3_bytes[0..3] != b"ID3" {
+    let mut id3_hdr = [0u8; 10];
+    f.read_exact(&mut id3_hdr).ok()?;
+    if &id3_hdr[0..3] != b"ID3" {
+        return None;
+    }
+    // ID3v2 synchsafe size (+ 10-byte header + optional 10-byte footer), bounded safely
+    let tag_body_sz = (((id3_hdr[6] & 0x7F) as u64) << 21)
+        | (((id3_hdr[7] & 0x7F) as u64) << 14)
+        | (((id3_hdr[8] & 0x7F) as u64) << 7)
+        | ((id3_hdr[9] & 0x7F) as u64);
+    let avail = file_len.saturating_sub(meta_ptr);
+    let read_len = tag_body_sz
+        .saturating_add(20)
+        .min(avail)
+        .min(MAX_DSF_ID3_BYTES);
+    f.seek(SeekFrom::Start(meta_ptr)).ok()?;
+    let mut id3_bytes = Vec::with_capacity(read_len.min(256 * 1024) as usize);
+    f.take(read_len).read_to_end(&mut id3_bytes).ok()?;
+    if id3_bytes.len() < 10 {
         return None;
     }
     Probe::with_file_type(Cursor::new(id3_bytes), lofty::file::FileType::Mpeg)
@@ -531,22 +631,12 @@ fn read_dsf_id3_meta(path: &Path, meta: &mut TrackMeta) {
     let Some(tagged) = read_dsf_id3_tagged(path, false) else {
         return;
     };
-    let fallback_title = TrackMeta::fallback_title(path);
-    if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-        apply_tag_to_meta(tag, meta, &fallback_title);
-    }
-    for tag in tagged.tags() {
-        apply_tag_to_meta(tag, meta, &fallback_title);
-    }
+    apply_tagged_file_to_meta(&tagged, meta);
 }
 
 fn extract_dsf_cover_bytes(path: &Path) -> Option<Vec<u8>> {
     let tagged = read_dsf_id3_tagged(path, true)?;
-    tagged
-        .primary_tag()
-        .and_then(|t| t.pictures().first())
-        .or_else(|| tagged.tags().iter().find_map(|t| t.pictures().first()))
-        .map(|p| p.data().to_vec())
+    pick_best_picture(&tagged)
 }
 
 #[cfg(test)]
@@ -586,5 +676,14 @@ mod tests {
         assert_eq!(find_folder_cover_path(&audio).as_deref(), Some(stem_png.as_path()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_db_str_is_case_insensitive_and_sanitize_strips_newlines() {
+        assert_eq!(parse_db_str("-6.25 DB"), Some(-6.25));
+        assert_eq!(parse_db_str("+1.5 db"), Some(1.5));
+        assert_eq!(parse_db_str("  -12.0  "), Some(-12.0));
+        assert_eq!(parse_db_str("NaN dB"), None);
+        assert_eq!(sanitize_tag_text("  Winter\r\n  Op.8\tNo.4  "), "Winter Op.8 No.4");
     }
 }

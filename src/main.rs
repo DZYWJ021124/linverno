@@ -29,7 +29,38 @@ pub(crate) use app::{CoverLightbox, LinvernoApp, Page, PlayOrder};
 use crate::fonts::register_bundled_fonts;
 use crate::storage::{AppSettings, load_settings};
 use crate::theme::apply_gpui_theme;
-use crate::win_integration::{is_window_rect_visible, try_acquire_single_instance};
+use crate::win_integration::try_acquire_single_instance;
+
+fn resolve_cli_path(raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    std::path::absolute(&p).unwrap_or(p)
+}
+
+fn saved_rect_visible_on_displays(x: f32, y: f32, w: f32, h: f32, cx: &App) -> bool {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w < 400.0 || h < 300.0
+    {
+        return false;
+    }
+    let probes = [
+        (x + 40.0, y + 20.0),
+        (x + w - 40.0, y + 20.0),
+        (x + w * 0.5, y + h * 0.5),
+    ];
+    let displays = cx.displays();
+    if displays.is_empty() {
+        return true;
+    }
+    displays.iter().any(|d| {
+        let b = d.bounds();
+        let bx: f32 = b.origin.x.into();
+        let by: f32 = b.origin.y.into();
+        let bw: f32 = b.size.width.into();
+        let bh: f32 = b.size.height.into();
+        probes
+            .iter()
+            .any(|&(px_x, px_y)| px_x >= bx && px_x <= bx + bw && px_y >= by && px_y <= by + bh)
+    })
+}
 
 fn main() {
     let mut cli_add: Vec<PathBuf> = Vec::new();
@@ -55,7 +86,7 @@ fn main() {
         } else if arg == "--multi" {
             allow_multi = true;
         } else if let Some(p) = arg.strip_prefix("--add=") {
-            cli_add.push(PathBuf::from(p));
+            cli_add.push(resolve_cli_path(p));
         } else if let Some(v) = arg.strip_prefix("--fps=") {
             if v.eq_ignore_ascii_case("max") {
                 cli_fps = Some(0);
@@ -64,7 +95,9 @@ fn main() {
             }
         } else if let Some(v) = arg.strip_prefix("--vol=") {
             if let Ok(n) = v.parse::<f32>() {
-                cli_vol = Some(n);
+                if n.is_finite() {
+                    cli_vol = Some(n);
+                }
             }
         } else if let Some(v) = arg.strip_prefix("--lang=") {
             cli_lang = Some(v.to_string());
@@ -73,7 +106,7 @@ fn main() {
                 auto_exit_secs = Some(s);
             }
         } else if !arg.starts_with('-') {
-            let p = PathBuf::from(&arg);
+            let p = resolve_cli_path(&arg);
             if p.exists() {
                 cli_add.push(p);
                 cli_play = true;
@@ -108,28 +141,22 @@ fn main() {
         init_settings.fps_cap = f;
     }
     if let Some(v) = cli_vol {
-        init_settings.volume_pct = v.clamp(0.0, 100.0);
+        if v.is_finite() {
+            init_settings.volume_pct = v.clamp(0.0, 100.0);
+        }
     }
     if let Some(l) = cli_lang {
         init_settings.language = l;
     }
     let init_dark = init_settings.dark;
-
-    let saved_bounds = if !no_save {
+    let saved_rect = if !no_save {
         match (
             init_settings.win_x,
             init_settings.win_y,
             init_settings.win_w,
             init_settings.win_h,
         ) {
-            (Some(x), Some(y), Some(w), Some(h)) if is_window_rect_visible(x, y, w, h) => {
-                let rect = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
-                if init_settings.win_maximized {
-                    Some(WindowBounds::Maximized(rect))
-                } else {
-                    Some(WindowBounds::Windowed(rect))
-                }
-            }
+            (Some(x), Some(y), Some(w), Some(h)) => Some((x, y, w, h, init_settings.win_maximized)),
             _ => None,
         }
     } else {
@@ -145,6 +172,19 @@ fn main() {
             register_bundled_fonts(cx);
             gpui_kit::init(cx);
             apply_gpui_theme(init_dark, None, cx);
+
+            let saved_bounds = saved_rect.and_then(|(x, y, w, h, maximized)| {
+                if saved_rect_visible_on_displays(x, y, w, h, cx) {
+                    let rect = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+                    Some(if maximized {
+                        WindowBounds::Maximized(rect)
+                    } else {
+                        WindowBounds::Windowed(rect)
+                    })
+                } else {
+                    None
+                }
+            });
 
             let mut options = TitleBar::window_options();
             options.window_bounds = Some(saved_bounds.unwrap_or_else(|| {

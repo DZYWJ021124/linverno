@@ -48,17 +48,23 @@ impl LinvernoApp {
         let shift = mods.shift;
         let alt = mods.alt;
 
-        // Global Esc: close Cover Lightbox or Track Info modal first
-        if key == "escape" && !ctrl && !alt {
-            if self.cover_lightbox.is_some() {
-                self.close_cover_lightbox(cx);
-                return;
+        // Modal overlays (Cover Lightbox / Track Info) capture keyboard input so background
+        // shortcuts (like Delete / Enter / Ctrl+F / Space) never fire behind the modal backdrop.
+        if self.cover_lightbox.is_some() || self.track_info_seq.is_some() {
+            if !ctrl && !alt {
+                if key == "escape" {
+                    if self.cover_lightbox.is_some() {
+                        self.close_cover_lightbox(cx);
+                    } else {
+                        self.track_info_seq = None;
+                        cx.notify();
+                    }
+                } else if key == "i" && self.track_info_seq.is_some() {
+                    self.track_info_seq = None;
+                    cx.notify();
+                }
             }
-            if self.track_info_seq.is_some() {
-                self.track_info_seq = None;
-                cx.notify();
-                return;
-            }
+            return;
         }
 
         // Global Ctrl shortcuts (work on both Analyzer and Library pages)
@@ -122,7 +128,10 @@ impl LinvernoApp {
                 for &s in &visible {
                     self.selected_seqs.insert(s);
                 }
-                if self.selected_seq.is_none() {
+                if self
+                    .selected_seq
+                    .is_none_or(|s| !self.selected_seqs.contains(&s))
+                {
                     self.selected_seq = visible.first().copied();
                 }
                 self.selection_anchor = visible.first().copied();
@@ -244,6 +253,9 @@ impl LinvernoApp {
                 self.set_analyzer_view(next, window, cx);
             }
             "f" => {
+                if self.analyzer_view != crate::stereo::AnalyzerViewMode::Split {
+                    self.set_analyzer_view(crate::stereo::AnalyzerViewMode::Split, window, cx);
+                }
                 let next = self.split_style.toggle();
                 self.set_split_style(next, window, cx);
             }

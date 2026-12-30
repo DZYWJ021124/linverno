@@ -8,7 +8,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -17,14 +17,14 @@ use gpui_kit::*;
 
 use crate::audio::{AudioEngine, AudioSnapshot, DsdMode};
 use crate::i18n::Lang;
-use crate::library::{SortMode, TrackEntry, collect_track_metas, track_key};
+use crate::library::{SortMode, TrackEntry, canonical_key, collect_track_metas, track_key};
 use crate::loudness_view::LoudnessState;
 use crate::shuffle::ShuffleRng;
 use crate::spectrogram::{SpectrogramState, SpectrogramTexCache};
 use crate::spectrum::{SpectrumState, SplitSpectrumStyle};
 use crate::stereo::{AnalyzerViewMode, StereoState};
 use crate::storage::{
-    AppSettings, flush_library_saves, load_library, save_library_async, save_settings,
+    AppSettings, flush_library_saves, flush_settings_saves, load_library, save_library_async,
     save_settings_async,
 };
 use crate::tags::TrackMeta;
@@ -235,7 +235,7 @@ pub(crate) struct LinvernoApp {
     pub(crate) selected_seqs: HashSet<usize>,
     pub(crate) selection_anchor: Option<usize>,
     pub(crate) cover_image: Option<Arc<RenderImage>>,
-    cover_png: Option<Vec<u8>>,
+    cover_png: Option<Arc<[u8]>>,
     cover_gen: u64,
     pub(crate) cover_lightbox: Option<CoverLightbox>,
     cover_lightbox_gen: u64,
@@ -244,6 +244,9 @@ pub(crate) struct LinvernoApp {
     pub(crate) clear_confirm_until: Option<Instant>,
     pub(crate) track_info_seq: Option<usize>,
     pub(crate) settings_submenu: Option<usize>,
+    pub(crate) library_gen: u64,
+    pub(crate) is_stopped: bool,
+    settings_save_gen: u64,
 
     // Interactive waveform hover/scrub + spectrum/stereo/lufs hover probe + overflowing long-title marquee
     pub(crate) wave_hover_ratio: Option<f32>,
@@ -257,6 +260,8 @@ pub(crate) struct LinvernoApp {
 
     // Spectrum, 2D Spectrogram, Polar Stereo Field, Live LUFS & on-demand RAF loop
     pub(crate) spectrum: SpectrumState,
+    pub(super) spec_snapshot_cache: Arc<SpectrumState>,
+    pub(super) spec_snapshot_dirty: bool,
     pub(crate) spectrogram: Rc<RefCell<SpectrogramState>>,
     pub(crate) spectrogram_tex: Rc<RefCell<SpectrogramTexCache>>,
     pub(crate) stereo: StereoState,
@@ -275,6 +280,7 @@ pub(crate) struct LinvernoApp {
     shuffle_deck: Vec<usize>,
     shuffle_pos: usize,
     synthetic_size_pending: u8,
+    last_win_size: Option<(f32, f32)>,
     was_hidden: bool,
 
     // Windows OS integration (SMTC media keys/timeline + Taskbar progress + Single-Instance IPC)
@@ -283,7 +289,6 @@ pub(crate) struct LinvernoApp {
     last_smtc_timeline: Instant,
     last_taskbar_push: Instant,
     ipc_guard: Option<SingleInstanceGuard>,
-    device_lost_poll: Option<Arc<AtomicBool>>,
     pub(super) bg_epoch: Instant,
     pub(super) last_raf_ms: Arc<AtomicU64>,
     _subscriptions: Vec<Subscription>,
@@ -314,6 +319,12 @@ impl LinvernoApp {
             no_save,
         );
         engine.set_stereo_active(analyzer_view.shows_stereo());
+        engine.set_hires_active(
+            analyzer_view == AnalyzerViewMode::Spectrum
+                || (analyzer_view == AnalyzerViewMode::Split
+                    && split_style == SplitSpectrumStyle::Fft),
+        );
+        engine.set_lufs_active(analyzer_view == AnalyzerViewMode::Loudness);
         engine.set_refresh_rate_hz(settings.fps_cap);
 
         let vol_slider = cx.new(|_| {
@@ -334,7 +345,7 @@ impl LinvernoApp {
                     this.muted_prev_vol = None;
                 }
                 this.engine.set_volume_pct(this.volume_pct);
-                this.persist_settings();
+                this.persist_settings_debounced(cx);
                 cx.notify();
             }
         });
@@ -343,25 +354,37 @@ impl LinvernoApp {
             if matches!(event, InputEvent::Change) {
                 this.search_query = state.read(cx).value().to_string();
                 this.mark_library_dirty();
+                this.prune_selection_to_visible();
                 cx.notify();
             }
         });
 
         let sub_bounds = cx.observe_window_bounds(window, |this, win, _cx| {
+            let prev_size = this.last_win_size;
             this.record_window_bounds(win);
+            let cur_size = match win.window_bounds() {
+                WindowBounds::Windowed(b)
+                | WindowBounds::Maximized(b)
+                | WindowBounds::Fullscreen(b) => Some((f32::from(b.size.width), f32::from(b.size.height))),
+            };
+            this.last_win_size = cur_size;
+            let size_changed = prev_size != cur_size;
             if this.synthetic_size_pending > 0 {
                 this.synthetic_size_pending -= 1;
                 return;
             }
-            let posted = post_swapchain_sync(this.dark, false);
-            this.synthetic_size_pending = this.synthetic_size_pending.saturating_add(posted);
+            if size_changed {
+                let posted = post_swapchain_sync(this.dark, false);
+                this.synthetic_size_pending = this.synthetic_size_pending.saturating_add(posted);
+            }
         });
 
         let sub_visibility = cx.observe_window_visibility(window, |this, vis, win, cx| match vis {
             WindowVisibility::Hidden => {
                 this.was_hidden = true;
                 this.engine.set_fft_active(false);
-                this.engine.set_stereo_active(false);
+                this.sync_stereo_active();
+                this.spectrogram_tex.borrow_mut().evict(win);
             }
             WindowVisibility::Visible => {
                 let was_hidden = this.was_hidden;
@@ -370,7 +393,7 @@ impl LinvernoApp {
                 this.sync_stereo_active();
                 if was_hidden {
                     this.spectrum.settled = false;
-                    if this.analyzer_view.shows_stereo() {
+                    if this.page == Page::Analyzer && this.analyzer_view.shows_stereo() {
                         this.stereo.settled = false;
                     }
                     this.schedule_swapchain_resync(40, true, win, cx);
@@ -398,15 +421,16 @@ impl LinvernoApp {
                     this.engine.set_fft_active(true);
                     this.sync_stereo_active();
                     this.spectrum.settled = false;
-                    if this.analyzer_view.shows_stereo() {
+                    if this.page == Page::Analyzer && this.analyzer_view.shows_stereo() {
                         this.stereo.settled = false;
                     }
                     this.ensure_raf(win, cx);
+                    let posted = post_swapchain_sync(this.dark, false);
+                    this.synthetic_size_pending =
+                        this.synthetic_size_pending.saturating_add(posted);
                 } else {
                     this.sync_stereo_active();
                 }
-                let posted = post_swapchain_sync(this.dark, false);
-                this.synthetic_size_pending = this.synthetic_size_pending.saturating_add(posted);
             }
         });
 
@@ -426,8 +450,11 @@ impl LinvernoApp {
 
         // Import any CLI --add / positional paths (supports audio files, folders, .m3u8, .cue)
         let mut first_cli_seq = None;
+        let mut cli_added_any = false;
+        let first_cli_key = cli_add.first().map(|p| canonical_key(p));
         if !cli_add.is_empty() {
             let (added, _) = collect_track_metas(&cli_add, &mut seen);
+            cli_added_any = !added.is_empty();
             for meta in added {
                 let seq = next_seq;
                 if first_cli_seq.is_none() {
@@ -435,6 +462,14 @@ impl LinvernoApp {
                 }
                 tracks.push(TrackEntry::new(seq, meta));
                 next_seq += 1;
+            }
+            if first_cli_seq.is_none() {
+                if let Some(ref key) = first_cli_key {
+                    first_cli_seq = tracks
+                        .iter()
+                        .find(|t| &t.path_key == key)
+                        .map(|t| t.seq);
+                }
             }
         }
 
@@ -445,6 +480,7 @@ impl LinvernoApp {
         let initial_view_pos = analyzer_view.slide_pos();
         let initial_style_pos = split_style.slide_pos();
         let spectrum_state = SpectrumState::new(settings.db_floor);
+        let spec_snapshot_cache = Arc::new(spectrum_state.clone());
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             engine,
@@ -500,6 +536,9 @@ impl LinvernoApp {
             clear_confirm_until: None,
             track_info_seq: None,
             settings_submenu: None,
+            library_gen: 0,
+            is_stopped: true,
+            settings_save_gen: 0,
             wave_hover_ratio: None,
             wave_scrubbing: false,
             spec_hover_pos: None,
@@ -509,6 +548,8 @@ impl LinvernoApp {
             title_hovered: false,
             title_overflow: Rc::new(Cell::new(false)),
             spectrum: spectrum_state,
+            spec_snapshot_cache,
+            spec_snapshot_dirty: false,
             spectrogram: Rc::new(RefCell::new(SpectrogramState::new())),
             spectrogram_tex: Rc::new(RefCell::new(SpectrogramTexCache::default())),
             stereo: StereoState::new(settings.db_floor),
@@ -527,13 +568,13 @@ impl LinvernoApp {
             shuffle_deck: Vec::new(),
             shuffle_pos: 0,
             synthetic_size_pending: 0,
+            last_win_size: None,
             was_hidden: false,
             smtc: SmtcBridge::new(),
             taskbar: TaskbarProgress::new(),
             last_smtc_timeline: now,
             last_taskbar_push: now,
             ipc_guard,
-            device_lost_poll: None,
             bg_epoch: now,
             last_raf_ms: Arc::new(AtomicU64::new(0)),
             _subscriptions: vec![
@@ -561,19 +602,24 @@ impl LinvernoApp {
             true
         });
 
+        if cli_added_any {
+            app.persist_library();
+        }
+
         // Start playback from CLI or restore last active track & position (paused)
         if cli_play && !app.tracks.is_empty() {
             let start_seq = first_cli_seq.unwrap_or(app.tracks[0].seq);
             app.play_seq_at(start_seq, true, 0.0, window, cx);
         } else if !no_save {
             if let Some(ref key) = restore_key {
-                if let Some(seq) = app
-                    .tracks
-                    .iter()
-                    .find(|t| &t.path_key == key)
-                    .map(|t| t.seq)
-                {
-                    app.play_seq_at(seq, false, restore_pos as f64, window, cx);
+                if let Some(tr) = app.tracks.iter().find(|t| &t.path_key == key) {
+                    let seq = tr.seq;
+                    let clamped_pos = if tr.meta.duration_secs > 0.0 {
+                        (restore_pos as f64).min((tr.meta.duration_secs as f64 - 0.5).max(0.0))
+                    } else {
+                        restore_pos as f64
+                    };
+                    app.play_seq_at(seq, false, clamped_pos, window, cx);
                 }
             }
         }
@@ -616,9 +662,6 @@ impl LinvernoApp {
     fn start_os_event_pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let smtc_wake = self.smtc.wake_flag.clone();
         let ipc_wake = self.ipc_guard.as_ref().map(|g| g.wake_flag.clone());
-        let device_lost_flag = Arc::new(AtomicBool::new(false));
-        let lost_bg = device_lost_flag.clone();
-        self.device_lost_poll = Some(device_lost_flag);
         let engine_playing = self.engine.playing_flag();
         let engine_event_gen = self.engine.event_gen();
         let last_raf_ms_bg = self.last_raf_ms.clone();
@@ -645,7 +688,6 @@ impl LinvernoApp {
                     .as_ref()
                     .map(|f| f.swap(false, Ordering::AcqRel))
                     .unwrap_or(false);
-                let watch_lost = lost_bg.load(Ordering::Relaxed);
                 let cur_ev = engine_event_gen.load(Ordering::Acquire);
                 let has_engine_ev = cur_ev != seen_ev_gen;
                 if has_engine_ev {
@@ -660,7 +702,7 @@ impl LinvernoApp {
                     && now_ms.saturating_sub(last_raf_ms_bg.load(Ordering::Relaxed)) >= 220;
 
                 // Strictly ZERO UI-thread wakeups while idle (0.00% CPU!)
-                if !has_smtc && !has_ipc && !watch_lost && !has_engine_ev && !raf_stalled {
+                if !has_smtc && !has_ipc && !has_engine_ev && !raf_stalled {
                     continue;
                 }
                 let alive = weak.update_in(cx, |this, win, cx| {
@@ -732,7 +774,7 @@ impl LinvernoApp {
 
     pub(super) fn sync_smtc(&mut self) {
         self.smtc
-            .update_status(self.snap.is_loaded, self.snap.is_playing);
+            .update_status(self.snap.is_loaded, self.snap.is_playing, self.is_stopped);
         if let Some(cur) = self.current_track() {
             let title = cur.meta.title.clone();
             let artist = cur.meta.artist.clone();
@@ -753,7 +795,7 @@ impl LinvernoApp {
         }
         self.last_smtc_timeline = Instant::now();
         let dur = self.effective_duration_secs();
-        if self.snap.is_loaded && dur > 0.1 {
+        if self.snap.is_loaded && !self.is_stopped && dur > 0.1 {
             self.smtc.update_timeline(self.snap.position_secs, dur);
         } else {
             self.smtc.update_timeline(0.0, 0.0);
@@ -766,8 +808,13 @@ impl LinvernoApp {
         }
         self.last_taskbar_push = Instant::now();
         let dur = self.effective_duration_secs();
-        self.taskbar
-            .update(self.snap.is_loaded, self.snap.is_playing, self.snap.position_secs, dur);
+        self.taskbar.update(
+            self.snap.is_loaded,
+            self.snap.is_playing,
+            self.is_stopped,
+            self.snap.position_secs,
+            dur,
+        );
     }
 
     fn schedule_swapchain_resync(
@@ -792,12 +839,20 @@ impl LinvernoApp {
         .detach();
     }
 
+    /// Synchronizes all active DSP/telemetry flags (`stereo`, `hires`, `lufs`) with the currently
+    /// visible page, analyzer mode, and split spectrum style so off-screen analyses cost 0 CPU/allocs.
     pub(crate) fn sync_stereo_active(&self) {
-        self.engine.set_stereo_active(
-            !self.was_hidden
-                && self.page == Page::Analyzer
-                && self.analyzer_view.shows_stereo(),
+        let on_analyzer = !self.was_hidden && self.page == Page::Analyzer;
+        self.engine
+            .set_stereo_active(on_analyzer && self.analyzer_view.shows_stereo());
+        self.engine.set_hires_active(
+            on_analyzer
+                && (self.analyzer_view == AnalyzerViewMode::Spectrum
+                    || (self.analyzer_view == AnalyzerViewMode::Split
+                        && self.split_style == SplitSpectrumStyle::Fft)),
         );
+        self.engine
+            .set_lufs_active(on_analyzer && self.analyzer_view == AnalyzerViewMode::Loudness);
     }
 
     pub(crate) fn set_analyzer_view(
@@ -811,6 +866,9 @@ impl LinvernoApp {
         }
         if self.analyzer_view == AnalyzerViewMode::Spectrum && mode != AnalyzerViewMode::Spectrum {
             self.spectrogram_tex.borrow_mut().evict(window);
+        }
+        if self.analyzer_view.shows_stereo() && !mode.shows_stereo() {
+            self.stereo = StereoState::new(self.stereo.db_floor);
         }
         self.analyzer_view = mode;
         self.view_anim.animate_to(mode.slide_pos());
@@ -837,6 +895,7 @@ impl LinvernoApp {
         }
         self.split_style = style;
         self.split_style_anim.animate_to(style.slide_pos());
+        self.sync_stereo_active();
         self.persist_settings();
         self.ensure_raf(window, cx);
         cx.notify();
@@ -891,11 +950,34 @@ impl LinvernoApp {
         save_settings_async(self.build_settings_snapshot());
     }
 
+    /// Coalesces rapid continuous slider/scroll volume updates into a single disk write after 250 ms.
+    pub(crate) fn persist_settings_debounced(&mut self, cx: &mut Context<Self>) {
+        if self.no_save {
+            return;
+        }
+        self.settings_save_gen = self.settings_save_gen.wrapping_add(1);
+        let save_gen = self.settings_save_gen;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = weak.update(cx, |this, _| {
+                if this.settings_save_gen == save_gen {
+                    this.persist_settings();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn persist_settings_sync(&self) {
         if self.no_save {
             return;
         }
-        save_settings(&self.build_settings_snapshot());
+        // Route through the same serialized background writer + flush so window-close never
+        // races an in-flight `linverno-settings-io` write on `settings.json`.
+        save_settings_async(self.build_settings_snapshot());
+        flush_settings_saves();
     }
 
     pub(crate) fn persist_library(&self) {

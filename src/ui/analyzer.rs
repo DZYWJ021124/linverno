@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -63,14 +63,20 @@ fn format_fallback_note(note: &str, lang: Lang) -> String {
 
 /// Formats the `Source` line in `SIGNAL PATH DIAGNOSTICS` without duplicating sample rate
 /// when the track's `spec` label already includes it (e.g. `FLAC · 176.4 kHz · 24-bit · 2 ch`).
-fn format_signal_path_source(sp_src_codec: &str, info: Option<&SignalPathInfo>) -> String {
+fn format_signal_path_source(
+    sp_src_codec: &str,
+    info: Option<&SignalPathInfo>,
+    lang: Lang,
+) -> String {
     let Some(info) = info else {
         return sp_src_codec.to_string();
     };
     let ch_lbl = match info.source_channels {
-        1 => "Mono".to_string(),
-        2 => "2 ch".to_string(),
-        n => format!("{n} ch"),
+        1 => lang.pick("Mono", "单声道").to_string(),
+        n => match lang {
+            Lang::En => format!("{n} ch"),
+            Lang::Zh => format!("{n} 声道"),
+        },
     };
     if info.source_is_dsd {
         let tier = info.source_dsd_tier.as_deref().unwrap_or("DSD");
@@ -90,38 +96,84 @@ fn format_signal_path_source(sp_src_codec: &str, info: Option<&SignalPathInfo>) 
     }
 }
 
+struct MarqueeShapeCache {
+    title: String,
+    color_bits: [u32; 4],
+    scale_bits: u32,
+    shaped: Rc<ShapedLine>,
+}
+
+thread_local! {
+    static MARQUEE_SHAPE_CACHE: RefCell<Option<MarqueeShapeCache>> = const { RefCell::new(None) };
+}
+
 /// Renders the track title with full `Pa1 Serif SC` 21px ExtraBold clarity and automatic
 /// smooth marquee scrolling ONLY when the title overflows its container width.
 fn render_title_marquee(
     title: String,
     pal: Palette,
     marquee_secs: f32,
+    should_animate: bool,
     overflow_flag: Rc<Cell<bool>>,
 ) -> impl IntoElement {
+    let clean_title = if title.contains(['\r', '\n']) {
+        title.replace(['\r', '\n'], " ")
+    } else {
+        title
+    };
     canvas(
         move |bounds, _window, _cx| bounds,
         move |bounds, _, window, cx| {
             let avail_w: f32 = bounds.size.width.into();
             let h: f32 = bounds.size.height.into();
             if avail_w <= 4.0 || h <= 4.0 {
+                overflow_flag.set(false);
                 return;
             }
-            let mut font = window.text_style().font();
-            font.family = FONT_TITLE.into();
-            font.weight = FontWeight::EXTRA_BOLD;
-            font.fallbacks = Some(title_font_fallbacks());
+            let color_bits = [
+                pal.text.h.to_bits(),
+                pal.text.s.to_bits(),
+                pal.text.l.to_bits(),
+                pal.text.a.to_bits(),
+            ];
+            let scale_bits = window.scale_factor().to_bits();
+            let shaped = MARQUEE_SHAPE_CACHE.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if let Some(ref c) = *guard {
+                    if c.title == clean_title
+                        && c.color_bits == color_bits
+                        && c.scale_bits == scale_bits
+                    {
+                        return c.shaped.clone();
+                    }
+                }
+                let mut font = window.text_style().font();
+                font.family = FONT_TITLE.into();
+                font.weight = FontWeight::EXTRA_BOLD;
+                font.fallbacks = Some(title_font_fallbacks());
 
-            let run = TextRun {
-                len: title.len(),
-                font,
-                color: pal.text,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let shaped = window
-                .text_system()
-                .shape_line(title.clone().into(), px(21.0), &[run], None);
+                let run = TextRun {
+                    len: clean_title.len(),
+                    font,
+                    color: pal.text,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let s = Rc::new(window.text_system().shape_line(
+                    clean_title.clone().into(),
+                    px(21.0),
+                    &[run],
+                    None,
+                ));
+                *guard = Some(MarqueeShapeCache {
+                    title: clean_title.clone(),
+                    color_bits,
+                    scale_bits,
+                    shaped: s.clone(),
+                });
+                s
+            });
             let text_w: f32 = shaped.width.into();
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
@@ -139,7 +191,10 @@ fn render_title_marquee(
                 return;
             }
 
-            overflow_flag.set(true);
+            let was_overflow = overflow_flag.replace(true);
+            if !was_overflow && should_animate {
+                window.request_animation_frame();
+            }
             const PAUSE_SECS: f32 = 2.2;
             const SPEED_PX_S: f32 = 36.0;
             const LOOP_GAP: f32 = 56.0;
@@ -369,7 +424,7 @@ impl LinvernoApp {
                     )
                 };
                 let row_line_col = |k: &'static str, v: String, col: Hsla, bold: bool| {
-                    let use_mono = v.is_ascii();
+                    let use_mono = crate::fonts::all_in_bundled_mono(&v);
                     h_flex()
                         .w_full()
                         .justify_between()
@@ -403,7 +458,7 @@ impl LinvernoApp {
                     row_line_col(k, v, if accent { pal.accent } else { pal.text }, accent)
                 };
 
-                let src_line = format_signal_path_source(&sp_src_codec, sp_info.as_deref());
+                let src_line = format_signal_path_source(&sp_src_codec, sp_info.as_deref(), sp_lang);
 
                 let mut body = v_flex()
                     .w(px(412.0))
@@ -457,7 +512,14 @@ impl LinvernoApp {
                 if let Some(ref info) = sp_info {
                     let out_rate_s = format_rate_khz(info.output_rate);
                     let buf_s = if info.buffer_frames > 0 {
-                        format!("{} frames · {:.2} ms", info.buffer_frames, info.period_ms)
+                        match sp_lang {
+                            Lang::En => {
+                                format!("{} frames · {:.2} ms", info.buffer_frames, info.period_ms)
+                            }
+                            Lang::Zh => {
+                                format!("{} 帧 · {:.2} ms", info.buffer_frames, info.period_ms)
+                            }
+                        }
                     } else {
                         "—".to_string()
                     };
@@ -721,6 +783,7 @@ impl LinvernoApp {
                                         title,
                                         pal,
                                         self.title_marquee_secs,
+                                        self.title_hovered || self.snap.is_playing,
                                         self.title_overflow.clone(),
                                     )),
                             )
@@ -803,7 +866,8 @@ impl LinvernoApp {
                                                 pal.accent.alpha(0.45),
                                             ),
                                         };
-                                        let use_mono = badge_txt.is_ascii();
+                                        let use_mono =
+                                            crate::fonts::all_in_bundled_mono(&badge_txt);
                                         row.child(
                                             div()
                                                 .flex_shrink_0()
@@ -1071,10 +1135,10 @@ impl LinvernoApp {
                                 if !this.snap.is_loaded {
                                     return;
                                 }
+                                if this.wave_scrubbing && !ev.dragging() {
+                                    this.cancel_waveform_scrub(cx);
+                                }
                                 if let Some(r) = this.wave_x_to_ratio(ev.position.x) {
-                                    if this.wave_scrubbing && !ev.dragging() {
-                                        this.wave_scrubbing = false;
-                                    }
                                     this.wave_hover_ratio = Some(r);
                                     cx.notify();
                                 }
@@ -1977,10 +2041,13 @@ impl LinvernoApp {
             .id("cover-lightbox-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(Hsla::black().alpha(lerp_f32(0.45, 0.70, d)))
             .flex()
             .items_center()
             .justify_center()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.close_cover_lightbox(cx);
             }))
@@ -2048,7 +2115,9 @@ impl LinvernoApp {
                                     .gap(px(10.0))
                                     .child(
                                         div()
-                                            .font_family(FONT_MONO)
+                                            .when(lb.orig_dims.is_some(), |d| {
+                                                d.font_family(FONT_MONO)
+                                            })
                                             .text_size(px(10.5))
                                             .text_color(pal.muted)
                                             .child(dims_label),
@@ -2101,17 +2170,26 @@ mod tests {
     fn signal_path_source_never_duplicates_sample_rate() {
         let hi_res = sample_info(176_400, 2, false, None);
         assert_eq!(
-            format_signal_path_source("FLAC · 176.4 kHz · 24-bit", Some(&hi_res)),
+            format_signal_path_source("FLAC · 176.4 kHz · 24-bit", Some(&hi_res), Lang::En),
             "FLAC · 176.4 kHz · 24-bit · 2 ch"
+        );
+        assert_eq!(
+            format_signal_path_source("FLAC · 176.4 kHz · 24-bit", Some(&hi_res), Lang::Zh),
+            "FLAC · 176.4 kHz · 24-bit · 2 声道"
+        );
+        let mono = sample_info(44_100, 1, false, None);
+        assert_eq!(
+            format_signal_path_source("MP3 · 320 kbps", Some(&mono), Lang::Zh),
+            "MP3 · 320 kbps · 44.1 kHz · 单声道"
         );
         let no_rate = sample_info(44_100, 2, false, None);
         assert_eq!(
-            format_signal_path_source("MP3 · 320 kbps", Some(&no_rate)),
+            format_signal_path_source("MP3 · 320 kbps", Some(&no_rate), Lang::En),
             "MP3 · 320 kbps · 44.1 kHz · 2 ch"
         );
         let dsd = sample_info(2_822_400, 2, true, Some("DSD64"));
         assert_eq!(
-            format_signal_path_source("DSD64", Some(&dsd)),
+            format_signal_path_source("DSD64", Some(&dsd), Lang::En),
             "DSD64 · 2.82 MHz · 1-bit · 2 ch"
         );
     }

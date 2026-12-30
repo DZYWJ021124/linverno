@@ -383,6 +383,60 @@ pub(crate) fn paint_mono_text(
     );
 }
 
+/// Paints a solid circular dot / jewel centered at `(cx, cy)` with radius `r`.
+#[inline]
+pub(crate) fn paint_circle(window: &mut Window, cx: f32, cy: f32, r: f32, color: Hsla) {
+    window.paint_quad(PaintQuad {
+        bounds: Bounds::new(
+            point(px(cx - r), px(cy - r)),
+            size(px(r * 2.0), px(r * 2.0)),
+        ),
+        corner_radii: Corners::all(px(r)),
+        background: color.into(),
+        border_widths: Edges::default(),
+        border_color: transparent_black(),
+        border_style: BorderStyle::Solid,
+    });
+}
+
+/// Paints a frosted floating studio tooltip pill containing a pre-shaped canvas text line.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_hover_pill(
+    window: &mut Window,
+    cx: &mut App,
+    shaped: &ShapedLine,
+    pill_x: f32,
+    pill_y: f32,
+    pad_x: f32,
+    pill_h: f32,
+    radius: f32,
+    text_y_off: f32,
+    pal: Palette,
+    d: f32,
+) {
+    let tw: f32 = shaped.width.into();
+    let pill_w = tw + pad_x * 2.0;
+    window.paint_quad(PaintQuad {
+        bounds: Bounds::new(
+            point(px(pill_x), px(pill_y)),
+            size(px(pill_w), px(pill_h)),
+        ),
+        corner_radii: Corners::all(px(radius)),
+        background: pal.panel.alpha(lerp_f32(0.95, 0.93, d)).into(),
+        border_widths: Edges::all(px(1.0)),
+        border_color: pal.accent.alpha(lerp_f32(0.42, 0.52, d)),
+        border_style: BorderStyle::Solid,
+    });
+    let _ = shaped.paint(
+        point(px(pill_x + pad_x), px(pill_y + text_y_off)),
+        px(13.0),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
 // ── Physical 3D Recessed Studio Bar Meters (shared by Polar Stereo Field & LUFS Telemetry) ──
 
 /// Paints a sculpted 3D recessed instrument groove (bottom outer catchlight lip + concave shaded
@@ -568,7 +622,11 @@ pub(crate) fn paint_3d_unipolar_meter(
 
     let inner_w = (w - 2.4).max(0.0);
     let inner_h = (h - 2.4).max(2.0);
-    let f = frac.clamp(0.0, 1.0);
+    let f = if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if f > 0.004 && inner_w > 2.0 {
         let fw = (inner_w * f).max(inner_h * 0.78).min(inner_w);
         paint_3d_meter_capsule(
@@ -626,7 +684,11 @@ pub(crate) fn paint_3d_bipolar_meter(
     }
 
     if active {
-        let v = value.clamp(-1.0, 1.0);
+        let v = if value.is_finite() {
+            value.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
         let cur_x = mid_x + v * (inner_w * 0.5);
         let fx0 = mid_x.min(cur_x);
         let fw = (cur_x - mid_x).abs();

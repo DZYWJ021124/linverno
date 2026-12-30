@@ -304,8 +304,10 @@ impl LinvernoApp {
             let entity = cx.entity().clone();
             let current_seq = self.current_seq;
             let selected_seq = self.selected_seq;
-            let selected_seqs: Rc<HashSet<usize>> = Rc::new(self.selected_seqs.clone());
-            let queued_seqs: Rc<HashSet<usize>> = Rc::new(self.up_next.iter().copied().collect());
+            let selected_seqs: Option<Rc<HashSet<usize>>> =
+                (!self.selected_seqs.is_empty()).then(|| Rc::new(self.selected_seqs.clone()));
+            let queued_seqs: Option<Rc<HashSet<usize>>> =
+                (!self.up_next.is_empty()).then(|| Rc::new(self.up_next.iter().copied().collect()));
             let show_track_num = matches!(sort_mode, SortMode::AlbumAsc | SortMode::AlbumDesc);
             let is_playing = self.snap.is_playing;
             let offline_count_menu = self.offline_count;
@@ -320,8 +322,9 @@ impl LinvernoApp {
                     };
                     let seq = track.seq;
                     let is_cur = current_seq == Some(seq);
-                    let is_sel = selected_seqs.contains(&seq) || selected_seq == Some(seq);
-                    let is_queued = queued_seqs.contains(&seq);
+                    let is_sel = selected_seqs.as_ref().is_some_and(|s| s.contains(&seq))
+                        || selected_seq == Some(seq);
+                    let is_queued = queued_seqs.as_ref().is_some_and(|q| q.contains(&seq));
                     let is_offline = track.offline;
                     let tr_num = track.meta.track_number;
                     let title = track.meta.title.clone();
@@ -353,16 +356,18 @@ impl LinvernoApp {
 
                     let e_click = entity.clone();
                     let e_ctx = entity.clone();
-                    let batch_n = if is_sel && selected_seqs.len() > 1 {
-                        selected_seqs.len()
+                    let batch_n = if is_sel {
+                        selected_seqs.as_ref().map_or(1, |s| s.len().max(1))
                     } else {
                         1
                     };
                     out.push(
                         h_flex()
                             .id(("track-row", seq))
+                            .relative()
                             .w_full()
                             .h(px(38.0))
+                            .pl(px(3.0))
                             .pr(px(10.0))
                             .flex_shrink_0()
                             .items_center()
@@ -550,11 +555,19 @@ impl LinvernoApp {
                                 }
                                 m
                             })
-                            .child(div().w(px(3.0)).h_full().flex_shrink_0().bg(left_bar_col))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(3.0))
+                                    .bg(left_bar_col),
+                            )
                             .child(
                                 h_flex()
                                     .w(relative(0.33))
-                                    .pl(px(9.0))
+                                    .pl(px(10.0))
                                     .pr(px(6.0))
                                     .gap(px(7.0))
                                     .items_center()
@@ -674,7 +687,9 @@ impl LinvernoApp {
                                 div()
                                     .w(relative(0.18))
                                     .px(px(10.0))
-                                    .font_family(FONT_MONO)
+                                    .when(crate::fonts::all_in_bundled_mono(&spec), |d| {
+                                        d.font_family(FONT_MONO)
+                                    })
                                     .text_size(px(11.5))
                                     .line_height(px(18.0))
                                     .truncate()
@@ -767,7 +782,7 @@ impl LinvernoApp {
         });
 
         let playlist_popover = Popover::new("lib-playlist-pop")
-            .anchor(Anchor::BottomLeft)
+            .anchor(Anchor::TopLeft)
             .offset(px(6.0))
             .appearance(false)
             .trigger(playlist_trigger)
@@ -969,10 +984,14 @@ impl LinvernoApp {
                     .gap(px(10.0))
                     .child(
                         h_flex()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 h_flex()
+                                    .flex_shrink_0()
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
@@ -1086,6 +1105,7 @@ impl LinvernoApp {
                             .when(offline_count > 0, |row| {
                                 row.child(
                                     studio_key("lib-clean-offline", StudioKeyTone::Amber, pal)
+                                        .flex_shrink_0()
                                         .h(px(28.0))
                                         .px(px(10.0))
                                         .on_click(cx.listener(|this, _, win, cx| {
@@ -1105,6 +1125,7 @@ impl LinvernoApp {
                                 row.child(
                                     div()
                                         .id("lib-queue-clear")
+                                        .flex_shrink_0()
                                         .cursor_pointer()
                                         .px(px(8.0))
                                         .py(px(4.0))
@@ -1127,6 +1148,9 @@ impl LinvernoApp {
                             })
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(pal.muted)
@@ -1136,6 +1160,7 @@ impl LinvernoApp {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .w(px(236.0))
                             .h(px(30.0))
                             .px(px(6.0))
@@ -1181,7 +1206,7 @@ impl LinvernoApp {
                             .bg(pal.panel_alt.alpha(0.82))
                             .border_b_1()
                             .border_color(pal.line)
-                            .pl(px(6.0))
+                            .pl(px(3.0))
                             .pr(px(10.0))
                             .child(header_cell(
                                 "hdr-title",
@@ -1567,12 +1592,14 @@ impl LinvernoApp {
             m.cue_end_secs,
         );
         let r128_str = match loudness::cache_get_key(&m.path, &lufs_key) {
-            Some((lufs, pk_db)) => format!("{lufs:.2} LUFS  ·  Peak {pk_db:+.2} dBFS"),
+            Some((lufs, pk_db)) => {
+                format!("{lufs:.2} LUFS  ·  {} {pk_db:+.2} dBFS", lang.pick("Peak", "峰值"))
+            }
             None => lang.pick("Not scanned", "未扫描").to_string(),
         };
 
         let info_row = |label: &'static str, val: String, mono: bool| {
-            let use_mono = mono && val.is_ascii();
+            let use_mono = mono && crate::fonts::all_in_bundled_mono(&val);
             h_flex()
                 .w_full()
                 .items_start()
@@ -1589,6 +1616,7 @@ impl LinvernoApp {
                     div()
                         .flex_1()
                         .min_w(px(0.0))
+                        .overflow_hidden()
                         .when(use_mono, |d| d.font_family(FONT_MONO))
                         .text_xs()
                         .text_color(pal.text)
@@ -1600,10 +1628,13 @@ impl LinvernoApp {
             .id("track-info-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(Hsla::black().alpha(lerp_f32(0.35, 0.58, pal_darkness(pal))))
             .flex()
             .items_center()
             .justify_center()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.track_info_seq = None;
                 cx.notify();
@@ -1614,6 +1645,7 @@ impl LinvernoApp {
                     .w(px(520.0))
                     .p(px(18.0))
                     .gap(px(8.0))
+                    .overflow_hidden()
                     .bg(pal.panel)
                     .rounded(px(10.0))
                     .shadow(glacial_popover_shadows(pal))

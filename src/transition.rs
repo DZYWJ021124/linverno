@@ -7,12 +7,12 @@ use crate::theme::Palette;
 /// bars, smooth spectrum curve, waveform, level meter) continue animating natively at 60/120+ FPS.
 #[derive(Clone, Copy)]
 pub struct ThemeTransition {
-    pub from_pal: Palette,
-    pub to_pal: Palette,
-    pub to_dark: bool,
-    pub origin: Point<Pixels>,
-    pub progress: f32,
-    pub duration_secs: f32,
+    from_pal: Palette,
+    to_pal: Palette,
+    to_dark: bool,
+    origin: Point<Pixels>,
+    progress: f32,
+    duration_secs: f32,
     dwm_synced: bool,
 }
 
@@ -68,7 +68,7 @@ impl ThemeTransition {
 }
 
 /// Renders a directional linear-gradient sweep originating from the Dark/Light button across the
-/// full viewport (zero `BitBlt`, zero CPU pixel buffers, 3 GPU quads).
+/// full viewport (zero `BitBlt`, zero CPU pixel buffers, 2 GPU quads).
 pub fn render_theme_transition_overlay(trans: ThemeTransition) -> impl IntoElement {
     div()
         .absolute()

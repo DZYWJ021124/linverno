@@ -15,7 +15,7 @@ use crate::i18n::Lang;
 use crate::library::PlaylistExportScope;
 use crate::spectrum::{ClipLevel, SplitSpectrumStyle};
 use crate::stereo::AnalyzerViewMode;
-use crate::theme::{Palette, lerp_color};
+use crate::theme::Palette;
 use crate::ui::{
     SegmentedToggleSpec, cool_shadow_base, format_volume_db, glacial_popover_shadows, lerp_f32,
     mix_col, pal_darkness, sliding_segmented_toggle,
@@ -154,8 +154,8 @@ fn render_status_led(lit_color: Option<Hsla>, pal: Palette) -> impl IntoElement 
             }
 
             // 2. Machined recessed metallic socket bezel (top shadow -> bottom catch-light)
-            let bezel_top = lerp_color(pal.muted.alpha(0.42), Hsla::black().alpha(0.74), d);
-            let bezel_bot = lerp_color(Hsla::white().alpha(0.88), pal.muted.alpha(0.42), d);
+            let bezel_top = mix_col(pal.muted.alpha(0.42), Hsla::black().alpha(0.74), d);
+            let bezel_bot = mix_col(Hsla::white().alpha(0.88), pal.muted.alpha(0.42), d);
             let bezel_bg = linear_gradient(
                 180.0,
                 linear_color_stop(bezel_top, 0.0),
@@ -165,18 +165,18 @@ fn render_status_led(lit_color: Option<Hsla>, pal: Palette) -> impl IntoElement 
 
             // 3. 3D domed glass lens body
             if let Some(col) = lit_color {
-                let dome_hi = lerp_color(col, Hsla::white(), 0.42);
-                let dome_lo = lerp_color(col, Hsla::black(), 0.30);
+                let dome_hi = mix_col(col, Hsla::white(), 0.42);
+                let dome_lo = mix_col(col, Hsla::black(), 0.30);
                 let dome_bg = linear_gradient(
                     145.0,
                     linear_color_stop(dome_hi, 0.0),
                     linear_color_stop(dome_lo, 1.0),
                 );
-                let rim_col = lerp_color(col, Hsla::black(), 0.38).alpha(0.65);
+                let rim_col = mix_col(col, Hsla::black(), 0.38).alpha(0.65);
                 paint_disc(window, cx, cy, 3.85, 3.85, dome_bg, 0.5, rim_col);
 
                 // Inner incandescent core shifted slightly up-left for curved-lens depth
-                let core_col = lerp_color(col, Hsla::white(), 0.62).alpha(0.62);
+                let core_col = mix_col(col, Hsla::white(), 0.62).alpha(0.62);
                 paint_disc(
                     window,
                     cx - 0.55,
@@ -188,14 +188,14 @@ fn render_status_led(lit_color: Option<Hsla>, pal: Palette) -> impl IntoElement 
                     transparent_black(),
                 );
             } else {
-                let off_hi = lerp_color(rgb(0xa3b7ca).into(), rgb(0x111f31).into(), d);
-                let off_lo = lerp_color(rgb(0xdbe6f0).into(), rgb(0x2b4566).into(), d);
+                let off_hi = mix_col(rgb(0xa3b7ca).into(), rgb(0x111f31).into(), d);
+                let off_lo = mix_col(rgb(0xdbe6f0).into(), rgb(0x2b4566).into(), d);
                 let off_bg = linear_gradient(
                     150.0,
                     linear_color_stop(off_hi, 0.0),
                     linear_color_stop(off_lo, 1.0),
                 );
-                let rim_col = lerp_color(pal.muted.alpha(0.35), Hsla::black().alpha(0.45), d);
+                let rim_col = mix_col(pal.muted.alpha(0.35), Hsla::black().alpha(0.45), d);
                 paint_disc(window, cx, cy, 3.85, 3.85, off_bg, 0.5, rim_col);
             }
 
@@ -270,7 +270,7 @@ fn render_volume_slider(
     };
     let knob_hover_top = mix_col(pal.accent, Hsla::white(), lerp_f32(0.28, 0.42, d));
     let knob_hover_bot = mix_col(pal.accent, Hsla::white(), lerp_f32(0.04, 0.12, d));
-    let knob_rim = lerp_color(rgb(0xffffff).into(), rgb(0xe4f9fc).into(), d);
+    let knob_rim = mix_col(rgb(0xffffff).into(), rgb(0xe4f9fc).into(), d);
     let knob_shadows = vec![
         BoxShadow::new(px(0.0), px(1.5), sh.alpha(lerp_f32(0.26, 0.62, d))).blur_radius(px(3.5)),
         BoxShadow::new(px(0.0), px(0.5), sh.alpha(lerp_f32(0.18, 0.45, d))).blur_radius(px(1.0)),
@@ -401,7 +401,7 @@ impl LinvernoApp {
         // vertical bounds (bottom-flushed when near the bottom, never overhanging below Level-1),
         // and all state is read lazily inside `.content(...)` so closed frames cost 0 allocations!
         let settings_menu = Popover::new("settings-menu-pop")
-            .anchor(Anchor::BottomLeft)
+            .anchor(Anchor::TopLeft)
             .offset(px(4.0))
             .appearance(false)
             .on_open_change(move |is_open, _, app| {
@@ -482,13 +482,8 @@ impl LinvernoApp {
                     .as_deref()
                     .and_then(|id| live_devices.iter().find(|d| d.id == id))
                     .map(|d| d.name.as_str())
-                    .unwrap_or(live_lang.pick("Default", "默认"));
-                let cur_dev_short = if cur_dev_label.chars().count() > 15 {
-                    let s: String = cur_dev_label.chars().take(14).collect();
-                    format!("{s}…")
-                } else {
-                    cur_dev_label.to_string()
-                };
+                    .unwrap_or(live_lang.pick("Default", "默认"))
+                    .to_string();
                 let fps_summary = if fps_cap == 0 {
                     "MAX".to_string()
                 } else {
@@ -511,7 +506,7 @@ impl LinvernoApp {
                     (
                         0,
                         live_lang.pick("Output Device", "输出设备"),
-                        Some(cur_dev_short),
+                        Some(cur_dev_label),
                     ),
                     (
                         1,
@@ -623,6 +618,7 @@ impl LinvernoApp {
                                     .gap(px(6.0))
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_size(px(12.5))
                                             .font_weight(if is_active {
                                                 FontWeight::MEDIUM
@@ -732,7 +728,7 @@ impl LinvernoApp {
                 };
 
                 let sub_panel: Option<AnyElement> = active_sub.map(|sub_idx| {
-                    let (rows, seps, min_w, mut body) = match sub_idx {
+                    let (rows, seps, min_w, body) = match sub_idx {
                         0 => {
                             let mut b = v_flex().w_full();
                             let e_def = e_menu.clone();
@@ -1316,10 +1312,6 @@ impl LinvernoApp {
                     let row_y = SETTINGS_ROW_Y[sub_idx.min(SETTINGS_ROW_Y.len() - 1)];
                     let sub_top = clamp_submenu_top(row_y, clamped_h, SETTINGS_L1_H);
                     let needs_scroll = raw_h > SETTINGS_L1_H;
-
-                    if needs_scroll {
-                        body = body.max_h(px(SETTINGS_L1_H - SETTINGS_CHROME_H));
-                    }
 
                     div()
                         .pl(px(5.0))

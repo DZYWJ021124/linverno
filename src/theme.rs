@@ -170,6 +170,12 @@ pub fn apply_gpui_palette(pal: Palette, cx: &mut App) {
         c.button_foreground = pal.text;
         c.input = pal.btn_border;
         c.ring = pal.accent_soft;
+        c.caret = pal.accent;
+        c.selection = pal.accent_soft;
+        c.scrollbar = pal.panel.alpha(0.0);
+        c.scrollbar_thumb = pal.line;
+        c.scrollbar_thumb_hover = pal.muted;
+        c.danger = pal.danger;
         c.slider_bar = pal.accent;
         c.slider_thumb = pal.accent;
     });

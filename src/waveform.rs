@@ -11,11 +11,11 @@ use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use gpui_kit::*;
 
-use crate::fonts::FONT_MONO;
+use crate::fonts::{mono_canvas_font, shape_canvas_line};
 use crate::library::fmt_time;
 use crate::storage::{atomic_write, data_dir, file_sig};
 use crate::theme::{Palette, lerp_color};
-use crate::ui::{lerp_f32, pal_darkness};
+use crate::ui::{lerp_f32, paint_hover_pill, pal_darkness};
 
 /// High-resolution waveform envelope (2000 bins, matching Avalonia's studio-grade scrub bar).
 pub const WAVE_BINS: usize = 2000;
@@ -225,15 +225,12 @@ pub fn cache_put(backing_path: &Path, cache_key: &str, data: &WaveformData) {
         return;
     }
 
-    // Deflate-compress & persist outside the main `WAVE_CACHE` lock so track-switch `cache_get`
-    // lookups never stall behind background disk I/O or Windows Defender rename retries.
+    // Snapshot the map under `WAVE_CACHE`, then deflate-compress & persist outside the lock so
+    // real-time track switches / gapless handoffs never stall behind zlib deflate or disk I/O.
     let wlock = WAVE_CACHE_WRITE_LOCK.get_or_init(|| Mutex::new(()));
     if let Ok(_wg) = wlock.lock() {
-        let bytes_opt = wave_cache_lock()
-            .lock()
-            .ok()
-            .and_then(|g| serialize_wave_cache(&g.map));
-        if let Some(bytes) = bytes_opt {
+        let map_snapshot = wave_cache_lock().lock().ok().map(|g| g.map.clone());
+        if let Some(bytes) = map_snapshot.and_then(|m| serialize_wave_cache(&m)) {
             let p = wave_cache_path();
             let _ = atomic_write(&p, &bytes);
         }
@@ -292,7 +289,9 @@ fn build_half_wave_path(
     pb.build().ok()
 }
 
-/// Cached per-column downsampled waveform heights + prefix maxima for O(1) playback frames.
+/// Cached per-column downsampled waveform heights, prefix maxima, AND pre-built GPU polygon
+/// paths for the active `(play_col, ox, mid_y)` geometry (turns ~95–99% of high-FPS playback
+/// frames into O(1) cached path clones with zero polygon construction!).
 struct WaveColumnsCache {
     version: u64,
     valid_bins: usize,
@@ -302,10 +301,25 @@ struct WaveColumnsCache {
     rm_heights: Vec<f32>,
     prefix_max_pk: Vec<f32>,
     prefix_max_rm: Vec<f32>,
+    path_key: Option<(usize, u32, u32)>,
+    played_pk_top: Option<gpui_kit::Path>,
+    played_pk_bot: Option<gpui_kit::Path>,
+    played_rm_top: Option<gpui_kit::Path>,
+    played_rm_bot: Option<gpui_kit::Path>,
+    unplayed_pk: Option<gpui_kit::Path>,
+    unplayed_rm: Option<gpui_kit::Path>,
+}
+
+struct LevelLabelCache {
+    color_bits: [u32; 4],
+    scale_bits: u32,
+    l_line: Rc<ShapedLine>,
+    r_line: Rc<ShapedLine>,
 }
 
 thread_local! {
     static WAVE_COLS_CACHE: RefCell<Option<WaveColumnsCache>> = const { RefCell::new(None) };
+    static LEVEL_LABEL_CACHE: RefCell<Option<LevelLabelCache>> = const { RefCell::new(None) };
 }
 
 /// High-density 1px-stride symmetric dual-layer waveform scrub bar rendered via batched GPU
@@ -324,7 +338,17 @@ pub fn render_waveform_canvas(
     pal: Palette,
     bounds_slot: Rc<Cell<Option<Bounds<Pixels>>>>,
 ) -> impl IntoElement {
-    let progress = progress.clamp(0.0, 1.0);
+    let progress = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let duration_secs = if duration_secs.is_finite() {
+        duration_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let hover_ratio = hover_ratio.filter(|v| v.is_finite());
 
     canvas(
         move |bounds, _window, _cx| {
@@ -392,6 +416,8 @@ pub fn render_waveform_canvas(
                             for b in b0..b_end {
                                 let bp = data.peak[b];
                                 let br = data.rms[b];
+                                let bp = if bp.is_finite() { bp.clamp(0.0, 1.0) } else { 0.0 };
+                                let br = if br.is_finite() { br.clamp(0.0, 1.0) } else { 0.0 };
                                 if bp > pk {
                                     pk = bp;
                                 }
@@ -421,14 +447,48 @@ pub fn render_waveform_canvas(
                             rm_heights,
                             prefix_max_pk,
                             prefix_max_rm,
+                            path_key: None,
+                            played_pk_top: None,
+                            played_pk_bot: None,
+                            played_rm_top: None,
+                            played_rm_bot: None,
+                            unplayed_pk: None,
+                            unplayed_rm: None,
                         });
                     }
 
-                    let cached = cache_opt.as_ref().unwrap();
-                    let pk_heights = &cached.pk_heights;
-                    let rm_heights = &cached.rm_heights;
-                    let valid_cols = pk_heights.len();
+                    let cached = cache_opt.as_mut().unwrap();
+                    let valid_cols = cached.pk_heights.len();
                     let played_cols = play_col.min(valid_cols);
+                    let pkey = (played_cols, ox_snap.to_bits(), mid_y.to_bits());
+                    if cached.path_key != Some(pkey) {
+                        let pk_h = &cached.pk_heights;
+                        let rm_h = &cached.rm_heights;
+                        cached.played_pk_top = (played_cols > 0)
+                            .then(|| build_half_wave_path(ox_snap, mid_y, pk_h, played_cols, -1.0))
+                            .flatten();
+                        cached.played_pk_bot = (played_cols > 0)
+                            .then(|| build_half_wave_path(ox_snap, mid_y, pk_h, played_cols, 1.0))
+                            .flatten();
+                        cached.played_rm_top = (played_cols > 0)
+                            .then(|| build_half_wave_path(ox_snap, mid_y, rm_h, played_cols, -1.0))
+                            .flatten();
+                        cached.played_rm_bot = (played_cols > 0)
+                            .then(|| build_half_wave_path(ox_snap, mid_y, rm_h, played_cols, 1.0))
+                            .flatten();
+                        cached.unplayed_pk = (valid_cols > played_cols)
+                            .then(|| {
+                                build_symmetric_wave_path(ox_snap, mid_y, pk_h, played_cols, valid_cols)
+                            })
+                            .flatten();
+                        cached.unplayed_rm = (valid_cols > played_cols)
+                            .then(|| {
+                                build_symmetric_wave_path(ox_snap, mid_y, rm_h, played_cols, valid_cols)
+                            })
+                            .flatten();
+                        cached.path_key = Some(pkey);
+                    }
+
                     let (max_played_pk, max_played_rm) = if played_cols > 0 {
                         (
                             cached.prefix_max_pk[played_cols - 1],
@@ -467,50 +527,26 @@ pub fn render_waveform_canvas(
                         }
                     };
 
-                    // 1. Played envelope (up to 4 batched GPU paths: outer/core × top/bottom)
-                    if played_cols > 0 {
-                        if let Some(p) =
-                            build_half_wave_path(ox_snap, mid_y, pk_heights, played_cols, -1.0)
-                        {
-                            window.paint_path(p, played_fill(max_played_pk, outer_alpha, true));
-                        }
-                        if let Some(p) =
-                            build_half_wave_path(ox_snap, mid_y, pk_heights, played_cols, 1.0)
-                        {
-                            window.paint_path(p, played_fill(max_played_pk, outer_alpha, false));
-                        }
-                        if let Some(p) =
-                            build_half_wave_path(ox_snap, mid_y, rm_heights, played_cols, -1.0)
-                        {
-                            window.paint_path(p, played_fill(max_played_rm, core_alpha, true));
-                        }
-                        if let Some(p) =
-                            build_half_wave_path(ox_snap, mid_y, rm_heights, played_cols, 1.0)
-                        {
-                            window.paint_path(p, played_fill(max_played_rm, core_alpha, false));
-                        }
+                    // 1. Played envelope (up to 4 cached GPU paths: outer/core × top/bottom)
+                    if let Some(ref p) = cached.played_pk_top {
+                        window.paint_path(p.clone(), played_fill(max_played_pk, outer_alpha, true));
+                    }
+                    if let Some(ref p) = cached.played_pk_bot {
+                        window.paint_path(p.clone(), played_fill(max_played_pk, outer_alpha, false));
+                    }
+                    if let Some(ref p) = cached.played_rm_top {
+                        window.paint_path(p.clone(), played_fill(max_played_rm, core_alpha, true));
+                    }
+                    if let Some(ref p) = cached.played_rm_bot {
+                        window.paint_path(p.clone(), played_fill(max_played_rm, core_alpha, false));
                     }
 
-                    // 2. Unplayed envelope (2 batched symmetric GPU paths)
-                    if valid_cols > played_cols {
-                        if let Some(p) = build_symmetric_wave_path(
-                            ox_snap,
-                            mid_y,
-                            pk_heights,
-                            played_cols,
-                            valid_cols,
-                        ) {
-                            window.paint_path(p, un_outer);
-                        }
-                        if let Some(p) = build_symmetric_wave_path(
-                            ox_snap,
-                            mid_y,
-                            rm_heights,
-                            played_cols,
-                            valid_cols,
-                        ) {
-                            window.paint_path(p, un_core);
-                        }
+                    // 2. Unplayed envelope (2 cached symmetric GPU paths)
+                    if let Some(ref p) = cached.unplayed_pk {
+                        window.paint_path(p.clone(), un_outer);
+                    }
+                    if let Some(ref p) = cached.unplayed_rm {
+                        window.paint_path(p.clone(), un_core);
                     }
                 });
 
@@ -533,45 +569,23 @@ pub fn render_waveform_canvas(
 
                 if duration_secs > 0.0 {
                     let preview_txt = fmt_time(duration_secs * hr);
-                    let mut font = window.text_style().font();
-                    font.family = FONT_MONO.into();
-                    font.weight = FontWeight::BOLD;
-                    let run = TextRun {
-                        len: preview_txt.len(),
-                        font,
-                        color: pal.text,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let shaped =
-                        window
-                            .text_system()
-                            .shape_line(preview_txt.into(), px(10.5), &[run], None);
+                    let font = mono_canvas_font(window, FontWeight::BOLD);
+                    let shaped = shape_canvas_line(window, preview_txt, 10.5, &font, pal.text);
                     let tw: f32 = shaped.width.into();
                     let pill_w = tw + 10.0;
-                    let pill_h = 16.0_f32;
                     let pill_x = (hx - pill_w * 0.5).clamp(ox + 2.0, ox + w - pill_w - 2.0);
-                    let pill_y = oy + 2.0;
-
-                    window.paint_quad(PaintQuad {
-                        bounds: Bounds::new(
-                            point(px(pill_x), px(pill_y)),
-                            size(px(pill_w), px(pill_h)),
-                        ),
-                        corner_radii: Corners::all(px(3.0)),
-                        background: pal.panel.alpha(0.94).into(),
-                        border_widths: Edges::all(px(1.0)),
-                        border_color: pal.accent.alpha(0.55),
-                        border_style: BorderStyle::Solid,
-                    });
-                    let _ = shaped.paint(
-                        point(px(pill_x + 5.0), px(pill_y + 1.5)),
-                        px(13.0),
-                        TextAlign::Left,
-                        None,
+                    paint_hover_pill(
                         window,
                         cx,
+                        &shaped,
+                        pill_x,
+                        oy + 2.0,
+                        5.0,
+                        16.0,
+                        3.0,
+                        1.5,
+                        pal,
+                        d,
                     );
                 }
             }
@@ -589,10 +603,11 @@ pub fn render_level_meter(
     peak_r: f32,
     pal: Palette,
 ) -> impl IntoElement {
-    let level_l = level_l.clamp(0.0, 1.0);
-    let level_r = level_r.clamp(0.0, 1.0);
-    let peak_l = peak_l.clamp(0.0, 1.0);
-    let peak_r = peak_r.clamp(0.0, 1.0);
+    let clamp01 = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let level_l = clamp01(level_l);
+    let level_r = clamp01(level_r);
+    let peak_l = clamp01(peak_l);
+    let peak_r = clamp01(peak_r);
     canvas(
         move |bounds, _window, _cx| bounds,
         move |bounds, _, window, cx| {
@@ -625,13 +640,36 @@ pub fn render_level_meter(
             let inner_lip_col =
                 lerp_color(rgb(0x0d253f).into(), Hsla::black(), d).alpha(lerp_f32(0.14, 0.34, d));
 
-            let mut font = window.text_style().font();
-            font.family = FONT_MONO.into();
-            font.weight = FontWeight::BOLD;
+            let lbl_col = pal.muted.alpha(0.85);
+            let color_bits = [
+                lbl_col.h.to_bits(),
+                lbl_col.s.to_bits(),
+                lbl_col.l.to_bits(),
+                lbl_col.a.to_bits(),
+            ];
+            let scale_bits = window.scale_factor().to_bits();
+            let (l_line, r_line) = LEVEL_LABEL_CACHE.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if let Some(ref c) = *guard {
+                    if c.color_bits == color_bits && c.scale_bits == scale_bits {
+                        return (c.l_line.clone(), c.r_line.clone());
+                    }
+                }
+                let font = mono_canvas_font(window, FontWeight::BOLD);
+                let l_line = Rc::new(shape_canvas_line(window, "L", 8.5, &font, lbl_col));
+                let r_line = Rc::new(shape_canvas_line(window, "R", 8.5, &font, lbl_col));
+                *guard = Some(LevelLabelCache {
+                    color_bits,
+                    scale_bits,
+                    l_line: l_line.clone(),
+                    r_line: r_line.clone(),
+                });
+                (l_line, r_line)
+            });
 
-            for (idx, (ch_lbl, lvl, pk)) in [
-                ("L", level_l, peak_l),
-                ("R", level_r, peak_r),
+            for (idx, (shaped, lvl, pk)) in [
+                (&l_line, level_l, peak_l),
+                (&r_line, level_r, peak_r),
             ]
             .into_iter()
             .enumerate()
@@ -639,18 +677,7 @@ pub fn render_level_meter(
                 let ry = oy + idx as f32 * (rail_h + gap);
                 let r = px(rail_h * 0.45);
 
-                // Micro channel label aligned cleanly to rail centerline
-                let run = TextRun {
-                    len: ch_lbl.len(),
-                    font: font.clone(),
-                    color: pal.muted.alpha(0.85),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window
-                    .text_system()
-                    .shape_line(ch_lbl.into(), px(8.5), &[run], None);
+                // Micro channel label aligned cleanly to rail centerline (cached ShapedLine)
                 let _ = shaped.paint(
                     point(px(ox), px(ry + (rail_h - 10.0) * 0.5)),
                     px(10.0),

@@ -11,7 +11,9 @@ use crate::spectrum::{
     hires_col_freq_bounds,
 };
 use crate::theme::{Palette, lerp_color};
-use crate::ui::{MonoAlign, lerp_f32, mix_col, paint_mono_text, pal_darkness};
+use crate::ui::{
+    MonoAlign, lerp_f32, mix_col, paint_circle, paint_hover_pill, paint_mono_text, pal_darkness,
+};
 
 /// Rolling 2D Spectrogram history width: 384 columns @ 32 ms/col = ~12.3 s of continuous history.
 pub const SONO_COLS: usize = 384;
@@ -30,6 +32,7 @@ pub struct SpectrogramState {
     filled: usize,
     accum_dt: f32,
     pub version: u64,
+    clear_gen: u64,
 }
 
 impl SpectrogramState {
@@ -40,6 +43,7 @@ impl SpectrogramState {
             filled: 0,
             accum_dt: 0.0,
             version: 0,
+            clear_gen: 0,
         }
     }
 
@@ -49,6 +53,7 @@ impl SpectrogramState {
         self.filled = 0;
         self.accum_dt = 0.0;
         self.version = self.version.wrapping_add(1);
+        self.clear_gen = self.clear_gen.wrapping_add(1);
     }
 
     /// Advances the scrolling Hi-Res spectrogram from `SpectrumState::hires_disp` at ~31.25 Hz
@@ -93,22 +98,166 @@ impl SpectrogramState {
 }
 
 /// GPU sprite-atlas texture cache for the 2D Spectrogram; calls `window.drop_image` on every
-/// texture replacement so VRAM stays strictly constant (~260 KB) across multi-hour playback.
-#[derive(Default)]
+/// texture replacement so VRAM stays strictly constant (~1.04 MB at 384×680 BGRA) across
+/// multi-hour playback, and reuses a persistent row-major BGRA buffer + 256-entry LUT so steady
+/// 31.25 Hz ticks only shift rows via `copy_within` and render the 1–2 newest columns.
 pub struct SpectrogramTexCache {
     cached_ver: u64,
+    cached_clear_gen: u64,
     cached_dark_q: u8,
     cached_floor: f32,
     cached_hires: bool,
+    lut_dark_q: Option<u8>,
+    lut: [[u8; 4]; 256],
+    pixels: Vec<u8>,
+    pixels_rows: usize,
     image: Option<Arc<RenderImage>>,
 }
 
+impl Default for SpectrogramTexCache {
+    fn default() -> Self {
+        Self {
+            cached_ver: 0,
+            cached_clear_gen: 0,
+            cached_dark_q: u8::MAX,
+            cached_floor: 0.0,
+            cached_hires: false,
+            lut_dark_q: None,
+            lut: [[0; 4]; 256],
+            pixels: Vec::new(),
+            pixels_rows: 0,
+            image: None,
+        }
+    }
+}
+
 impl SpectrogramTexCache {
-    /// Drops any resident spectrogram texture cleanly from the GPU sprite atlas (e.g. when leaving `SPEC`).
+    /// Drops any resident spectrogram texture and CPU pixel scratch buffer cleanly when leaving `SPEC`.
     pub fn evict(&mut self, window: &mut Window) {
         if let Some(old) = self.image.take() {
             let _ = window.drop_image(old);
         }
+        self.pixels.clear();
+        self.pixels.shrink_to_fit();
+        self.pixels_rows = 0;
+    }
+
+    fn ensure_lut(&mut self, dark_q: u8) {
+        if self.lut_dark_q == Some(dark_q) {
+            return;
+        }
+        let d_q = (dark_q as f32 / 20.0).clamp(0.0, 1.0);
+        for (i, slot) in self.lut.iter_mut().enumerate() {
+            let u = (i as f32 / 255.0).powf(0.88);
+            *slot = glacial_colormap_bgra(u, d_q);
+        }
+        self.lut_dark_q = Some(dark_q);
+    }
+
+    /// Updates `self.pixels` either incrementally (`copy_within` row shift + rendering only the
+    /// `1..=4` newest columns) or via full rebuild when theme/floor/resolution/clear changes.
+    fn update_pixels(
+        &mut self,
+        sono: &SpectrogramState,
+        rows: usize,
+        db_floor: f32,
+        hi_res: bool,
+        dark_q: u8,
+    ) {
+        self.ensure_lut(dark_q);
+        let scale_255 = 255.0 / (DB_CEIL - db_floor).max(1.0);
+        let bg_px = self.lut[0];
+        let row_bytes = SONO_COLS * 4;
+        let total_bytes = rows * row_bytes;
+        let ver_delta = sono.version.wrapping_sub(self.cached_ver);
+
+        let can_incremental = self.pixels_rows == rows
+            && self.pixels.len() == total_bytes
+            && self.cached_clear_gen == sono.clear_gen
+            && self.cached_dark_q == dark_q
+            && (self.cached_floor - db_floor).abs() <= 0.5
+            && self.cached_hires == hi_res
+            && (1..=4).contains(&ver_delta);
+
+        if can_incremental {
+            let steps = ver_delta as usize;
+            let shift_bytes = steps * 4;
+            let keep_bytes = (SONO_COLS - steps) * 4;
+            for r in 0..rows {
+                let row_off = r * row_bytes;
+                let row_slice = &mut self.pixels[row_off..row_off + row_bytes];
+                row_slice.copy_within(0..keep_bytes, shift_bytes);
+                let hi_idx = rows - 1 - r;
+                for x in 0..steps {
+                    let px_bytes = if x >= sono.filled {
+                        bg_px
+                    } else {
+                        let col = (sono.head + SONO_COLS - x) % SONO_COLS;
+                        let db = sono.cols_db[col * HIRES_TOTAL + hi_idx];
+                        let idx = if db.is_finite() {
+                            ((db - db_floor) * scale_255).clamp(0.0, 255.0) as usize
+                        } else {
+                            0
+                        };
+                        self.lut[idx]
+                    };
+                    let off = x * 4;
+                    row_slice[off..off + 4].copy_from_slice(&px_bytes);
+                }
+            }
+        } else {
+            self.pixels.resize(total_bytes, 0);
+            self.pixels_rows = rows;
+            for x in 0..SONO_COLS {
+                if x >= sono.filled {
+                    for r in 0..rows {
+                        let off = r * row_bytes + x * 4;
+                        self.pixels[off..off + 4].copy_from_slice(&bg_px);
+                    }
+                    continue;
+                }
+                let col = (sono.head + SONO_COLS - x) % SONO_COLS;
+                let col_base = col * HIRES_TOTAL;
+                for r in 0..rows {
+                    let hi_idx = rows - 1 - r;
+                    let db = sono.cols_db[col_base + hi_idx];
+                    let idx = if db.is_finite() {
+                        ((db - db_floor) * scale_255).clamp(0.0, 255.0) as usize
+                    } else {
+                        0
+                    };
+                    let off = r * row_bytes + x * 4;
+                    self.pixels[off..off + 4].copy_from_slice(&self.lut[idx]);
+                }
+            }
+        }
+
+        self.cached_ver = sono.version;
+        self.cached_clear_gen = sono.clear_gen;
+        self.cached_dark_q = dark_q;
+        self.cached_floor = db_floor;
+        self.cached_hires = hi_res;
+    }
+
+    fn build_render_image(&self) -> Arc<RenderImage> {
+        let rgba =
+            image::RgbaImage::from_raw(SONO_COLS as u32, self.pixels_rows as u32, self.pixels.clone())
+                .expect("spectrogram BGRA dimensions match buffer size");
+        Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
+    }
+}
+
+#[inline]
+fn static_spec_db_label(db: i32) -> SharedString {
+    match db {
+        0 => "0dB".into(),
+        -30 => "-30".into(),
+        -36 => "-36".into(),
+        -48 => "-48".into(),
+        -60 => "-60".into(),
+        -72 => "-72".into(),
+        -96 => "-96".into(),
+        _ => format!("{db}").into(),
     }
 }
 
@@ -155,49 +304,6 @@ fn glacial_colormap_bgra(u: f32, d: f32) -> [u8; 4] {
     let g = (cl[1] + (cd[1] - cl[1]) * d).round().clamp(0.0, 255.0) as u8;
     let b = (cl[2] + (cd[2] - cl[2]) * d).round().clamp(0.0, 255.0) as u8;
     [b, g, r, 255]
-}
-
-fn build_spectrogram_image(
-    sono: &SpectrogramState,
-    rows: usize,
-    db_floor: f32,
-    d: f32,
-) -> Arc<RenderImage> {
-    // Pre-bake perceptual gamma lift (`u^0.88`) straight into the 256-entry BGRA LUT so the
-    // 384×680 hot pixel loop performs zero `powf` calls!
-    let mut lut = [[0_u8; 4]; 256];
-    for (i, slot) in lut.iter_mut().enumerate() {
-        let u = (i as f32 / 255.0).powf(0.88);
-        *slot = glacial_colormap_bgra(u, d);
-    }
-
-    let scale_255 = 255.0 / (DB_CEIL - db_floor).max(1.0);
-    let mut raw = vec![0_u8; SONO_COLS * rows * 4];
-    let bg_px = lut[0];
-
-    for x in 0..SONO_COLS {
-        if x >= sono.filled {
-            for r in 0..rows {
-                let off = (r * SONO_COLS + x) * 4;
-                raw[off..off + 4].copy_from_slice(&bg_px);
-            }
-            continue;
-        }
-        let col = (sono.head + SONO_COLS - x) % SONO_COLS;
-        let col_base = col * HIRES_TOTAL;
-        for r in 0..rows {
-            // Row 0 = highest frequency (`rows - 1`), bottom row = 20 Hz (`col 0`)
-            let hi_idx = rows - 1 - r;
-            let db = sono.cols_db[col_base + hi_idx];
-            let idx = ((db - db_floor) * scale_255).clamp(0.0, 255.0) as usize;
-            let off = (r * SONO_COLS + x) * 4;
-            raw[off..off + 4].copy_from_slice(&lut[idx]);
-        }
-    }
-
-    let rgba = image::RgbaImage::from_raw(SONO_COLS as u32, rows as u32, raw)
-        .expect("spectrogram BGRA dimensions match buffer size");
-    Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
 }
 
 /// Renders the fused `SPEC` Analyzer view (upgraded to full raw-bin Hi-Res FFT precision):
@@ -277,31 +383,33 @@ pub fn render_fused_spec_canvas(
 
             let mid_db = (db_floor * 0.5).round() as i32;
             let floor_db = db_floor.round() as i32;
-            for (u, lbl, align) in [
-                (0.0_f32, "0dB".to_string(), MonoAlign::Left),
-                (0.5_f32, format!("{mid_db}"), MonoAlign::Center),
-                (1.0_f32, format!("{floor_db}"), MonoAlign::Right),
+            for (db_val, lbl, align) in [
+                (0.0_f32, static_spec_db_label(0), MonoAlign::Left),
+                (db_floor * 0.5, static_spec_db_label(mid_db), MonoAlign::Center),
+                (db_floor, static_spec_db_label(floor_db), MonoAlign::Right),
             ] {
-                let gx = ((x0 + u * (seam_x - x0)) * scale).round() / scale;
+                let raw_x = db_to_left_x(db_val);
+                let gx = (raw_x * scale).round() / scale;
                 window.paint_quad(fill(
                     Bounds::new(point(px(gx), px(y0)), size(px(line_w), px(area_h))),
                     pal.grid,
                 ));
                 let anchor_x = match align {
-                    MonoAlign::Left => x0,
-                    MonoAlign::Center => x0 + (seam_x - x0) * 0.5,
+                    MonoAlign::Left => raw_x.max(x0),
+                    MonoAlign::Center => raw_x,
                     MonoAlign::Right => (seam_x - 3.0).max(x0),
                 };
                 paint_mono_text(window, cx, &font, 10.0, pal.muted, lbl, anchor_x, base_y + 6.0, align);
             }
 
             // 2. Right 2D Scrolling Hi-Res Spectrogram GPU texture (cached & atlas-safe)
-            let dark_q = (d * 100.0).round().clamp(0.0, 100.0) as u8;
+            let dark_q = (d * 20.0).round().clamp(0.0, 20.0) as u8;
             let sono_img = {
                 let s_ref = sono.borrow();
                 let mut cache = tex_cache.borrow_mut();
                 let stale = cache.image.is_none()
                     || cache.cached_ver != s_ref.version
+                    || cache.cached_clear_gen != s_ref.clear_gen
                     || cache.cached_dark_q != dark_q
                     || (cache.cached_floor - db_floor).abs() > 0.5
                     || cache.cached_hires != hi_res;
@@ -309,11 +417,8 @@ pub fn render_fused_spec_canvas(
                     if let Some(old) = cache.image.take() {
                         let _ = window.drop_image(old);
                     }
-                    let img = build_spectrogram_image(&s_ref, n_hires, db_floor, d);
-                    cache.cached_ver = s_ref.version;
-                    cache.cached_dark_q = dark_q;
-                    cache.cached_floor = db_floor;
-                    cache.cached_hires = hi_res;
+                    cache.update_pixels(&s_ref, n_hires, db_floor, hi_res, dark_q);
+                    let img = cache.build_render_image();
                     cache.image = Some(img.clone());
                     img
                 } else {
@@ -427,7 +532,7 @@ pub fn render_fused_spec_canvas(
                     &font,
                     10.0,
                     col,
-                    txt.to_string(),
+                    txt,
                     x0 + total_w + 7.0,
                     gy - 6.0,
                     MonoAlign::Left,
@@ -548,18 +653,13 @@ pub fn render_fused_spec_canvas(
                         // Inspect live vertical Hi-Res FFT column
                         let disp_db = spectrum.hires_disp[hi_idx];
                         let bx = db_to_left_x(disp_db).clamp(x0, seam_x);
-                        window.paint_quad(PaintQuad {
-                            bounds: Bounds::new(
-                                point(px(bx - 2.5), px(cy - 2.5)),
-                                size(px(5.0), px(5.0)),
-                            ),
-                            corner_radii: Corners::all(px(2.5)),
-                            background: lerp_color(pal.accent, Hsla::white(), lerp_f32(0.20, 0.55, d))
-                                .into(),
-                            border_widths: Edges::default(),
-                            border_color: transparent_black(),
-                            border_style: BorderStyle::Solid,
-                        });
+                        paint_circle(
+                            window,
+                            bx,
+                            cy,
+                            2.5,
+                            lerp_color(pal.accent, Hsla::white(), lerp_f32(0.20, 0.55, d)),
+                        );
                         format!("{freq_str}  ·  {disp_db:.1} dB")
                     };
 
@@ -576,24 +676,8 @@ pub fn render_fused_spec_canvas(
                         y0 + 6.0
                     };
 
-                    window.paint_quad(PaintQuad {
-                        bounds: Bounds::new(
-                            point(px(pill_x), px(pill_y)),
-                            size(px(pill_w), px(pill_h)),
-                        ),
-                        corner_radii: Corners::all(px(4.5)),
-                        background: pal.panel.alpha(lerp_f32(0.95, 0.93, d)).into(),
-                        border_widths: Edges::all(px(1.0)),
-                        border_color: pal.accent.alpha(lerp_f32(0.42, 0.52, d)),
-                        border_style: BorderStyle::Solid,
-                    });
-                    let _ = shaped.paint(
-                        point(px(pill_x + 7.0), px(pill_y + 3.5)),
-                        px(13.0),
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
+                    paint_hover_pill(
+                        window, cx, &shaped, pill_x, pill_y, 7.0, pill_h, 4.5, 3.5, pal, d,
                     );
                 }
             }
@@ -604,8 +688,38 @@ pub fn render_fused_spec_canvas(
 
 #[cfg(test)]
 mod tests {
-    use super::{SONO_COLS, SONO_STEP_SECS, SpectrogramState};
-    use crate::spectrum::{HIRES_TOTAL, SpectrumState};
+    use super::{SONO_COLS, SONO_STEP_SECS, SpectrogramState, SpectrogramTexCache};
+    use crate::spectrum::{HIRES_N, HIRES_TOTAL, SpectrumState};
+
+    #[test]
+    fn spectrogram_incremental_update_matches_full_rebuild_exactly() {
+        let mut sono = SpectrogramState::new();
+        let mut spec = SpectrumState::new(-72.0);
+        let mut inc_cache = SpectrogramTexCache::default();
+
+        // Populate initial history and run full build
+        for step_i in 0..10 {
+            for b in 0..HIRES_N {
+                spec.hires_disp[b] = -70.0 + ((step_i * 7 + b) % 60) as f32;
+            }
+            sono.step(SONO_STEP_SECS, true, &spec);
+        }
+        inc_cache.update_pixels(&sono, HIRES_N, -72.0, false, 20);
+
+        // Advance 1 step and 2 steps via incremental shift
+        for step_i in 10..15 {
+            for b in 0..HIRES_N {
+                spec.hires_disp[b] = -70.0 + ((step_i * 11 + b * 3) % 65) as f32;
+            }
+            sono.step(SONO_STEP_SECS, true, &spec);
+            inc_cache.update_pixels(&sono, HIRES_N, -72.0, false, 20);
+        }
+
+        // Compare byte-for-byte with a fresh full rebuild
+        let mut full_cache = SpectrogramTexCache::default();
+        full_cache.update_pixels(&sono, HIRES_N, -72.0, false, 20);
+        assert_eq!(inc_cache.pixels, full_cache.pixels);
+    }
 
     #[test]
     fn spectrogram_ring_records_newest_at_age_zero_and_wraps_cleanly() {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::fonts::{mono_canvas_font, shape_canvas_line};
 use crate::i18n::Lang;
 use crate::theme::{Palette, lerp_color};
-use crate::ui::{lerp_f32, pal_darkness};
+use crate::ui::{lerp_f32, paint_circle, paint_hover_pill, pal_darkness};
 
 /// IEC 61260 / ISO 266 base-10 1/15-octave spectrum scale (`50` bands per decade):
 /// `f_center(i) = 10^((BAND_START_STEP + i) / BANDS_PER_DECADE)`.
@@ -196,12 +196,12 @@ pub struct SpectrumState {
     pub db_floor: f32,
     pub level_l: f32,
     pub level_r: f32,
-    pub meter_db_l: f32,
-    pub meter_db_r: f32,
+    meter_db_l: f32,
+    meter_db_r: f32,
     pub meter_peak_l: f32,
     pub meter_peak_r: f32,
-    pub meter_peak_hold_l: f32,
-    pub meter_peak_hold_r: f32,
+    meter_peak_hold_l: f32,
+    meter_peak_hold_r: f32,
     pub rms: f32,
     pub clip_level: ClipLevel,
     pub clip_hold: f32,
@@ -304,19 +304,27 @@ impl SpectrumState {
             rms_r,
             clipped,
         );
-        let dt_c = dt.clamp(0.001, 0.1);
+        let dt_c = if dt.is_finite() {
+            dt.clamp(0.001, 0.1)
+        } else {
+            1.0 / 60.0
+        };
         let floor = self.db_floor;
         // Snappy attack + brisk decay so harmonic needles lock cleanly to transients
         let k_atk = 1.0 - (1.0 - 0.96_f32).powf(dt_c * 60.0);
         let k_rel = 1.0 - (1.0 - 0.24_f32).powf(dt_c * 60.0);
-        let has_sig = playing || rms > 1e-6;
+        let has_sig = playing || (rms.is_finite() && rms > 1e-6);
         let active_len = self.active_hires_count();
         for i in 0..HIRES_TOTAL {
-            let target = if has_sig && i < active_len {
-                target_hires[i].clamp(floor, DB_CEIL)
+            let raw_t = target_hires[i];
+            let target = if has_sig && i < active_len && raw_t.is_finite() {
+                raw_t.clamp(floor, DB_CEIL)
             } else {
                 floor
             };
+            if !self.hires_disp[i].is_finite() {
+                self.hires_disp[i] = floor;
+            }
             let k = if target > self.hires_disp[i] { k_atk } else { k_rel };
             self.hires_disp[i] += (target - self.hires_disp[i]) * k;
             if (!has_sig || i >= active_len) && self.hires_disp[i] < floor + 0.08 {
@@ -342,7 +350,14 @@ impl SpectrumState {
         rms_r: f32,
         clipped: bool,
     ) {
-        let dt = dt.clamp(0.001, 0.1);
+        let dt = if dt.is_finite() {
+            dt.clamp(0.001, 0.1)
+        } else {
+            1.0 / 60.0
+        };
+        let rms = if rms.is_finite() { rms.max(0.0) } else { 0.0 };
+        let rms_l = if rms_l.is_finite() { rms_l.max(0.0) } else { 0.0 };
+        let rms_r = if rms_r.is_finite() { rms_r.max(0.0) } else { 0.0 };
         let floor = self.db_floor;
         self.has_content = has_content;
         self.rms = if playing { rms } else { 0.0 };
@@ -380,6 +395,18 @@ impl SpectrumState {
                           cur_pk: &mut f32,
                           cur_hold: &mut f32,
                           target_db: f32| {
+            let target_db = if target_db.is_finite() {
+                target_db
+            } else {
+                floor
+            };
+            if !cur_db.is_finite() {
+                *cur_db = floor;
+            }
+            if !cur_pk.is_finite() {
+                *cur_pk = 0.0;
+                *cur_hold = 0.0;
+            }
             let km = if target_db > *cur_db { k_ma } else { k_mr };
             *cur_db += (target_db - *cur_db) * km;
             if !has_signal && *cur_db < -60.0 {
@@ -419,11 +446,20 @@ impl SpectrumState {
         let mut any_disp_above_warn = false;
 
         for i in 0..BAND_N {
-            let target = if has_signal {
-                target_bands[i].clamp(floor, DB_CEIL)
+            let raw_t = target_bands[i];
+            let target = if has_signal && raw_t.is_finite() {
+                raw_t.clamp(floor, DB_CEIL)
             } else {
                 floor
             };
+            if !self.disp[i].is_finite() {
+                self.disp[i] = floor;
+            }
+            if !self.peak[i].is_finite() {
+                self.peak[i] = floor;
+                self.peak_vel[i] = 0.0;
+                self.peak_hold[i] = 0.0;
+            }
             let k = if target > self.disp[i] { k_atk } else { k_rel };
             self.disp[i] += (target - self.disp[i]) * k;
             if !has_signal && self.disp[i] < floor + 0.08 {
@@ -594,114 +630,6 @@ pub fn format_probe_freq(band_idx: usize) -> String {
     }
     let (_, mid_hz, _) = band_freq_bounds(band_idx);
     format_freq_hz(mid_hz)
-}
-
-/// Computes Fritsch-Carlson monotone cubic Hermite tangents directly into `out` (zero temporary
-/// heap allocations). Guarantees exact point interpolation with zero overshoot or peak-shaving
-/// at sharp local extrema (`out[i] = 0` at every peak and valley).
-///
-/// When `vertical == false`, treats `x` as strictly increasing (`dy/dx`); when `vertical == true`,
-/// treats `y` as strictly increasing (`dx/dy`).
-pub(crate) fn compute_monotone_tangents_into(pts: &[(f32, f32)], vertical: bool, out: &mut [f32]) {
-    let n = pts.len();
-    debug_assert!(out.len() >= n);
-    if n < 2 {
-        for v in out.iter_mut().take(n) {
-            *v = 0.0;
-        }
-        return;
-    }
-
-    let secant = |a: (f32, f32), b: (f32, f32)| -> f32 {
-        let (dx, dy) = if vertical {
-            (b.1 - a.1, b.0 - a.0)
-        } else {
-            (b.0 - a.0, b.1 - a.1)
-        };
-        if dx.abs() > 1e-5 { dy / dx } else { 0.0 }
-    };
-
-    let mut prev_s = secant(pts[0], pts[1]);
-    out[0] = prev_s;
-    for i in 1..n - 1 {
-        let next_s = secant(pts[i], pts[i + 1]);
-        out[i] = if prev_s * next_s > 0.0 {
-            (2.0 * prev_s * next_s) / (prev_s + next_s)
-        } else {
-            // Exact local extremum (peak or valley): horizontal tangent -> zero overshoot!
-            0.0
-        };
-        prev_s = next_s;
-    }
-    out[n - 1] = prev_s;
-
-    // Fritsch-Carlson overshoot clamp (`alpha^2 + beta^2 <= 9`)
-    for i in 0..n - 1 {
-        let s = secant(pts[i], pts[i + 1]);
-        if s.abs() < 1e-6 {
-            out[i] = 0.0;
-            out[i + 1] = 0.0;
-        } else {
-            let a = out[i] / s;
-            let b = out[i + 1] / s;
-            let r2 = a * a + b * b;
-            if r2 > 9.0 {
-                let tau = 3.0 / r2.sqrt();
-                out[i] = tau * a * s;
-                out[i + 1] = tau * b * s;
-            }
-        }
-    }
-}
-
-/// Traces an exact-interpolating monotone cubic Hermite curve using precomputed `tangents`
-/// (allowing a curve's fill and stroke passes to share one tangent pass with zero extra math).
-pub(crate) fn trace_exact_curve_with_tangents(
-    pb: &mut PathBuilder,
-    pts: &[(f32, f32)],
-    tangents: &[f32],
-    smooth: Option<&[f32]>,
-    default_smooth: f32,
-    vertical: bool,
-    move_first: bool,
-) {
-    let n = pts.len();
-    if n == 0 {
-        return;
-    }
-    if move_first {
-        pb.move_to(point(px(pts[0].0), px(pts[0].1)));
-    } else {
-        pb.line_to(point(px(pts[0].0), px(pts[0].1)));
-    }
-    if n == 1 {
-        return;
-    }
-    if n == 2 {
-        pb.line_to(point(px(pts[1].0), px(pts[1].1)));
-        return;
-    }
-
-    for i in 0..n - 1 {
-        let (x0, y0) = pts[i];
-        let (x1, y1) = pts[i + 1];
-        let k = smooth
-            .and_then(|s| s.get(i).zip(s.get(i + 1)).map(|(a, b)| 0.5 * (a + b)))
-            .unwrap_or(default_smooth)
-            .clamp(0.0, 1.0);
-        let (c1x, c1y, c2x, c2y) = if vertical {
-            let h = ((y1 - y0) / 3.0) * k;
-            (x0 + tangents[i] * h, y0 + h, x1 - tangents[i + 1] * h, y1 - h)
-        } else {
-            let h = ((x1 - x0) / 3.0) * k;
-            (x0 + h, y0 + tangents[i] * h, x1 - h, y1 - tangents[i + 1] * h)
-        };
-        pb.cubic_bezier_to(
-            point(px(x1), px(y1)),
-            point(px(c1x), px(c1y)),
-            point(px(c2x), px(c2y)),
-        );
-    }
 }
 
 /// DPI-aware ultra-fine hairline width (logical px) for continuous raw-bin FFT contour curves
@@ -1158,25 +1086,19 @@ pub fn render_spectrum_canvas(
                         pal.accent.alpha(lerp_f32(0.50, 0.62, d)),
                     ));
                     // Crisp marker dot on the inspected crest
-                    window.paint_quad(PaintQuad {
-                        bounds: Bounds::new(
-                            point(px(probe_x - 2.5), px(probe_y - 2.5)),
-                            size(px(5.0), px(5.0)),
-                        ),
-                        corner_radii: Corners::all(px(2.5)),
-                        background: lerp_color(pal.accent, Hsla::white(), lerp_f32(0.20, 0.55, d))
-                            .into(),
-                        border_widths: Edges::default(),
-                        border_color: transparent_black(),
-                        border_style: BorderStyle::Solid,
-                    });
+                    paint_circle(
+                        window,
+                        probe_x,
+                        probe_y,
+                        2.5,
+                        lerp_color(pal.accent, Hsla::white(), lerp_f32(0.20, 0.55, d)),
+                    );
 
                     let mut pfont = font.clone();
                     pfont.weight = FontWeight::BOLD;
                     let shaped = shape_canvas_line(window, readout, 10.5, &pfont, pal.text);
                     let tw: f32 = shaped.width.into();
                     let pill_w = tw + 14.0;
-                    let pill_h = 20.0_f32;
                     let prefer_right = probe_x + 10.0;
                     let pill_x = if prefer_right + pill_w <= x0 + area_w - 2.0 {
                         prefer_right
@@ -1190,24 +1112,8 @@ pub fn render_spectrum_canvas(
                         y0 + 4.0
                     };
 
-                    window.paint_quad(PaintQuad {
-                        bounds: Bounds::new(
-                            point(px(pill_x), px(pill_y)),
-                            size(px(pill_w), px(pill_h)),
-                        ),
-                        corner_radii: Corners::all(px(4.5)),
-                        background: pal.panel.alpha(lerp_f32(0.95, 0.93, d)).into(),
-                        border_widths: Edges::all(px(1.0)),
-                        border_color: pal.accent.alpha(lerp_f32(0.42, 0.52, d)),
-                        border_style: BorderStyle::Solid,
-                    });
-                    let _ = shaped.paint(
-                        point(px(pill_x + 7.0), px(pill_y + 3.5)),
-                        px(13.0),
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
+                    paint_hover_pill(
+                        window, cx, &shaped, pill_x, pill_y, 7.0, 20.0, 4.5, 3.5, pal, d,
                     );
                 }
             }
@@ -1335,27 +1241,37 @@ pub fn render_window_bg_bars(state: Arc<SpectrumState>, pal: Palette) -> impl In
 mod tests {
     use super::{
         BAND_HIRES_N, BAND_N, ClipLevel, HIRES_N, HIRES_SUB, HIRES_TOTAL, PEAK_HOLD_SECS,
-        SpectrumState, SplitSpectrumStyle, band_freq_bounds, compute_monotone_tangents_into,
-        compute_smooth_bar_grid, freq_grid, hires_col_freq_bounds,
+        SpectrumState, SplitSpectrumStyle, band_freq_bounds, compute_smooth_bar_grid, freq_grid,
+        hires_col_freq_bounds,
     };
 
     #[test]
-    fn monotone_hermite_preserves_exact_extrema() {
-        // Sharp isolated spike [0, 0, 20, 0, 0]: local peak & valley tangents must be strictly 0
-        // so the interpolating cubic Bezier passes verbatim through y = 20 with zero overshoot.
-        let pts = [(0.0_f32, 0.0), (1.0, 0.0), (2.0, 20.0), (3.0, 0.0), (4.0, 0.0)];
-        let mut m = [0.0_f32; 5];
-        compute_monotone_tangents_into(&pts, false, &mut m);
-        assert_eq!(m[1], 0.0);
-        assert_eq!(m[2], 0.0, "peak tangent must be zero to prevent overshoot");
-        assert_eq!(m[3], 0.0);
-
-        // Monotonic step must produce positive bounded tangents
-        let pts_mono = [(0.0_f32, 0.0), (1.0, 2.0), (2.0, 12.0), (3.0, 14.0), (4.0, 14.0)];
-        let mut m_mono = [0.0_f32; 5];
-        compute_monotone_tangents_into(&pts_mono, false, &mut m_mono);
-        assert!(m_mono[1] > 0.0 && m_mono[2] > 0.0);
-        assert_eq!(m_mono[3], 0.0);
+    fn spectrum_state_recovers_and_settles_on_nan_inputs() {
+        let mut st = SpectrumState::new(-72.0);
+        let nan_bands = [f32::NAN; BAND_N];
+        let nan_hires = [f32::INFINITY; HIRES_TOTAL];
+        st.step_with_hires(
+            f32::NAN,
+            true,
+            true,
+            &nan_bands,
+            &nan_hires,
+            96_000,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            false,
+        );
+        assert!(st.disp.iter().all(|v| v.is_finite()));
+        assert!(st.peak.iter().all(|v| v.is_finite()));
+        assert!(st.hires_disp.iter().all(|v| v.is_finite()));
+        assert!(st.level_l.is_finite() && st.level_r.is_finite());
+        let silence = [-72.0_f32; BAND_N];
+        let hi_sil = [-72.0_f32; HIRES_TOTAL];
+        for _ in 0..180 {
+            st.step_with_hires(1.0 / 60.0, false, false, &silence, &hi_sil, 0, 0.0, 0.0, 0.0, false);
+        }
+        assert!(st.settled);
     }
 
     #[test]

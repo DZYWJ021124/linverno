@@ -48,13 +48,14 @@ fn scan_audio_segment(
         Some(end) => (end - start_secs).max(0.1),
         None => (total_dur - start_secs).max(0.0),
     };
-    let est_frames = if seg_dur > 0.1 {
+    let unknown_dur = seg_dur <= 0.1;
+    let est_frames = if !unknown_dur {
         (seg_dur * sr) as u64
     } else {
         (sr * 240.0) as u64
     };
     let max_frames = end_secs.map(|e| ((e - start_secs).max(0.0) * sr).ceil() as u64);
-    let frames_per_bin = (est_frames / WAVE_BINS as u64).max(64);
+    let mut frames_per_bin = (est_frames / WAVE_BINS as u64).max(64);
 
     let mut peak = if collect_wave {
         vec![0.0_f32; WAVE_BINS]
@@ -109,15 +110,36 @@ fn scan_audio_segment(
                 bin_cnt += 1;
                 frame_cursor += 1;
 
-                let next_bin = ((frame_cursor / frames_per_bin) as usize).min(WAVE_BINS);
-                if next_bin > cur_bin && cur_bin < WAVE_BINS {
+                let next_bin = (frame_cursor / frames_per_bin) as usize;
+                if next_bin > cur_bin {
                     let pk_val = bin_pk.clamp(0.0, 1.0);
                     let rm_val = (bin_sq / bin_cnt.max(1) as f64).sqrt().clamp(0.0, 1.0) as f32;
-                    for b in cur_bin..next_bin.min(WAVE_BINS) {
-                        peak[b] = pk_val;
-                        rms[b] = rm_val;
+                    if unknown_dur && next_bin >= WAVE_BINS {
+                        // Unknown-duration stream exceeded 4 min estimate: fold pairs of bins in-place
+                        // and double `frames_per_bin` so the entire track fits without truncating!
+                        if cur_bin < WAVE_BINS {
+                            peak[cur_bin] = pk_val;
+                            rms[cur_bin] = rm_val;
+                        }
+                        let half = WAVE_BINS / 2;
+                        for i in 0..half {
+                            peak[i] = peak[i * 2].max(peak[i * 2 + 1]);
+                            let r0 = rms[i * 2];
+                            let r1 = rms[i * 2 + 1];
+                            rms[i] = ((r0 * r0 + r1 * r1) * 0.5).sqrt();
+                        }
+                        peak[half..].fill(0.0);
+                        rms[half..].fill(0.0);
+                        frames_per_bin = frames_per_bin.saturating_mul(2);
+                        cur_bin = ((frame_cursor / frames_per_bin) as usize).min(WAVE_BINS - 1);
+                    } else if cur_bin < WAVE_BINS {
+                        let clamped = next_bin.min(WAVE_BINS);
+                        for b in cur_bin..clamped {
+                            peak[b] = pk_val;
+                            rms[b] = rm_val;
+                        }
+                        cur_bin = clamped;
                     }
-                    cur_bin = next_bin;
                     bin_pk = 0.0;
                     bin_sq = 0.0;
                     bin_cnt = 0;
@@ -228,26 +250,34 @@ pub(super) fn spawn_waveform_scan(
     let cache_key = loudness_cache_key(&path, start_secs, end_secs);
     let cache_key_str = cache_key.to_string_lossy().to_string();
 
-    // Instant 0 ms hit from persisted `waveforms.bin` cache (saves ~10 s re-decode on DSD256!)
-    let cached_wave = if !no_save {
-        crate::waveform::cache_get(&path, &cache_key_str)
-    } else {
-        None
-    };
+    // Perform `waveforms.bin` cache lookup & optional audio decode entirely off the real-time
+    // WASAPI audio thread so gapless handoffs and loads never stall on disk I/O or deflate.
+    thread::Builder::new()
+        .name("linverno-wave-scan".into())
+        .spawn(move || {
+            if scan_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            let cached_wave = if !no_save {
+                crate::waveform::cache_get(&path, &cache_key_str)
+            } else {
+                None
+            };
 
-    if let Some(wave) = cached_wave {
-        if let Ok(mut g) = shared.lock() {
-            g.waveform = Arc::new(wave);
-            g.waveform_version = g.waveform_version.wrapping_add(1);
-            g.wave_scanning = false;
-        }
-        if !need_loudness_scan {
-            return;
-        }
-        // Still compute EBU R128 loudness silently in background without clearing the cached waveform
-        thread::Builder::new()
-            .name("linverno-lufs-scan".into())
-            .spawn(move || {
+            if scan_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+
+            if let Some(wave) = cached_wave {
+                if let Ok(mut g) = shared.lock() {
+                    g.waveform = Arc::new(wave);
+                    g.waveform_version = g.waveform_version.wrapping_add(1);
+                    g.wave_scanning = false;
+                }
+                if !need_loudness_scan {
+                    return;
+                }
+                // Still compute EBU R128 loudness silently in background without clearing cached waveform
                 let Some(res) = scan_audio_segment(
                     &path,
                     start_secs,
@@ -257,6 +287,9 @@ pub(super) fn spawn_waveform_scan(
                     false,
                     None,
                 ) else {
+                    if scan_gen.load(Ordering::Acquire) == my_gen {
+                        let _ = tx.send(Cmd::LoudnessFailed { cache_key });
+                    }
                     return;
                 };
                 if !no_save && res.lufs > -69.5 {
@@ -267,20 +300,15 @@ pub(super) fn spawn_waveform_scan(
                     lufs: res.lufs,
                     peak_db: res.peak_db,
                 });
-            })
-            .ok();
-        return;
-    }
+                return;
+            }
 
-    if let Ok(mut g) = shared.lock() {
-        g.waveform = Arc::new(WaveformData::empty());
-        g.waveform_version = g.waveform_version.wrapping_add(1);
-        g.wave_scanning = true;
-    }
+            if let Ok(mut g) = shared.lock() {
+                g.waveform = Arc::new(WaveformData::empty());
+                g.waveform_version = g.waveform_version.wrapping_add(1);
+                g.wave_scanning = true;
+            }
 
-    thread::Builder::new()
-        .name("linverno-wave-scan".into())
-        .spawn(move || {
             let mut publish_progress = |pk: &[f32], rm: &[f32], cur_bin: usize| {
                 if let Ok(mut g) = shared.lock() {
                     g.waveform = Arc::new(WaveformData {
@@ -305,6 +333,7 @@ pub(super) fn spawn_waveform_scan(
                     if let Ok(mut g) = shared.lock() {
                         g.wave_scanning = false;
                     }
+                    let _ = tx.send(Cmd::LoudnessFailed { cache_key });
                 }
                 return;
             };

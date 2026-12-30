@@ -49,7 +49,7 @@ pub enum DsdWire {
 impl DsdWire {
     /// Raw DSD bytes per channel consumed per carrier frame.
     #[inline]
-    pub const fn dsd_bytes_per_frame(self) -> usize {
+    pub(crate) const fn dsd_bytes_per_frame(self) -> usize {
         match self {
             Self::Dop24 | Self::Dop24In32 | Self::Native16 => 2,
             Self::Native32 => 4,
@@ -67,7 +67,7 @@ impl DsdWire {
 
     /// Output bytes per channel per carrier frame on the WASAPI wire.
     #[inline]
-    pub const fn wire_bytes_per_sample(self) -> usize {
+    pub(crate) const fn wire_bytes_per_sample(self) -> usize {
         match self {
             Self::Dop24 => 3,
             Self::Dop24In32 | Self::Native32 => 4,
@@ -87,13 +87,14 @@ const fn build_rev8() -> [u8; 256] {
     t
 }
 
-pub const REV8: [u8; 256] = build_rev8();
-pub const DOP_MARKER_A: u8 = 0x05;
-pub const DOP_MARKER_B: u8 = 0xFA;
+pub(crate) const REV8: [u8; 256] = build_rev8();
+pub(crate) const DOP_MARKER_A: u8 = 0x05;
+pub(crate) const DOP_MARKER_B: u8 = 0xFA;
 
 /// Packs `frames` of DSD silence into `dst` (for click-free DAC DSD lock preamble / tail padding).
-/// - DoP uses `0x69` DSD silence pattern with strictly alternating `0x05`/`0xFA` markers.
-/// - Native DSD uses `0x00` (safe true silence if misinterpreted as PCM).
+/// - Both DoP and Native DSD use the balanced `0x69` 1-bit PDM silence pattern (50% ones / 50%
+///   zeros -> 0 V DC; filling `0x00` in Native DSD is a -100% full-scale DC rail that causes loud pops).
+/// - DoP additionally wraps `0x69` with strictly alternating `0x05`/`0xFA` markers.
 pub fn pack_dsd_silence(
     wire: DsdWire,
     frames: usize,
@@ -137,7 +138,7 @@ pub fn pack_dsd_silence(
             o
         }
         DsdWire::Native32 | DsdWire::Native16 => {
-            dst[..needed].fill(0x00);
+            dst[..needed].fill(0x69);
             needed
         }
     }
@@ -190,6 +191,7 @@ impl DsdDecoder {
         let is_dsf = ext == "dsf";
         let mut file = File::open(path).map_err(|e| format!("open DSD failed: {e}"))?;
 
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let (channels, dsd_rate, lsb_first, data_start, data_len, block_size_per_ch, sample_count) =
             if is_dsf {
                 let mut hdr = [0u8; 92];
@@ -200,12 +202,20 @@ impl DsdDecoder {
                 }
                 let ch = u32::from_le_bytes(hdr[52..56].try_into().unwrap()) as usize;
                 let rate = u32::from_le_bytes(hdr[56..60].try_into().unwrap());
+                if rate < 1_000_000 {
+                    return Err(format!("invalid DSF sample rate: {rate}"));
+                }
                 let bits_per_sample = u32::from_le_bytes(hdr[60..64].try_into().unwrap());
                 let sc = u64::from_le_bytes(hdr[64..72].try_into().unwrap());
                 let blk = u32::from_le_bytes(hdr[72..76].try_into().unwrap()) as usize;
+                if blk == 0 || blk > (4 << 20) {
+                    return Err(format!("invalid DSF block size: {blk}"));
+                }
                 let data_chunk_sz = u64::from_le_bytes(hdr[84..92].try_into().unwrap());
-                let dlen = data_chunk_sz.saturating_sub(12);
-                (ch.clamp(1, 8), rate, bits_per_sample == 1, 92_u64, dlen, blk.max(1), sc)
+                let dlen = data_chunk_sz
+                    .saturating_sub(12)
+                    .min(file_len.saturating_sub(92));
+                (ch.clamp(1, 8), rate, bits_per_sample == 1, 92_u64, dlen, blk, sc)
             } else {
                 // DSDIFF (DFF)
                 let mut hdr = [0u8; 16];
@@ -218,31 +228,48 @@ impl DsdDecoder {
                 let mut ch = 2_usize;
                 let mut data_start = 0_u64;
                 let mut data_len = 0_u64;
-                let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                while file.stream_position().unwrap_or(file_len) + 12 <= file_len {
+                while file
+                    .stream_position()
+                    .ok()
+                    .and_then(|p| p.checked_add(12))
+                    .is_some_and(|p| p <= file_len)
+                {
                     let mut chdr = [0u8; 12];
                     if file.read_exact(&mut chdr).is_err() {
                         break;
                     }
                     let id = &chdr[0..4];
                     let sz = u64::from_be_bytes(chdr[4..12].try_into().unwrap());
-                    let pos = file.stream_position().unwrap_or(0);
+                    let pos = file.stream_position().unwrap_or(file_len);
+                    let next_top = pos
+                        .checked_add(sz)
+                        .and_then(|p| p.checked_add(sz & 1));
                     if id == b"PROP" && sz >= 4 {
                         let mut ptype = [0u8; 4];
-                        let _ = file.read_exact(&mut ptype);
-                        let end = pos + sz;
-                        while file.stream_position().unwrap_or(end) + 12 <= end {
+                        if file.read_exact(&mut ptype).is_err() {
+                            break;
+                        }
+                        let end = pos.saturating_add(sz).min(file_len);
+                        while file
+                            .stream_position()
+                            .ok()
+                            .and_then(|p| p.checked_add(12))
+                            .is_some_and(|p| p <= end)
+                        {
                             let mut sub = [0u8; 12];
                             if file.read_exact(&mut sub).is_err() {
                                 break;
                             }
                             let sid = &sub[0..4];
                             let ssz = u64::from_be_bytes(sub[4..12].try_into().unwrap());
-                            let spos = file.stream_position().unwrap_or(0);
+                            let spos = file.stream_position().unwrap_or(end);
                             if sid == b"FS  " && ssz >= 4 {
                                 let mut b = [0u8; 4];
                                 if file.read_exact(&mut b).is_ok() {
-                                    rate = u32::from_be_bytes(b);
+                                    let r = u32::from_be_bytes(b);
+                                    if r >= 1_000_000 {
+                                        rate = r;
+                                    }
                                 }
                             } else if sid == b"CHNL" && ssz >= 2 {
                                 let mut b = [0u8; 2];
@@ -250,17 +277,38 @@ impl DsdDecoder {
                                     ch = (u16::from_be_bytes(b) as usize).clamp(1, 8);
                                 }
                             }
-                            let _ = file.seek(SeekFrom::Start(spos + ssz + (ssz & 1)));
+                            let Some(next_sub) = spos
+                                .checked_add(ssz)
+                                .and_then(|p| p.checked_add(ssz & 1))
+                            else {
+                                break;
+                            };
+                            if next_sub <= spos || next_sub > end {
+                                break;
+                            }
+                            if file.seek(SeekFrom::Start(next_sub)).is_err() {
+                                break;
+                            }
                         }
-                        let _ = file.seek(SeekFrom::Start(end + (sz & 1)));
+                        let Some(nt) = next_top else {
+                            break;
+                        };
+                        if nt <= pos || nt > file_len || file.seek(SeekFrom::Start(nt)).is_err() {
+                            break;
+                        }
                     } else if id == b"DSD " {
                         data_start = pos;
-                        data_len = sz;
+                        data_len = sz.min(file_len.saturating_sub(pos));
                         break;
                     } else if id == b"DST " {
                         return Err("DST compressed DSD is not supported".into());
                     } else {
-                        let _ = file.seek(SeekFrom::Start(pos + sz + (sz & 1)));
+                        let Some(nt) = next_top else {
+                            break;
+                        };
+                        if nt <= pos || nt > file_len || file.seek(SeekFrom::Start(nt)).is_err() {
+                            break;
+                        }
                     }
                 }
                 if data_start == 0 || data_len == 0 {
@@ -277,7 +325,7 @@ impl DsdDecoder {
             r if r >= 5_500_000 => 128,
             _ => 64,
         };
-        let decim_bytes = (decim_bits / 8).max(4);
+        let decim_bytes = decim_bits / 8;
         let pcm_rate = (dsd_rate / decim_bits as u32).max(44_100);
         let total_dsd_bytes_per_ch = (sample_count / 8).min(data_len / channels as u64);
 
@@ -726,6 +774,10 @@ mod tests {
         assert_eq!(pack_dsd_silence(DsdWire::Dop24In32, 2, 2, &mut buf32, &mut phase), 16);
         assert_eq!(&buf32[0..4], &[0x00, 0x69, 0x69, 0x05]);
         assert_eq!(&buf32[8..12], &[0x00, 0x69, 0x69, 0xFA]);
+
+        let mut nat32 = [0u8; 2 * 2 * 4];
+        assert_eq!(pack_dsd_silence(DsdWire::Native32, 2, 2, &mut nat32, &mut phase), 16);
+        assert!(nat32.iter().all(|&b| b == 0x69));
     }
 
     #[test]

@@ -69,6 +69,7 @@ pub(super) struct ActiveStream {
     pub(super) pcm_lookahead: VecDeque<f32>,
     pub(super) dsd_lookahead: VecDeque<u8>,
     pub(super) source_eof: bool,
+    pub(super) eof_drain_rem: Option<usize>,
     // Polyphase Kaiser-windowed Sinc resampler + reusable zero-alloc scratch buffers
     pub(super) resampler: Option<SincResampler>,
     pub(super) raw_scratch: Vec<f32>,
@@ -137,6 +138,7 @@ impl ActiveStream {
                 0
             }),
             source_eof: false,
+            eof_drain_rem: None,
             resampler: None,
             raw_scratch: Vec::with_capacity(8192 * out_channels.max(2)),
             downmix_scratch: Vec::with_capacity(2048),
@@ -232,9 +234,17 @@ impl ActiveStream {
         if let Some(ref mut rs) = self.resampler {
             rs.reset();
         }
+        // Preserve DoP 1.1 alternating marker parity at the WASAPI wire edge when discarding
+        // pre-encoded lookahead frames on seek/pause so the DAC never loses DoP lock.
+        if matches!(self.dsd_wire, Some(DsdWire::Dop24 | DsdWire::Dop24In32))
+            && (self.dsd_lookahead_frames() & 1 != 0)
+        {
+            self.dop_marker_phase = !self.dop_marker_phase;
+        }
         self.pcm_lookahead.clear();
         self.dsd_lookahead.clear();
         self.source_eof = false;
+        self.eof_drain_rem = None;
         self.shared_pad_t.set(None);
         if let Some(ref mut g) = self.active_scan_guard {
             g.reset_filters();
@@ -416,8 +426,15 @@ impl ActiveStream {
             }
             (got, hit_eof)
         } else {
-            let fold_before_rs = src_ch > 2 && out_ch == 2;
-            let rs_ch = if fold_before_rs { 2 } else { src_ch };
+            let fold_to_stereo = src_ch > 2 && out_ch == 2;
+            let fold_to_mono = src_ch > 1 && out_ch == 1;
+            let rs_ch = if fold_to_stereo {
+                2
+            } else if fold_to_mono {
+                1
+            } else {
+                src_ch
+            };
             let need_new = self
                 .resampler
                 .as_ref()
@@ -444,12 +461,30 @@ impl ActiveStream {
                 let (got_in, src_eof) =
                     Self::read_source_clamped(&mut self.raw_scratch, source, 1024, end_secs);
                 if got_in > 0 {
-                    if fold_before_rs {
+                    if fold_to_stereo {
                         let need_dm = got_in * 2;
                         if self.downmix_scratch.len() < need_dm {
                             self.downmix_scratch.resize(need_dm, 0.0);
                         }
-                        downmix_to_stereo(&self.raw_scratch, src_ch, &mut self.downmix_scratch, got_in);
+                        downmix_to_stereo(
+                            &self.raw_scratch,
+                            src_ch,
+                            &mut self.downmix_scratch,
+                            got_in,
+                        );
+                        rs.push_input(&self.downmix_scratch, got_in);
+                    } else if fold_to_mono {
+                        if self.downmix_scratch.len() < got_in {
+                            self.downmix_scratch.resize(got_in, 0.0);
+                        }
+                        let inv = 1.0 / src_ch as f32;
+                        for f in 0..got_in {
+                            let mut sum = 0.0_f32;
+                            for c in 0..src_ch {
+                                sum += self.raw_scratch[f * src_ch + c];
+                            }
+                            self.downmix_scratch[f] = sum * inv;
+                        }
                         rs.push_input(&self.downmix_scratch, got_in);
                     } else {
                         rs.push_input(&self.raw_scratch, got_in);
@@ -521,6 +556,7 @@ impl ActiveStream {
                 if can_chain {
                     if let Some(next) = preloaded.take() {
                         let boundary_frames = self.pcm_lookahead_frames();
+                        let prev_end_secs = *cur_end_secs;
                         let rate_changed = next.source.sample_rate() != source.sample_rate();
                         *source = next.source;
                         *cur_end_secs = next.end_secs;
@@ -544,6 +580,7 @@ impl ActiveStream {
                         *pending_gapless = Some(PendingGapless {
                             boundary_frames,
                             prev_dur_secs: cur_dur_secs,
+                            prev_end_secs,
                             track_seq: next.track_seq,
                             path: next.path,
                             rg_gain_db: next.rg_gain_db,
@@ -567,12 +604,13 @@ impl ActiveStream {
         }
     }
 
-    /// Tops up the bit-perfect DSD wire lookahead queue and feeds its 44.1 kHz CIC3 monitor tap to FFT.
-    /// Zero heap allocations (reuses `self.tmp_wire`).
+    /// Tops up the bit-perfect DSD wire lookahead queue and feeds its 44.1 kHz CIC3 monitor tap to FFT,
+    /// respecting optional CUE `end_secs`. Zero heap allocations (reuses `self.tmp_wire`).
     fn top_up_dsd(
         &mut self,
         dsd: &mut crate::audio::dsd::DsdDecoder,
         wire: DsdWire,
+        end_secs: Option<f64>,
         min_frames: usize,
         tap_f32: &mut Vec<f32>,
         fft: &mut FftAnalyzer,
@@ -581,7 +619,24 @@ impl ActiveStream {
         let frame_bytes = self.block_align;
         let tap_ch = dsd.channels().clamp(1, 2);
         while !self.source_eof && self.dsd_lookahead_frames() < min_frames {
-            let need = (min_frames - self.dsd_lookahead_frames()).max(512);
+            let mut need = (min_frames - self.dsd_lookahead_frames()).max(512);
+            let mut hit_end = false;
+            if let Some(end) = end_secs {
+                let rem_secs = end - dsd.position_secs();
+                if rem_secs <= 0.0 {
+                    self.source_eof = true;
+                    break;
+                }
+                let rem_frames = (rem_secs * self.out_rate.max(1) as f64).ceil() as usize;
+                if rem_frames <= need {
+                    need = rem_frames;
+                    hit_end = true;
+                }
+            }
+            if need == 0 {
+                self.source_eof = true;
+                break;
+            }
             let need_bytes = need * frame_bytes;
             if self.tmp_wire.len() < need_bytes {
                 self.tmp_wire.resize(need_bytes, 0);
@@ -601,7 +656,7 @@ impl ActiveStream {
                     fft.push_interleaved(tap_f32, tap_ch);
                 }
             }
-            if got < need {
+            if got < need || (hit_end && got == need) {
                 self.source_eof = true;
                 break;
             }
@@ -609,7 +664,7 @@ impl ActiveStream {
     }
 
     /// Pulls `n_out_frames` through the zero-phase lookahead queue and writes to WASAPI.
-    /// Returns `Ok((eof, frames_written, gapless_crossed))` or `Err(...)` if the audio device disconnected.
+    /// Returns `Ok((eof_drained, gapless_crossed))` or `Err(...)` if the audio device disconnected.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fill_and_write(
         &mut self,
@@ -628,14 +683,15 @@ impl ActiveStream {
         norm_gain_cur: &mut f32,
         norm_gain_target: f32,
         fade_in_rem: &mut usize,
+        fade_in_total: usize,
         fade_out_rem: &mut usize,
         fade_out_total: usize,
         out_f32: &mut Vec<f32>,
         out_bytes: &mut Vec<u8>,
         fft: &mut FftAnalyzer,
-    ) -> Result<(bool, usize, bool), String> {
+    ) -> Result<(bool, bool), String> {
         if n_out_frames == 0 {
-            return Ok((false, 0, false));
+            return Ok((false, false));
         }
 
         let lookahead_target = self.lookahead_target_frames();
@@ -646,6 +702,23 @@ impl ActiveStream {
                 let out_ch = self.out_channels;
                 let frame_bytes = self.block_align;
                 out_bytes.resize(n_out_frames * frame_bytes, 0);
+
+                if let Some(drain_rem) = self.eof_drain_rem {
+                    pack_dsd_silence(
+                        wire,
+                        n_out_frames,
+                        out_ch,
+                        out_bytes,
+                        &mut self.dop_marker_phase,
+                    );
+                    self.render_client
+                        .write_to_device(out_bytes, None)
+                        .map_err(|e| format!("WASAPI write failed: {e}"))?;
+                    self.shared_pad_t.set(None);
+                    let next_rem = drain_rem.saturating_sub(n_out_frames);
+                    self.eof_drain_rem = Some(next_rem);
+                    return Ok((next_rem == 0, false));
+                }
 
                 let mut off_frames = 0_usize;
                 if self.preamble_frames > 0 {
@@ -662,17 +735,21 @@ impl ActiveStream {
                 }
 
                 let rem_frames = n_out_frames - off_frames;
-                let mut eof = false;
-                let mut written_data = 0_usize;
                 if self.preamble_frames == 0 && rem_frames > 0 {
-                    self.top_up_dsd(dsd, wire, rem_frames + lookahead_target, out_f32, fft);
+                    self.top_up_dsd(
+                        dsd,
+                        wire,
+                        *cur_end_secs,
+                        rem_frames + lookahead_target,
+                        out_f32,
+                        fft,
+                    );
                     let pop_frames = rem_frames.min(self.dsd_lookahead_frames());
                     let pop_bytes = pop_frames * frame_bytes;
                     let dst_off = off_frames * frame_bytes;
                     for b in &mut out_bytes[dst_off..dst_off + pop_bytes] {
                         *b = self.dsd_lookahead.pop_front().unwrap_or(0);
                     }
-                    written_data = pop_frames;
                     if pop_frames < rem_frames {
                         let tail = rem_frames - pop_frames;
                         pack_dsd_silence(
@@ -684,7 +761,8 @@ impl ActiveStream {
                         );
                     }
                     if self.source_eof && self.dsd_lookahead.is_empty() {
-                        eof = true;
+                        // Drain queued WASAPI buffer + tail silence before stopping the endpoint
+                        self.eof_drain_rem = Some(self.buffer_frames.max(n_out_frames));
                     }
                 }
 
@@ -692,7 +770,7 @@ impl ActiveStream {
                     .write_to_device(out_bytes, None)
                     .map_err(|e| format!("WASAPI write failed: {e}"))?;
                 self.shared_pad_t.set(None);
-                return Ok((eof, off_frames + written_data, false));
+                return Ok((false, false));
             }
         }
 
@@ -708,7 +786,23 @@ impl ActiveStream {
             self.render_client
                 .write_to_device(out_bytes, None)
                 .map_err(|e| format!("WASAPI write failed: {e}"))?;
-            return Ok((false, 0, false));
+            self.shared_pad_t.set(None);
+            return Ok((false, false));
+        }
+
+        // Draining final WASAPI hardware buffer at natural EOF so last 10–40 ms never gets clipped
+        if !fading_out {
+            if let Some(drain_rem) = self.eof_drain_rem {
+                out_bytes.resize(n_out_frames * self.block_align, 0);
+                out_bytes.fill(0);
+                self.render_client
+                    .write_to_device(out_bytes, None)
+                    .map_err(|e| format!("WASAPI write failed: {e}"))?;
+                self.shared_pad_t.set(None);
+                let next_rem = drain_rem.saturating_sub(n_out_frames);
+                self.eof_drain_rem = Some(next_rem);
+                return Ok((next_rem == 0, false));
+            }
         }
 
         let mut no_preload = None;
@@ -783,8 +877,10 @@ impl ActiveStream {
             }
         }
 
-        let eof = !fading_out && self.source_eof && self.pcm_lookahead.is_empty();
-        let written_frames = pop_frames;
+        if !fading_out && self.source_eof && self.pcm_lookahead.is_empty() {
+            // Queue hardware drain so the final audio frames play out of the DAC before `stop_stream()`
+            self.eof_drain_rem = Some(self.buffer_frames.max(n_out_frames));
+        }
 
         // Check whether integer TPDF dithering is needed BEFORE the gain loop:
         // bypassed cleanly when output is IEEE float OR 1:1 native-rate unity-gain bit-exact!
@@ -811,6 +907,7 @@ impl ActiveStream {
             boundary_norm,
             snap_norm_immediate,
             fade_in_rem,
+            fade_in_total,
             fade_out_rem,
             fade_out_total,
         );
@@ -838,7 +935,7 @@ impl ActiveStream {
             .write_to_device(out_bytes, None)
             .map_err(|e| format!("WASAPI write failed: {e}"))?;
         self.shared_pad_t.set(None);
-        Ok((eof, written_frames, gapless_crossed))
+        Ok((false, gapless_crossed))
     }
 
     /// Pre-fills the initial endpoint buffer if needed, drains any stale event signal, and starts
@@ -860,6 +957,7 @@ impl ActiveStream {
         norm_gain_cur: &mut f32,
         norm_gain_target: f32,
         fade_in_rem: &mut usize,
+        fade_in_total: usize,
         out_f32: &mut Vec<f32>,
         out_bytes: &mut Vec<u8>,
         fft: &mut FftAnalyzer,
@@ -876,7 +974,7 @@ impl ActiveStream {
                 as usize;
             if avail > 0 {
                 let mut zero_fade_out = 0_usize;
-                let (_, _, crossed) = self.fill_and_write(
+                let (_, crossed) = self.fill_and_write(
                     source,
                     cur_end_secs,
                     cur_dur_secs,
@@ -892,6 +990,7 @@ impl ActiveStream {
                     norm_gain_cur,
                     norm_gain_target,
                     fade_in_rem,
+                    fade_in_total,
                     &mut zero_fade_out,
                     0,
                     out_f32,
@@ -931,6 +1030,7 @@ pub(super) fn apply_pcm_gain_and_boundary(
     boundary_norm: Option<(usize, f32)>,
     snap_norm_immediate: bool,
     fade_in_rem: &mut usize,
+    fade_in_total: usize,
     fade_out_rem: &mut usize,
     fade_out_total: usize,
 ) -> bool {
@@ -989,7 +1089,8 @@ pub(super) fn apply_pcm_gain_and_boundary(
         }
 
         let fade_in = if *fade_in_rem > 0 {
-            let g = 1.0 - (*fade_in_rem as f32 / 512.0);
+            let denom = fade_in_total.max(*fade_in_rem).max(1) as f32;
+            let g = 1.0 - (*fade_in_rem as f32 / denom);
             *fade_in_rem -= 1;
             g.clamp(0.0, 1.0)
         } else {
@@ -1008,11 +1109,16 @@ pub(super) fn apply_pcm_gain_and_boundary(
         };
         let g = *volume_cur * *norm_gain_cur * fade_in * fade_out;
         for c in 0..out_ch {
-            let scaled = out_f32[f * out_ch + c] * g;
+            let raw = out_f32[f * out_ch + c];
+            let scaled = if raw.is_finite() { raw * g } else { 0.0 };
             if !fading_out && scaled.abs() > 1.0001 {
                 out_clipped = true;
             }
-            out_f32[f * out_ch + c] = scaled.clamp(-1.0, 1.0);
+            out_f32[f * out_ch + c] = if scaled.is_finite() {
+                scaled.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
         }
     }
     out_clipped

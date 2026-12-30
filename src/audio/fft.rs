@@ -10,10 +10,10 @@ use crate::spectrum::{
 };
 use crate::stereo::{STEREO_BINS, STEREO_HI_HZ, STEREO_LO_HZ, StereoFrame};
 
-/// Ring buffer holds 65536 mono samples (~1.48 s @ 44.1 kHz, ~682 ms @ 96 kHz, ~341 ms @ 192 kHz),
-/// providing ample past + future lookahead headroom for exact zero-phase symmetric windows AND
-/// up to +200 ms Bluetooth A/V sync offset even at 192 kHz Hi-Res.
-pub const RING_SIZE: usize = 65536;
+/// Ring buffer holds 131072 mono samples (~2.97 s @ 44.1 kHz, ~682 ms @ 192 kHz, ~341 ms @ 384 kHz),
+/// providing full past + future lookahead headroom for exact zero-phase 16384-pt symmetric Hann
+/// windows even with +200 ms Bluetooth A/V sync offset at 192 kHz Hi-Res.
+pub const RING_SIZE: usize = 131_072;
 
 /// Standard-rate (<= 64 kHz) & Hi-Res (> 64 kHz) 3-tier symmetric Hann multi-resolution pyramid:
 /// - Low  (8192 / 16384): razor-sharp 20–450 Hz bass separation (ENBW 8.08 Hz @ 44.1k, 2× zero-padded)
@@ -145,33 +145,7 @@ impl FftTier {
                 }
             }
         }
-        // Log-domain parabolic peak refinement ONLY on true local maxima whose refined
-        // frequency `k + p` actually falls inside this band `[lo_f, hi_clamped]`.
-        // Prevents neighboring bands on a Hann lobe's shoulder from extrapolating a
-        // tone's peak out of its true reference bar.
-        if half >= 3 {
-            let k_lo = (lo_f.floor() as usize).clamp(1, half - 2);
-            let k_hi = (hi_clamped.ceil() as usize).clamp(k_lo, half - 2);
-            for k in k_lo..=k_hi {
-                let b = bin_pow[k];
-                if b > 1e-24 && b >= bin_pow[k - 1] && b >= bin_pow[k + 1] {
-                    let la = (bin_pow[k - 1] + 1e-30).ln();
-                    let lb = (b + 1e-30).ln();
-                    let lc = (bin_pow[k + 1] + 1e-30).ln();
-                    let den = la - 2.0 * lb + lc;
-                    if den < -1e-12 {
-                        let p = (0.5 * (la - lc) / den).clamp(-0.5, 0.5);
-                        let peak_f = k as f64 + p;
-                        if peak_f >= lo_f && peak_f <= hi_clamped {
-                            let est = (lb - 0.25 * (la - lc) * p).exp();
-                            if est > peak_raw {
-                                peak_raw = est;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        peak_raw = refine_local_peaks(bin_pow, lo_f, hi_clamped, peak_raw);
         let peak_p = peak_raw * self.peak_scale;
 
         // 2. Exact fractional-bin Parseval band integral (100% window-length invariant for broadband & sines)
@@ -286,32 +260,41 @@ impl FftTier {
             }
         }
 
-        // Log-domain parabolic peak refinement ONLY when the refined peak `k + p` lands strictly
-        // inside this column `[lo_f, hi_c]` (keeps needles 1 column wide & exact 0.0 dB).
-        let k_lo = (lo_f.floor() as usize).clamp(1, half - 2);
-        let k_hi = (hi_c.ceil() as usize).clamp(k_lo, half - 2);
-        for k in k_lo..=k_hi {
-            let b = bin_pow[k];
-            if b > 1e-24 && b >= bin_pow[k - 1] && b >= bin_pow[k + 1] {
-                let la = (bin_pow[k - 1] + 1e-30).ln();
-                let lb = (b + 1e-30).ln();
-                let lc = (bin_pow[k + 1] + 1e-30).ln();
-                let den = la - 2.0 * lb + lc;
-                if den < -1e-12 {
-                    let p = (0.5 * (la - lc) / den).clamp(-0.5, 0.5);
-                    let peak_f = k as f64 + p;
-                    if peak_f >= lo_f && peak_f <= hi_c {
-                        let est = (lb - 0.25 * (la - lc) * p).exp();
-                        if est > peak_raw {
-                            peak_raw = est;
-                        }
+        peak_raw = refine_local_peaks(bin_pow, lo_f, hi_c, peak_raw);
+
+        (peak_raw * self.peak_scale).max(1e-16)
+    }
+}
+
+/// Log-domain parabolic peak refinement on true local maxima whose refined bin position `k + p`
+/// falls strictly inside `[lo_f, hi_f]`.
+fn refine_local_peaks(bin_pow: &[f64], lo_f: f64, hi_f: f64, mut peak_raw: f64) -> f64 {
+    let half = bin_pow.len();
+    if half < 3 {
+        return peak_raw;
+    }
+    let k_lo = (lo_f.floor() as usize).clamp(1, half - 2);
+    let k_hi = (hi_f.ceil() as usize).clamp(k_lo, half - 2);
+    for k in k_lo..=k_hi {
+        let b = bin_pow[k];
+        if b > 1e-24 && b >= bin_pow[k - 1] && b >= bin_pow[k + 1] {
+            let la = (bin_pow[k - 1] + 1e-30).ln();
+            let lb = (b + 1e-30).ln();
+            let lc = (bin_pow[k + 1] + 1e-30).ln();
+            let den = la - 2.0 * lb + lc;
+            if den < -1e-12 {
+                let p = (0.5 * (la - lc) / den).clamp(-0.5, 0.5);
+                let peak_f = k as f64 + p;
+                if peak_f >= lo_f && peak_f <= hi_f {
+                    let est = (lb - 0.25 * (la - lc) * p).exp();
+                    if est > peak_raw {
+                        peak_raw = est;
                     }
                 }
             }
         }
-
-        (peak_raw * self.peak_scale).max(1e-16)
     }
+    peak_raw
 }
 
 #[inline]
@@ -600,10 +583,23 @@ impl FftAnalyzer {
         }
     }
 
+    #[cfg(test)]
+    pub fn compute(&mut self, sample_rate: u32, lag_from_newest: isize, full_fft: bool) {
+        self.compute_with_flags(sample_rate, lag_from_newest, full_fft, full_fft, true);
+    }
+
     /// Computes zero-phase multi-resolution spectrum & tight-window stereo/mono RMS centered at
     /// `center = total_written - lag_from_newest` (the exact sample currently hitting the DAC,
-    /// optionally led by a few ms to cancel display pipeline latency).
-    pub fn compute(&mut self, sample_rate: u32, lag_from_newest: isize, full_fft: bool) {
+    /// optionally led by a few ms to cancel display pipeline latency), plus live EBU R128 loudness
+    /// and optional Hi-Res raw-bin FFT columns.
+    pub fn compute_with_flags(
+        &mut self,
+        sample_rate: u32,
+        lag_from_newest: isize,
+        full_fft: bool,
+        compute_hires: bool,
+        publish_lufs_history: bool,
+    ) {
         if sample_rate == 0 || self.total_written == 0 {
             self.rms = 0.0;
             self.rms_l = 0.0;
@@ -652,10 +648,15 @@ impl FftAnalyzer {
 
         // Zero-skip per-channel true flat-top clip detection across every sample played since last
         // compute hop (>= 3 consecutive samples >= 0.999 on the same channel, plus instant latch
-        // for any post-gain > 1.0 output overload).
+        // for any post-gain > 1.0 output overload). Guard against sub-ms Shared WASAPI padding
+        // interpolation jitter so clip events are never double-counted or latched off early.
         let max_scan_back = (RING_SIZE as i64 / 4).min((sample_rate as i64).max(8192));
-        let continuous =
-            center >= self.last_scan_center && (center - self.last_scan_center) <= max_scan_back;
+        let jitter_guard = (sample_rate as i64 / 20).max(512);
+        let back_jitter = center < self.last_scan_center
+            && (self.last_scan_center - center) <= jitter_guard;
+        let continuous = back_jitter
+            || (center >= self.last_scan_center
+                && (center - self.last_scan_center) <= max_scan_back);
         let clip_start = if continuous {
             self.last_scan_center.min(center - rms_half).max(oldest)
         } else {
@@ -671,12 +672,18 @@ impl FftAnalyzer {
         } else {
             clip_start
         };
-        for idx in ev_start..clip_end {
-            if self.clip_ring[(idx as usize) & mask] == 2 {
-                self.source_clip_events = self.source_clip_events.saturating_add(1);
+        if clip_end > ev_start {
+            for idx in ev_start..clip_end {
+                if self.clip_ring[(idx as usize) & mask] == 2 {
+                    self.source_clip_events = self.source_clip_events.saturating_add(1);
+                }
             }
         }
-        self.last_event_scan_end = clip_end;
+        self.last_event_scan_end = if continuous {
+            self.last_event_scan_end.max(clip_end)
+        } else {
+            clip_end
+        };
 
         if self.pending_output_clip {
             self.pending_output_clip = false;
@@ -689,13 +696,15 @@ impl FftAnalyzer {
                 }
             }
         }
-        self.last_scan_center = center;
+        if !back_jitter {
+            self.last_scan_center = center;
+        }
 
         // Feed DAC-aligned stereo frames continuously into the live EBU R128 loudness & True Peak
         // meter (always runs cheaply during playback so switching to `LUFS` shows live history).
         // Guard against sub-ms Shared WASAPI padding-interpolation jitter so samples are never double-fed.
         self.live_loudness.set_sample_rate(sample_rate);
-        let jitter_guard = (sample_rate as i64 / 20).max(512);
+        self.live_loudness.set_publish_history(publish_lufs_history);
         if self.last_lufs_pos > 0
             && center < self.last_lufs_pos
             && (self.last_lufs_pos - center) <= jitter_guard
@@ -799,25 +808,26 @@ impl FftAnalyzer {
 
         // High-resolution raw-bin FFT spectrum (`1/60`-octave log-mapped columns) extracted directly
         // from `pow_lo` (`8192/16384`-pt Hann <= 64 kHz; `16384/32768`-pt > 64 kHz) — zero extra FFTs!
-        // Covers 20 Hz..24 kHz (`0..HIRES_N`) and auto-extends to 48 kHz (`HIRES_N..HIRES_TOTAL`)
-        // strictly when playback sample rate > 48 kHz.
-        let hires_len = if sample_rate > 48_000 {
-            HIRES_TOTAL
-        } else {
-            HIRES_N
-        };
-        for j in 0..hires_len {
-            let p = t_lo.sample_hires_col_pow(
-                &self.pow_lo,
-                self.hires_lo_hz[j],
-                self.hires_mid_hz[j],
-                self.hires_hi_hz[j],
-                sample_rate,
-            );
-            self.hires_db[j] = pow_to_db(p);
-        }
-        if hires_len < HIRES_TOTAL {
-            self.hires_db[hires_len..].fill(-120.0);
+        // Skipped when neither `SPEC` nor `SPLIT + FFT` is active.
+        if compute_hires {
+            let hires_len = if sample_rate > 48_000 {
+                HIRES_TOTAL
+            } else {
+                HIRES_N
+            };
+            for j in 0..hires_len {
+                let p = t_lo.sample_hires_col_pow(
+                    &self.pow_lo,
+                    self.hires_lo_hz[j],
+                    self.hires_mid_hz[j],
+                    self.hires_hi_hz[j],
+                    sample_rate,
+                );
+                self.hires_db[j] = pow_to_db(p);
+            }
+            if hires_len < HIRES_TOTAL {
+                self.hires_db[hires_len..].fill(-120.0);
+            }
         }
     }
 
@@ -869,7 +879,7 @@ impl FftAnalyzer {
             i += step;
         }
 
-        if sum_l2 + sum_r2 < 1e-12 {
+        if !(sum_l2 + sum_r2).is_finite() || sum_l2 + sum_r2 < 1e-12 {
             self.stereo = StereoFrame::default();
             return;
         }

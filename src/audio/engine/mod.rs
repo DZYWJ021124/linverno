@@ -147,6 +147,7 @@ pub(super) enum Cmd {
     Play(u64),
     Pause(u64),
     Stop(u64),
+    Unload(u64),
     Seek(u64, f64),
     SetVolume(f32),
     SetNorm {
@@ -161,6 +162,9 @@ pub(super) enum Cmd {
         cache_key: PathBuf,
         lufs: f64,
         peak_db: f64,
+    },
+    LoudnessFailed {
+        cache_key: PathBuf,
     },
     SetExclusive(u64, bool),
     SetDsdMode(u64, DsdMode),
@@ -185,6 +189,7 @@ pub(super) struct PendingGapless {
     /// Frames remaining in `pcm_lookahead` belonging to the previous track before Track B starts.
     pub(super) boundary_frames: usize,
     pub(super) prev_dur_secs: f64,
+    pub(super) prev_end_secs: Option<f64>,
     pub(super) track_seq: usize,
     pub(super) path: PathBuf,
     pub(super) rg_gain_db: Option<f32>,
@@ -193,6 +198,15 @@ pub(super) struct PendingGapless {
     pub(super) scan_guard: Option<ProvisionalLoudnessGuard>,
     pub(super) start_secs: f64,
     pub(super) end_secs: Option<f64>,
+}
+
+#[inline]
+pub(super) fn norm_db_to_lin(db: f32) -> f32 {
+    if db.is_finite() {
+        10.0_f32.powf(db / 20.0).clamp(0.05, 4.0)
+    } else {
+        1.0
+    }
 }
 
 impl PendingGapless {
@@ -214,11 +228,11 @@ impl PendingGapless {
                 self.rg_peak,
                 target_lufs,
             );
-            return 10.0_f32.powf(db / 20.0).clamp(0.05, 4.0);
+            return norm_db_to_lin(db);
         }
         if let Some((lufs, pk)) = self.scanned_lufs {
             let db = crate::audio::loudness::normalize_gain_db(lufs, Some(pk), target_lufs);
-            return 10.0_f32.powf(db / 20.0).clamp(0.05, 4.0);
+            return norm_db_to_lin(db);
         }
         if let Some(ref guard) = self.scan_guard {
             return guard.provisional_gain_lin(target_lufs);
@@ -227,24 +241,27 @@ impl PendingGapless {
     }
 }
 
-/// Converts 0..100 slider value to perceptual linear gain (0 -> silence, 100 -> 1.0).
-pub fn slider_to_linear(pct: f32) -> f32 {
-    let p = pct.clamp(0.0, 100.0);
-    if p <= 0.5 {
-        0.0
-    } else {
-        let db = -60.0 * (1.0 - (p / 100.0).powf(0.45));
-        10.0_f32.powf(db / 20.0)
-    }
-}
-
 pub fn slider_to_db(pct: f32) -> f32 {
-    let p = pct.clamp(0.0, 100.0);
+    let p = if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     if p <= 0.5 {
         f32::NEG_INFINITY
     } else {
         let db = -60.0 * (1.0 - (p / 100.0).powf(0.45));
         if db.abs() < 0.05 { 0.0 } else { db }
+    }
+}
+
+/// Converts 0..100 slider value to perceptual linear gain (0 -> silence, 100 -> 1.0).
+pub fn slider_to_linear(pct: f32) -> f32 {
+    let db = slider_to_db(pct);
+    if !db.is_finite() {
+        0.0
+    } else {
+        10.0_f32.powf(db / 20.0)
     }
 }
 
@@ -254,6 +271,8 @@ pub struct AudioEngine {
     devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
     fft_active: Arc<AtomicBool>,
     stereo_active: Arc<AtomicBool>,
+    hires_active: Arc<AtomicBool>,
+    lufs_active: Arc<AtomicBool>,
     analysis_interval_ms: Arc<AtomicU32>,
     wave_scan_gen: Arc<AtomicU64>,
     playing_flag: Arc<AtomicBool>,
@@ -278,6 +297,8 @@ impl AudioEngine {
         let devices = Arc::new(Mutex::new(Vec::new()));
         let fft_active = Arc::new(AtomicBool::new(true));
         let stereo_active = Arc::new(AtomicBool::new(false));
+        let hires_active = Arc::new(AtomicBool::new(true));
+        let lufs_active = Arc::new(AtomicBool::new(false));
         let analysis_interval_ms = Arc::new(AtomicU32::new(6));
         let wave_scan_gen = Arc::new(AtomicU64::new(0));
         let playing_flag = Arc::new(AtomicBool::new(false));
@@ -288,6 +309,8 @@ impl AudioEngine {
         let devices_bg = devices.clone();
         let fft_bg = fft_active.clone();
         let stereo_bg = stereo_active.clone();
+        let hires_bg = hires_active.clone();
+        let lufs_bg = lufs_active.clone();
         let interval_bg = analysis_interval_ms.clone();
         let scan_gen_bg = wave_scan_gen.clone();
         let playing_bg = playing_flag.clone();
@@ -303,6 +326,8 @@ impl AudioEngine {
                     devices_bg,
                     fft_bg,
                     stereo_bg,
+                    hires_bg,
+                    lufs_bg,
                     interval_bg,
                     scan_gen_bg,
                     playing_bg,
@@ -325,6 +350,8 @@ impl AudioEngine {
             devices,
             fft_active,
             stereo_active,
+            hires_active,
+            lufs_active,
             analysis_interval_ms,
             wave_scan_gen,
             playing_flag,
@@ -363,6 +390,14 @@ impl AudioEngine {
 
     pub fn set_stereo_active(&self, active: bool) {
         self.stereo_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn set_hires_active(&self, active: bool) {
+        self.hires_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn set_lufs_active(&self, active: bool) {
+        self.lufs_active.store(active, Ordering::Relaxed);
     }
 
     /// Matches audio-thread FFT / Stereo / LUFS snapshot cadence to the active UI refresh rate
@@ -440,6 +475,11 @@ impl AudioEngine {
     pub fn stop(&self) {
         let seq = self.next_gen();
         let _ = self.tx.send(Cmd::Stop(seq));
+    }
+
+    pub fn unload(&self) {
+        let seq = self.next_gen();
+        let _ = self.tx.send(Cmd::Unload(seq));
     }
 
     pub fn seek(&self, secs: f64) {
@@ -694,6 +734,7 @@ mod tests {
             Some((boundary, track_b_gain)),
             false,
             &mut fade_in,
+            512,
             &mut fade_out,
             0,
         );
@@ -751,6 +792,7 @@ mod tests {
             Some((144, track_b_gain)),
             false,
             &mut fi,
+            512,
             &mut fo,
             0,
         );
@@ -769,6 +811,7 @@ mod tests {
             Some((44, track_b_gain)),
             false,
             &mut fi,
+            512,
             &mut fo,
             0,
         );
@@ -792,6 +835,7 @@ mod tests {
             Some((0, 0.18)),
             false,
             &mut fi,
+            512,
             &mut fo,
             0,
         );
@@ -822,6 +866,7 @@ mod tests {
             Some((boundary, 1.0)),
             false,
             &mut fi,
+            512,
             &mut fo,
             0,
         );

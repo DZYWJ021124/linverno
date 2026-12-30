@@ -138,7 +138,10 @@ impl SymphoniaSource {
             .clone();
 
         let track_id = track.id;
-        let sample_rate = audio_params.sample_rate.unwrap_or(44_100);
+        let sample_rate = audio_params
+            .sample_rate
+            .filter(|&r| r > 0)
+            .unwrap_or(44_100);
         let channels = audio_params
             .channels
             .as_ref()
@@ -146,9 +149,12 @@ impl SymphoniaSource {
             .unwrap_or(2)
             .max(1);
         let time_base = track.time_base;
-        let duration_secs = match (track.num_frames, time_base) {
-            (Some(n), Some(tb)) => (n as f64) * (tb.numer.get() as f64) / (tb.denom.get() as f64),
-            (Some(n), None) => n as f64 / sample_rate.max(1) as f64,
+        // Symphonia 0.6: `track.duration` is in `time_base` units; `track.num_frames` is in audio frames.
+        let duration_secs = match (track.duration, time_base, track.num_frames) {
+            (Some(d), Some(tb), _) if d.get() > 0 => {
+                (d.get() as f64) * (tb.numer.get() as f64) / (tb.denom.get() as f64)
+            }
+            (_, _, Some(n)) if n > 0 => n as f64 / sample_rate as f64,
             _ => 0.0,
         };
 
@@ -176,7 +182,10 @@ impl SymphoniaSource {
     }
 
     pub fn seek(&mut self, secs: f64) {
-        let secs = secs.max(0.0);
+        let mut secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+        if self.duration_secs > 0.0 {
+            secs = secs.min((self.duration_secs - 0.005).max(0.0));
+        }
         let Some(target) = Time::try_from_secs_f64(secs) else {
             return;
         };
@@ -190,12 +199,29 @@ impl SymphoniaSource {
             self.decoder.reset();
             self.pending.clear();
             self.pending_pos = 0;
-            if let Some(tb) = self.time_base {
-                let actual_s = (seeked.actual_ts.get().max(0) as f64) * (tb.numer.get() as f64)
-                    / (tb.denom.get() as f64);
-                self.frames_decoded = (actual_s * self.sample_rate as f64) as u64;
+            let actual_s = if let Some(tb) = self.time_base {
+                (seeked.actual_ts.get().max(0) as f64) * (tb.numer.get() as f64)
+                    / (tb.denom.get() as f64)
             } else {
-                self.frames_decoded = (secs * self.sample_rate as f64) as u64;
+                secs
+            };
+            self.frames_decoded = (actual_s * self.sample_rate as f64) as u64;
+
+            // Trim intra-packet lead-in frames when `seek()` landed on an earlier packet boundary
+            // (eliminates ~50–104 ms stutter on CUE-to-CUE transitions & keeps waveform/LUFS aligned).
+            let delta_s = (secs - actual_s).max(0.0);
+            if delta_s > 0.0005 && delta_s < 10.0 {
+                let mut to_skip = (delta_s * self.sample_rate as f64).round() as usize;
+                let ch = self.channels.max(1);
+                let mut discard = vec![0.0_f32; to_skip.min(2048) * ch];
+                while to_skip > 0 {
+                    let chunk = to_skip.min(discard.len() / ch);
+                    let got = self.read_frames(&mut discard[..chunk * ch]);
+                    if got == 0 {
+                        break;
+                    }
+                    to_skip = to_skip.saturating_sub(got);
+                }
             }
         }
     }
@@ -238,13 +264,19 @@ impl SymphoniaSource {
                             }
                             self.scratch.resize(n_interleaved, f32::MID);
                             audio_buf.copy_to_slice_interleaved(&mut self.scratch);
+                            for s in &mut self.scratch {
+                                if !s.is_finite() {
+                                    *s = 0.0;
+                                }
+                            }
                             let buf_ch = audio_buf.spec().channels().count().max(1);
-                            self.pending.clear();
                             self.pending_pos = 0;
                             if buf_ch == ch {
-                                self.pending.extend_from_slice(&self.scratch);
+                                std::mem::swap(&mut self.pending, &mut self.scratch);
+                                self.scratch.clear();
                             } else {
                                 // Channel count changed or mismatch: map cleanly to `ch`
+                                self.pending.clear();
                                 let n_frames = n_interleaved / buf_ch;
                                 self.pending.reserve(n_frames * ch);
                                 for f in 0..n_frames {

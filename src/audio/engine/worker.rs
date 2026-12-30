@@ -17,7 +17,10 @@ use crate::audio::loudness::{
 use super::scan::{loudness_cache_key, preload_scan_loudness, spawn_waveform_scan};
 use super::stream::ActiveStream;
 use super::wasapi_io::{MmcssGuard, enumerate_devices, should_write_after_wait};
-use super::{AudioDeviceInfo, AudioSnapshot, Cmd, PendingGapless, PreloadedTrack, SignalPathInfo};
+use super::{
+    AudioDeviceInfo, AudioSnapshot, Cmd, PendingGapless, PreloadedTrack, SignalPathInfo,
+    norm_db_to_lin,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FadeOutAction {
@@ -29,6 +32,8 @@ struct FadeOutState {
     action: FadeOutAction,
     rem: usize,
     total: usize,
+    /// Hardware buffer frames to drain with silence after `rem == 0` so the 6 ms ramp reaches the DAC.
+    drain_rem: Option<usize>,
     deadline: Instant,
 }
 
@@ -42,6 +47,8 @@ struct PlaybackWorker {
     devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
     fft_active: Arc<AtomicBool>,
     stereo_active: Arc<AtomicBool>,
+    hires_active: Arc<AtomicBool>,
+    lufs_active: Arc<AtomicBool>,
     analysis_interval_ms: Arc<AtomicU32>,
     scan_gen: Arc<AtomicU64>,
     playing_flag: Arc<AtomicBool>,
@@ -77,6 +84,7 @@ struct PlaybackWorker {
     norm_gain_cur: f32,
     norm_gain_target: f32,
     fade_in_rem: usize,
+    fade_in_total: usize,
     last_error: Option<Arc<str>>,
     last_chain: Arc<str>,
     cached_signal_path: Option<Arc<SignalPathInfo>>,
@@ -98,6 +106,8 @@ impl PlaybackWorker {
         devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
         fft_active: Arc<AtomicBool>,
         stereo_active: Arc<AtomicBool>,
+        hires_active: Arc<AtomicBool>,
+        lufs_active: Arc<AtomicBool>,
         analysis_interval_ms: Arc<AtomicU32>,
         scan_gen: Arc<AtomicU64>,
         playing_flag: Arc<AtomicBool>,
@@ -118,6 +128,8 @@ impl PlaybackWorker {
             devices,
             fft_active,
             stereo_active,
+            hires_active,
+            lufs_active,
             analysis_interval_ms,
             scan_gen,
             playing_flag,
@@ -156,6 +168,7 @@ impl PlaybackWorker {
             norm_gain_cur: 1.0,
             norm_gain_target: 1.0,
             fade_in_rem: 0,
+            fade_in_total: 512,
             last_error: None,
             last_chain: Arc::from("SHARED · DEFAULT"),
             cached_signal_path: None,
@@ -187,22 +200,23 @@ impl PlaybackWorker {
             (0.0, NormSource::BitstreamNa, 1.0)
         } else if let Some(rg) = self.cur_rg_gain {
             let db = normalize_gain_db_from_tag(rg, self.cur_rg_peak, self.norm_target_lufs);
-            let lin = 10.0_f32.powf(db / 20.0).clamp(0.05, 4.0);
-            (db, NormSource::Tag, lin)
+            (db, NormSource::Tag, norm_db_to_lin(db))
         } else if let Some((lufs, pk)) = self.cur_scanned_lufs {
             let db = normalize_gain_db(lufs, Some(pk), self.norm_target_lufs);
-            let lin = 10.0_f32.powf(db / 20.0).clamp(0.05, 4.0);
-            (db, NormSource::Scan, lin)
+            (db, NormSource::Scan, norm_db_to_lin(db))
         } else if !self.no_save {
             let cached = self.current_path.as_ref().and_then(|p| {
-                let key = loudness::cache_key_for(p, self.cur_start_secs, self.cur_end_secs);
+                let end = self
+                    .pending_gapless
+                    .as_ref()
+                    .map_or(self.cur_end_secs, |pg| pg.prev_end_secs);
+                let key = loudness::cache_key_for(p, self.cur_start_secs, end);
                 loudness::cache_get_key(p, &key)
             });
             if let Some((lufs, pk)) = cached {
                 self.cur_scanned_lufs = Some((lufs, pk));
                 let db = normalize_gain_db(lufs, Some(pk), self.norm_target_lufs);
-                let lin = 10.0_f32.powf(db / 20.0).clamp(0.05, 4.0);
-                (db, NormSource::Cache, lin)
+                (db, NormSource::Cache, norm_db_to_lin(db))
             } else {
                 (0.0, NormSource::Scanning, 1.0)
             }
@@ -251,17 +265,17 @@ impl PlaybackWorker {
                 if stopping_now {
                     g.position_secs = 0.0;
                     let dur = self.current_dur_secs();
-                    if dur > 0.0 {
-                        g.duration_secs = dur as f32;
-                    }
+                    g.duration_secs = if dur > 0.0 { dur as f32 } else { 0.0 };
                 } else if let (Some(pg), Some(s)) = (self.pending_gapless.as_ref(), self.stream.as_ref()) {
                     // During the 115 ms lookahead overlap at Track A's tail, keep progress smoothly on Track A
                     let pad = s.estimated_hw_padding_frames();
                     let rem = (pg.boundary_frames + pad) as f64 / s.out_rate.max(1) as f64;
                     g.position_secs = (pg.prev_dur_secs - rem).max(0.0) as f32;
-                    if pg.prev_dur_secs > 0.0 {
-                        g.duration_secs = pg.prev_dur_secs as f32;
-                    }
+                    g.duration_secs = if pg.prev_dur_secs > 0.0 {
+                        pg.prev_dur_secs as f32
+                    } else {
+                        0.0
+                    };
                 } else {
                     let unplayed = self
                         .stream
@@ -271,9 +285,7 @@ impl PlaybackWorker {
                     let dur = self.current_dur_secs();
                     g.position_secs =
                         (src.position_secs() - unplayed - self.cur_start_secs).max(0.0) as f32;
-                    if dur > 0.0 {
-                        g.duration_secs = dur as f32;
-                    }
+                    g.duration_secs = if dur > 0.0 { dur as f32 } else { 0.0 };
                 }
             } else {
                 g.position_secs = 0.0;
@@ -369,12 +381,106 @@ impl PlaybackWorker {
         }
     }
 
+    fn arm_fade_in(&mut self, secs: f64) {
+        let rate = self.stream.as_ref().map_or(48_000, |s| s.out_rate) as f64;
+        let frames = (rate * secs).round().clamp(128.0, 2048.0) as usize;
+        self.fade_in_rem = frames;
+        self.fade_in_total = frames;
+    }
+
+    fn start_fade_out(&mut self, action: FadeOutAction) -> bool {
+        if self.last_bit_perfect {
+            return false;
+        }
+        let Some(ref s) = self.stream else {
+            return false;
+        };
+        let fade_frames = ((s.out_rate as f64) * 0.006)
+            .round()
+            .clamp(128.0, 2048.0) as usize;
+        let buf_ms = if s.out_rate > 0 {
+            (s.buffer_frames as f64 * 1000.0 / s.out_rate as f64).ceil() as u64
+        } else {
+            30
+        };
+        self.fade_out = Some(FadeOutState {
+            action,
+            rem: fade_frames,
+            total: fade_frames,
+            drain_rem: None,
+            deadline: Instant::now() + Duration::from_millis((buf_ms * 2 + 60).max(95)),
+        });
+        true
+    }
+
+    /// If an eager gapless swap was in-flight (`self.source` already points to Track B while UI
+    /// is still on Track A), restores `self.source` and `self.cur_end_secs` back to Track A.
+    fn abort_pending_gapless_to_track_a(&mut self) {
+        if let Some(pg) = self.pending_gapless.take() {
+            self.cur_end_secs = pg.prev_end_secs;
+            if let Some(ref path) = self.current_path {
+                if let Ok(src) = AudioSource::open(path) {
+                    self.source = Some(src);
+                }
+            }
+        }
+    }
+
+    /// Commits an in-flight eager gapless swap (`self.source` is already Track B) and rewinds
+    /// Track B back to `pg.start_secs`, returning the committed `track_seq` for UI sync.
+    fn commit_pending_gapless_early(&mut self) -> Option<usize> {
+        let pg = self.pending_gapless.take()?;
+        if let Some(ref mut src) = self.source {
+            src.seek(pg.start_secs);
+        }
+        Some(self.commit_gapless_handoff(pg))
+    }
+
+    fn finish_stop(&mut self) {
+        self.playing = false;
+        self.device_lost = false;
+        self.was_playing_before_loss = false;
+        self.preload_gen.fetch_add(1, Ordering::AcqRel);
+        self.preloaded = None;
+        self.abort_pending_gapless_to_track_a();
+        if let Some(s) = self.stream.take() {
+            let _ = s.audio_client.stop_stream();
+        }
+        self.reset_idle_chain();
+        if let Some(ref mut src) = self.source {
+            src.seek(self.cur_start_secs);
+        }
+        self.fft.clear();
+        self.fft.reset_clip_counts();
+        self.fft.reset_loudness();
+    }
+
+    fn spawn_lufs_scan_if_needed(&self) {
+        if self.norm_source == NormSource::Scanning
+            && self.cur_rg_gain.is_none()
+            && self.cur_scanned_lufs.is_none()
+        {
+            if let Some(ref path) = self.current_path {
+                spawn_waveform_scan(
+                    path.clone(),
+                    self.cur_start_secs,
+                    self.cur_end_secs,
+                    self.shared.clone(),
+                    self.scan_gen.clone(),
+                    self.tx.clone(),
+                    self.no_save,
+                    true,
+                );
+            }
+        }
+    }
+
     fn try_prefill_and_start(&mut self) -> bool {
         let seg_dur = self.current_dur_secs();
+        self.arm_fade_in(0.010);
         let (Some(s), Some(src_ref)) = (self.stream.as_mut(), self.source.as_mut()) else {
             return false;
         };
-        self.fade_in_rem = 512;
         s.arm_preamble();
         match s.prefill_and_start(
             src_ref,
@@ -390,6 +496,7 @@ impl PlaybackWorker {
             &mut self.norm_gain_cur,
             self.norm_gain_target,
             &mut self.fade_in_rem,
+            self.fade_in_total,
             &mut self.out_f32,
             &mut self.out_bytes,
             &mut self.fft,
@@ -454,14 +561,19 @@ impl PlaybackWorker {
 
     /// Completes an in-flight anti-click Pause/Stop fade-out cleanly, resetting the WASAPI buffer
     /// so resume never plays stale ping-pong samples and never triggers `AUDCLNT_E_BUFFER_TOO_LARGE`.
-    fn finalize_fade_out(&mut self) {
+    fn finalize_fade_out(&mut self) -> Option<usize> {
         let Some(fo) = self.fade_out.take() else {
-            return;
+            return None;
         };
         self.playing = false;
         match fo.action {
             FadeOutAction::Pause => {
-                self.rewind_unplayed();
+                let gseq = if self.pending_gapless.is_some() {
+                    self.commit_pending_gapless_early()
+                } else {
+                    self.rewind_unplayed();
+                    None
+                };
                 if let Some(ref mut s) = self.stream {
                     let _ = s.audio_client.stop_stream();
                     let _ = s.audio_client.reset_stream();
@@ -470,37 +582,30 @@ impl PlaybackWorker {
                     s.last_write_t = None;
                 }
                 self.fft.clear();
+                gseq
             }
             FadeOutAction::Stop => {
-                self.device_lost = false;
-                self.was_playing_before_loss = false;
-                self.preload_gen.fetch_add(1, Ordering::AcqRel);
-                self.preloaded = None;
-                self.pending_gapless = None;
-                if let Some(s) = self.stream.take() {
-                    let _ = s.audio_client.stop_stream();
-                }
-                self.reset_idle_chain();
-                if let Some(ref mut src) = self.source {
-                    src.seek(self.cur_start_secs);
-                }
-                self.fft.clear();
-                self.fft.reset_clip_counts();
-                self.fft.reset_loudness();
+                self.finish_stop();
+                None
             }
         }
     }
 
     /// Stops & rewinds the active stream, negotiates a fresh WASAPI stream with current
     /// `(device_id, exclusive, dsd_mode)`, recomputes normalization, and resumes smoothly if playing.
-    fn reopen_stream_and_resume(&mut self, mark_lost_on_fail: bool) {
-        self.finalize_fade_out();
+    /// Returns any early-committed gapless `track_seq` so the caller can publish it.
+    fn reopen_stream_and_resume(&mut self, mark_lost_on_fail: bool) -> Option<usize> {
+        let mut gseq = self.finalize_fade_out();
         let was_playing = self.playing || self.was_playing_before_loss;
-        self.rewind_unplayed();
+        let had_stream_or_loss = self.stream.is_some() || self.device_lost || was_playing;
+        if self.pending_gapless.is_some() {
+            gseq = gseq.or_else(|| self.commit_pending_gapless_early());
+        } else {
+            self.rewind_unplayed();
+        }
         if let Some(s) = self.stream.take() {
             let _ = s.audio_client.stop_stream();
         }
-        self.pending_gapless = None;
         self.fft.clear();
         self.playing = false;
         self.device_lost = false;
@@ -509,16 +614,34 @@ impl PlaybackWorker {
             self.was_playing_before_loss = false;
         }
 
-        if self.source.is_some() {
+        if self.source.is_some() && had_stream_or_loss {
+            let prev_bit_perfect = self.last_bit_perfect;
             let opened = self.open_stream_into_state();
             if !opened && mark_lost_on_fail {
                 self.device_lost = true;
                 self.was_playing_before_loss = was_playing;
             }
             self.refresh_norm(true);
-            if was_playing && self.try_prefill_and_start() {
-                self.playing = true;
+            if prev_bit_perfect && !self.last_bit_perfect {
+                self.spawn_lufs_scan_if_needed();
             }
+            if was_playing {
+                if self.try_prefill_and_start() {
+                    self.playing = true;
+                    self.was_playing_before_loss = false;
+                } else if mark_lost_on_fail {
+                    self.stream = None;
+                    self.device_lost = true;
+                    self.was_playing_before_loss = true;
+                    self.last_chain = Arc::from("DEVICE DISCONNECTED");
+                    self.last_error =
+                        Some(Arc::from("Audio device disconnected · reconnecting…"));
+                    self.cached_signal_path = None;
+                }
+            }
+        } else if self.source.is_some() {
+            // Stopped with no active endpoint: update idle chain label without seizing WASAPI Exclusive
+            self.reset_idle_chain();
         } else {
             self.last_bit_perfect = false;
             self.last_error = None;
@@ -529,12 +652,14 @@ impl PlaybackWorker {
             });
             self.cached_signal_path = None;
         }
+        gseq
     }
 
     fn handle_cmd(&mut self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::Shutdown => {
-                self.finalize_fade_out();
+                self.preload_gen.fetch_add(1, Ordering::AcqRel);
+                let _ = self.finalize_fade_out();
                 if let Some(ref s) = self.stream {
                     let _ = s.audio_client.stop_stream();
                 }
@@ -549,7 +674,10 @@ impl PlaybackWorker {
                 if let Ok(mut d) = self.devices.lock() {
                     *d = enumerate_devices();
                 }
-                if self.device_id.is_none() && self.source.is_some() {
+                if self.device_id.is_none()
+                    && self.source.is_some()
+                    && (self.stream.is_some() || self.device_lost)
+                {
                     let cur_id = self.stream.as_ref().map(|s| s.device_id_actual.as_str());
                     let changed = match new_id.as_deref() {
                         Some(nid) if !nid.is_empty() => cur_id != Some(nid) || self.device_lost,
@@ -620,13 +748,38 @@ impl PlaybackWorker {
                 lufs,
                 peak_db,
             } => {
+                let end = self
+                    .pending_gapless
+                    .as_ref()
+                    .map_or(self.cur_end_secs, |pg| pg.prev_end_secs);
                 let cur_key = self
                     .current_path
                     .as_ref()
-                    .map(|p| loudness_cache_key(p, self.cur_start_secs, self.cur_end_secs));
+                    .map(|p| loudness_cache_key(p, self.cur_start_secs, end));
                 if cur_key.as_ref() == Some(&cache_key) {
                     self.cur_scanned_lufs = Some((lufs, peak_db));
                     self.refresh_norm(false);
+                    self.publish(false, None);
+                }
+            }
+            Cmd::LoudnessFailed { cache_key } => {
+                let end = self
+                    .pending_gapless
+                    .as_ref()
+                    .map_or(self.cur_end_secs, |pg| pg.prev_end_secs);
+                let cur_key = self
+                    .current_path
+                    .as_ref()
+                    .map(|p| loudness_cache_key(p, self.cur_start_secs, end));
+                if cur_key.as_ref() == Some(&cache_key)
+                    && self.norm_source == NormSource::Scanning
+                {
+                    self.norm_source = NormSource::Off;
+                    self.norm_gain_db = 0.0;
+                    self.norm_gain_target = 1.0;
+                    if let Some(ref mut s) = self.stream {
+                        s.arm_scan_guard(false);
+                    }
                     self.publish(false, None);
                 }
             }
@@ -759,7 +912,7 @@ impl PlaybackWorker {
                 initial_pos_secs,
             } => {
                 self.applied_gen = self.applied_gen.max(seq);
-                self.finalize_fade_out();
+                let _ = self.finalize_fade_out();
                 self.pending_default_switch = None;
                 if let Some(s) = self.stream.take() {
                     let _ = s.audio_client.stop_stream();
@@ -810,8 +963,18 @@ impl PlaybackWorker {
                             need_lufs,
                         );
 
-                        if auto_play && self.try_prefill_and_start() {
-                            self.playing = true;
+                        if auto_play && self.stream.is_some() {
+                            if self.try_prefill_and_start() {
+                                self.playing = true;
+                            } else {
+                                self.stream = None;
+                                self.device_lost = true;
+                                self.was_playing_before_loss = true;
+                                self.last_chain = Arc::from("DEVICE DISCONNECTED");
+                                self.last_error =
+                                    Some(Arc::from("Audio device disconnected · reconnecting…"));
+                                self.cached_signal_path = None;
+                            }
                         }
                     }
                     Err(e) => {
@@ -831,16 +994,17 @@ impl PlaybackWorker {
             }
             Cmd::Play(seq) => {
                 self.applied_gen = self.applied_gen.max(seq);
+                let mut early_gseq = None;
                 if let Some(fo) = self.fade_out.take() {
                     if fo.action == FadeOutAction::Pause && self.stream.is_some() {
                         // Resumed mid-ramp: cancel pause fade-out smoothly without stopping WASAPI!
                         self.playing = true;
-                        self.fade_in_rem = 512;
+                        self.arm_fade_in(0.010);
                         self.publish(false, None);
                         return true;
                     } else {
                         self.fade_out = Some(fo);
-                        self.finalize_fade_out();
+                        early_gseq = self.finalize_fade_out();
                     }
                 }
                 if self.source.is_some() && !self.playing {
@@ -855,6 +1019,7 @@ impl PlaybackWorker {
                         if self.try_prefill_and_start() {
                             self.playing = true;
                             self.device_lost = false;
+                            self.was_playing_before_loss = false;
                         } else {
                             self.stream = None;
                             self.device_lost = true;
@@ -866,7 +1031,7 @@ impl PlaybackWorker {
                         }
                     }
                 }
-                self.publish(false, None);
+                self.publish(false, early_gseq);
             }
             Cmd::Pause(seq) => {
                 self.applied_gen = self.applied_gen.max(seq);
@@ -875,28 +1040,30 @@ impl PlaybackWorker {
                     self.publish(false, None);
                     return true;
                 }
+                let mut early_gseq = None;
                 if self.playing {
-                    if !self.last_bit_perfect {
-                        if let Some(ref s) = self.stream {
-                            let fade_frames = ((s.out_rate as f64) * 0.006)
-                                .round()
-                                .clamp(128.0, 2048.0) as usize;
-                            self.fade_out = Some(FadeOutState {
-                                action: FadeOutAction::Pause,
-                                rem: fade_frames,
-                                total: fade_frames,
-                                deadline: Instant::now() + Duration::from_millis(55),
-                            });
-                            self.publish(false, None);
-                            return true;
-                        }
+                    if self.start_fade_out(FadeOutAction::Pause) {
+                        self.publish(false, None);
+                        return true;
                     }
+                    // Bit-perfect DSD pause: rewind & reset WASAPI + lookahead cleanly so resume
+                    // re-prefills with aligned DoP markers and fresh preamble (never double-locks).
                     self.playing = false;
-                    if let Some(ref s) = self.stream {
-                        let _ = s.audio_client.stop_stream();
+                    if self.pending_gapless.is_some() {
+                        early_gseq = self.commit_pending_gapless_early();
+                    } else {
+                        self.rewind_unplayed();
                     }
+                    if let Some(ref mut s) = self.stream {
+                        let _ = s.audio_client.stop_stream();
+                        let _ = s.audio_client.reset_stream();
+                        s.reset_resampler();
+                        s.needs_prefill = true;
+                        s.last_write_t = None;
+                    }
+                    self.fft.clear();
                 }
-                self.publish(false, None);
+                self.publish(false, early_gseq);
             }
             Cmd::Stop(seq) => {
                 self.applied_gen = self.applied_gen.max(seq);
@@ -906,44 +1073,46 @@ impl PlaybackWorker {
                     self.publish(false, None);
                     return true;
                 }
-                if self.playing && !self.last_bit_perfect {
-                    if let Some(ref s) = self.stream {
-                        let fade_frames = ((s.out_rate as f64) * 0.006)
-                            .round()
-                            .clamp(128.0, 2048.0) as usize;
-                        self.fade_out = Some(FadeOutState {
-                            action: FadeOutAction::Stop,
-                            rem: fade_frames,
-                            total: fade_frames,
-                            deadline: Instant::now() + Duration::from_millis(55),
-                        });
-                        self.publish(false, None);
-                        return true;
-                    }
+                if self.playing && self.start_fade_out(FadeOutAction::Stop) {
+                    self.publish(false, None);
+                    return true;
                 }
-                self.playing = false;
-                self.device_lost = false;
-                self.preload_gen.fetch_add(1, Ordering::AcqRel);
-                self.preloaded = None;
-                self.pending_gapless = None;
-                if let Some(s) = self.stream.take() {
-                    let _ = s.audio_client.stop_stream();
+                self.finish_stop();
+                self.publish(false, None);
+            }
+            Cmd::Unload(seq) => {
+                self.applied_gen = self.applied_gen.max(seq);
+                self.fade_out = None;
+                self.scan_gen.fetch_add(1, Ordering::AcqRel);
+                self.finish_stop();
+                self.source = None;
+                self.current_path = None;
+                self.cur_start_secs = 0.0;
+                self.cur_end_secs = None;
+                self.cur_rg_gain = None;
+                self.cur_rg_peak = None;
+                self.cur_scanned_lufs = None;
+                self.norm_gain_db = 0.0;
+                self.norm_source = NormSource::Off;
+                self.norm_gain_target = 1.0;
+                self.norm_gain_cur = 1.0;
+                if let Ok(mut g) = self.shared.lock() {
+                    g.waveform = Arc::new(crate::waveform::WaveformData::empty());
+                    g.waveform_version = g.waveform_version.wrapping_add(1);
+                    g.wave_scanning = false;
                 }
-                self.reset_idle_chain();
-                if let Some(ref mut src) = self.source {
-                    src.seek(self.cur_start_secs);
-                }
-                self.fft.clear();
-                self.fft.reset_clip_counts();
-                self.fft.reset_loudness();
                 self.publish(false, None);
             }
             Cmd::Seek(seq, secs) => {
                 self.applied_gen = self.applied_gen.max(seq);
-                self.finalize_fade_out();
-                self.pending_gapless = None;
+                let early_gseq = self.finalize_fade_out();
+                self.abort_pending_gapless_to_track_a();
                 if let Some(ref mut src) = self.source {
-                    src.seek(self.cur_start_secs + secs.max(0.0));
+                    let mut target = self.cur_start_secs + secs.max(0.0);
+                    if let Some(end) = self.cur_end_secs {
+                        target = target.min((end - 0.005).max(self.cur_start_secs));
+                    }
+                    src.seek(target);
                     if let Some(ref mut s) = self.stream {
                         s.reset_resampler();
                         s.arm_preamble();
@@ -953,40 +1122,42 @@ impl PlaybackWorker {
                             s.last_write_t = None;
                         }
                     }
-                    self.fade_in_rem = 256;
+                    self.arm_fade_in(0.005);
                     self.fft.clear();
                     self.fft.reset_loudness();
                 }
-                self.publish(false, None);
+                self.publish(false, early_gseq);
             }
             Cmd::SetExclusive(seq, want) => {
                 self.applied_gen = self.applied_gen.max(seq);
+                let mut gseq = None;
                 if self.exclusive != want {
                     self.exclusive = want;
-                    self.reopen_stream_and_resume(false);
+                    gseq = self.reopen_stream_and_resume(false);
                 }
-                self.publish(false, None);
+                self.publish(false, gseq);
             }
             Cmd::SetDsdMode(seq, want_mode) => {
                 self.applied_gen = self.applied_gen.max(seq);
+                let mut gseq = None;
                 if self.dsd_mode != want_mode {
                     self.dsd_mode = want_mode;
                     if self.source.as_ref().is_some_and(|s| s.is_dsd()) {
-                        self.reopen_stream_and_resume(false);
+                        gseq = self.reopen_stream_and_resume(false);
                     }
                 }
-                self.publish(false, None);
+                self.publish(false, gseq);
             }
             Cmd::SelectDevice(seq, id) => {
                 self.applied_gen = self.applied_gen.max(seq);
                 self.pending_default_switch = None;
                 self.device_id = id;
-                if self.current_path.is_some() && self.source.is_some() {
-                    self.reopen_stream_and_resume(true);
+                let gseq = if self.current_path.is_some() && self.source.is_some() {
+                    self.reopen_stream_and_resume(true)
                 } else {
-                    self.reopen_stream_and_resume(false);
-                }
-                self.publish(false, None);
+                    self.reopen_stream_and_resume(false)
+                };
+                self.publish(false, gseq);
             }
         }
         true
@@ -998,9 +1169,22 @@ impl PlaybackWorker {
             *d = fresh;
         }
         if self.open_stream_into_state() {
-            self.device_lost = false;
-            if self.was_playing_before_loss && self.try_prefill_and_start() {
-                self.playing = true;
+            self.refresh_norm(true);
+            if self.was_playing_before_loss {
+                if self.try_prefill_and_start() {
+                    self.playing = true;
+                    self.device_lost = false;
+                    self.was_playing_before_loss = false;
+                } else {
+                    self.stream = None;
+                    self.device_lost = true;
+                    self.last_chain = Arc::from("DEVICE DISCONNECTED");
+                    self.last_error =
+                        Some(Arc::from("Audio device disconnected · reconnecting…"));
+                    self.cached_signal_path = None;
+                }
+            } else {
+                self.device_lost = false;
             }
             self.publish(false, None);
         }
@@ -1008,7 +1192,10 @@ impl PlaybackWorker {
 
     fn apply_pending_default_switch(&mut self) {
         self.pending_default_switch = None;
-        if self.device_id.is_some() || self.source.is_none() {
+        if self.device_id.is_some()
+            || self.source.is_none()
+            || (self.stream.is_none() && !self.device_lost)
+        {
             return;
         }
         let default_id = DeviceEnumerator::new()
@@ -1018,8 +1205,8 @@ impl PlaybackWorker {
         let cur_id = self.stream.as_ref().map(|s| s.device_id_actual.as_str());
         if let Some(ref def_id) = default_id {
             if cur_id != Some(def_id.as_str()) || self.device_lost {
-                self.reopen_stream_and_resume(true);
-                self.publish(false, None);
+                let gseq = self.reopen_stream_and_resume(true);
+                self.publish(false, gseq);
             }
         }
     }
@@ -1030,27 +1217,32 @@ impl PlaybackWorker {
             .as_ref()
             .is_some_and(|fo| Instant::now() >= fo.deadline)
         {
-            self.finalize_fade_out();
-            self.publish(false, None);
+            let gseq = self.finalize_fade_out();
+            self.publish(false, gseq);
             return;
         }
 
         let mut ended = false;
         let mut lost = false;
         let mut fade_out_done = false;
+        let mut fade_written_frames = 0_usize;
+        let mut fade_buf_frames = 0_usize;
         let mut gapless_committed: Option<usize> = None;
         let mut crossed_pg: Option<PendingGapless> = None;
         let seg_dur = self.current_dur_secs();
-        let (fade_total, fade_already_zero) = match &self.fade_out {
-            Some(fo) => (fo.total, fo.rem == 0),
-            None => (0, false),
-        };
+        let fade_total = self.fade_out.as_ref().map_or(0, |fo| fo.total);
         let mut fade_rem = self.fade_out.as_ref().map_or(0, |fo| fo.rem);
+        let was_fade_zero = fade_total > 0 && fade_rem == 0;
 
-        let interval_ms = self
-            .analysis_interval_ms
-            .load(Ordering::Relaxed)
-            .clamp(4, 16) as u64;
+        let fft_on = self.fft_active.load(Ordering::Relaxed);
+        let interval_ms = if fft_on {
+            self.analysis_interval_ms
+                .load(Ordering::Relaxed)
+                .clamp(4, 16) as u64
+        } else {
+            // Window hidden/minimized: sleep cleanly on WASAPI buffer events instead of 250 Hz polls
+            50
+        };
 
         if let (Some(s), Some(src)) = (self.stream.as_mut(), self.source.as_mut()) {
             let wait_ms = interval_ms
@@ -1085,18 +1277,18 @@ impl PlaybackWorker {
                                 &mut self.norm_gain_cur,
                                 self.norm_gain_target,
                                 &mut self.fade_in_rem,
+                                self.fade_in_total,
                                 &mut fade_rem,
                                 fade_total,
                                 &mut self.out_f32,
                                 &mut self.out_bytes,
                                 &mut self.fft,
                             ) {
-                                Ok((eof, _, crossed)) => {
+                                Ok((eof, crossed)) => {
                                     s.last_write_t = Some(Instant::now());
                                     if fade_total > 0 {
-                                        if fade_already_zero {
-                                            fade_out_done = true;
-                                        }
+                                        fade_written_frames = avail;
+                                        fade_buf_frames = s.buffer_frames.max(avail);
                                     } else {
                                         if crossed {
                                             crossed_pg = self.pending_gapless.take();
@@ -1125,10 +1317,24 @@ impl PlaybackWorker {
 
         if let Some(ref mut fo) = self.fade_out {
             fo.rem = fade_rem;
+            if fade_written_frames > 0 && fo.rem == 0 {
+                if !was_fade_zero {
+                    // Ramp just finished writing; drain buffered frames ahead of it so ramp reaches DAC
+                    fo.drain_rem = Some(fade_buf_frames);
+                } else if let Some(rem_d) = fo.drain_rem {
+                    let next_d = rem_d.saturating_sub(fade_written_frames);
+                    fo.drain_rem = Some(next_d);
+                    if next_d == 0 {
+                        fade_out_done = true;
+                    }
+                } else {
+                    fade_out_done = true;
+                }
+            }
         }
         if fade_out_done {
-            self.finalize_fade_out();
-            self.publish(false, None);
+            let gseq = self.finalize_fade_out();
+            self.publish(false, gseq);
             return;
         }
 
@@ -1144,8 +1350,11 @@ impl PlaybackWorker {
             if let Some(ref s) = self.stream {
                 let full = self.fft_active.load(Ordering::Relaxed);
                 let want_stereo = full && self.stereo_active.load(Ordering::Relaxed);
+                let want_hires = full && self.hires_active.load(Ordering::Relaxed);
+                let want_lufs = full && self.lufs_active.load(Ordering::Relaxed);
                 let lag = s.fft_lag_samples(self.av_sync_offset_ms);
-                self.fft.compute(s.fft_rate, lag, full);
+                self.fft
+                    .compute_with_flags(s.fft_rate, lag, full, want_hires, want_lufs);
                 if want_stereo {
                     self.fft.compute_stereo(s.fft_rate, lag);
                 }
@@ -1155,26 +1364,23 @@ impl PlaybackWorker {
         }
 
         if lost {
-            let was_stopping = self.fade_out.is_some();
-            self.fade_out = None;
-            if was_stopping {
-                self.playing = false;
-                if let Some(s) = self.stream.take() {
-                    let _ = s.audio_client.stop_stream();
-                }
-                self.cached_signal_path = None;
-                self.fft.clear();
-                self.publish(false, None);
+            if self.fade_out.is_some() {
+                let gseq = self.finalize_fade_out();
+                self.publish(false, gseq);
                 return;
             }
-            self.rewind_unplayed();
+            let early_gseq = if self.pending_gapless.is_some() {
+                self.commit_pending_gapless_early()
+            } else {
+                self.rewind_unplayed();
+                None
+            };
             if let Some(s) = self.stream.take() {
                 let _ = s.audio_client.stop_stream();
             }
             self.playing = false;
             self.device_lost = true;
             self.was_playing_before_loss = true;
-            self.pending_gapless = None;
             self.fft.clear();
             self.last_error = Some(Arc::from("Audio device disconnected · waiting for reconnect…"));
             self.last_chain = Arc::from("DEVICE DISCONNECTED");
@@ -1183,14 +1389,18 @@ impl PlaybackWorker {
             if let Ok(mut d) = self.devices.lock() {
                 *d = enumerate_devices();
             }
-            self.publish(false, None);
+            self.publish(false, early_gseq);
         } else if ended {
             self.playing = false;
+            self.was_playing_before_loss = false;
             if let Some(s) = self.stream.take() {
                 let _ = s.audio_client.stop_stream();
             }
             self.reset_idle_chain();
             self.pending_gapless = None;
+            if let Some(ref mut src) = self.source {
+                src.seek(self.cur_start_secs);
+            }
             self.fft.clear();
             self.publish(true, None);
         }
@@ -1293,6 +1503,8 @@ pub(super) fn audio_thread_main(
     devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
     fft_active: Arc<AtomicBool>,
     stereo_active: Arc<AtomicBool>,
+    hires_active: Arc<AtomicBool>,
+    lufs_active: Arc<AtomicBool>,
     analysis_interval_ms: Arc<AtomicU32>,
     scan_gen: Arc<AtomicU64>,
     playing_flag: Arc<AtomicBool>,
@@ -1313,6 +1525,8 @@ pub(super) fn audio_thread_main(
         devices,
         fft_active,
         stereo_active,
+        hires_active,
+        lufs_active,
         analysis_interval_ms,
         scan_gen,
         playing_flag,

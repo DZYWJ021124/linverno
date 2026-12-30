@@ -11,6 +11,15 @@ use super::wasapi_io::{
     is_buffer_not_aligned, pick_device,
 };
 
+#[inline]
+fn wasapi_mode_label(is_excl_events: bool) -> &'static str {
+    if is_excl_events {
+        "WASAPI Exclusive (Event)"
+    } else {
+        "WASAPI Exclusive (Polling)"
+    }
+}
+
 impl ActiveStream {
     pub(super) fn open(
         device_id: Option<&str>,
@@ -170,11 +179,15 @@ impl ActiveStream {
                 None,
             ) {
                 Ok(()) => {
-                    if let (Ok(event), Ok(render_client)) = (
+                    match (
                         client.set_get_eventhandle(),
                         client.get_audiorenderclient(),
                     ) {
-                        return Ok((client, render_client, Some(event), true, block_align));
+                        (Ok(event), Ok(render_client)) => {
+                            return Ok((client, render_client, Some(event), true, block_align));
+                        }
+                        (Err(e), _) => last_err = format!("set_get_eventhandle: {e}"),
+                        (_, Err(e)) => last_err = format!("get_audiorenderclient: {e}"),
                     }
                 }
                 Err(e) if is_buffer_not_aligned(&e) => {
@@ -194,17 +207,25 @@ impl ActiveStream {
                                     None,
                                 ) {
                                     Ok(()) => {
-                                        if let (Ok(event), Ok(render_client)) = (
+                                        match (
                                             client2.set_get_eventhandle(),
                                             client2.get_audiorenderclient(),
                                         ) {
-                                            return Ok((
-                                                client2,
-                                                render_client,
-                                                Some(event),
-                                                true,
-                                                block_align,
-                                            ));
+                                            (Ok(event), Ok(render_client)) => {
+                                                return Ok((
+                                                    client2,
+                                                    render_client,
+                                                    Some(event),
+                                                    true,
+                                                    block_align,
+                                                ));
+                                            }
+                                            (Err(e2), _) => {
+                                                last_err = format!("set_get_eventhandle: {e2}")
+                                            }
+                                            (_, Err(e2)) => {
+                                                last_err = format!("get_audiorenderclient: {e2}")
+                                            }
                                         }
                                     }
                                     Err(e2) => {
@@ -293,40 +314,38 @@ impl ActiveStream {
         let probe_client = device
             .get_iaudioclient()
             .map_err(|e| format!("get_iaudioclient: {e}"))?;
-        let ch = src_channels.clamp(1, 2);
-        let masks: [u32; 2] = [if ch >= 2 { 0x3 } else { 0x1 }, 0x0];
+        let ch_candidates: &[usize] = if src_channels == 1 { &[1, 2] } else { &[2] };
 
         let candidates: [(DsdWire, u16, [u8; 16], &'static str); 2] = [
             (DsdWire::Native32, 32, GUID_DSD_U32_LE, "U32"),
             (DsdWire::Native16, 16, GUID_DSD_U16_LE, "U16"),
         ];
 
-        let mut chosen: Option<(WaveFormat, DsdWire, u32, u16, &'static str)> = None;
-        'probe: for &(wire, bits, guid, tag) in &candidates {
-            let carrier = wire.carrier_rate(dsd_rate);
-            for &mask in &masks {
-                if let Ok(wf) =
-                    build_native_dsd_waveformat(carrier, bits, ch as u16, mask, guid)
-                {
-                    if matches!(probe_client.is_supported(&wf, ShareMode::Exclusive), Ok(None)) {
-                        chosen = Some((wf, wire, carrier, bits, tag));
-                        break 'probe;
+        let mut chosen: Option<(WaveFormat, DsdWire, u32, usize, u16, &'static str)> = None;
+        'probe: for &ch in ch_candidates {
+            let masks: [u32; 2] = [if ch >= 2 { 0x3 } else { 0x1 }, 0x0];
+            for &(wire, bits, guid, tag) in &candidates {
+                let carrier = wire.carrier_rate(dsd_rate);
+                for &mask in &masks {
+                    if let Ok(wf) =
+                        build_native_dsd_waveformat(carrier, bits, ch as u16, mask, guid)
+                    {
+                        if matches!(probe_client.is_supported(&wf, ShareMode::Exclusive), Ok(None))
+                        {
+                            chosen = Some((wf, wire, carrier, ch, bits, tag));
+                            break 'probe;
+                        }
                     }
                 }
             }
         }
 
-        let (wf, wire, carrier_rate, out_bits, u_tag) =
+        let (wf, wire, carrier_rate, out_ch, out_bits, u_tag) =
             chosen.ok_or_else(|| "driver has no Native DSD endpoint".to_string())?;
         let (audio_client, render_client, event, is_excl_events, block_align) =
             Self::init_exclusive_client(device, &wf)?;
         let preamble_frames = ((carrier_rate as f64) * 0.025).round() as usize;
 
-        let wasapi_mode = if is_excl_events {
-            "WASAPI Exclusive (Event)"
-        } else {
-            "WASAPI Exclusive (Polling)"
-        };
         Ok(Self::make_base(
             audio_client,
             render_client,
@@ -334,7 +353,7 @@ impl ActiveStream {
             is_excl_events,
             carrier_rate,
             fft_pcm_rate.max(44_100),
-            ch,
+            out_ch,
             out_bits,
             out_bits,
             false,
@@ -342,7 +361,7 @@ impl ActiveStream {
             format!("EXCL · NATIVE {tier} ({u_tag}) · BIT-PERFECT · {dev_name}"),
             dev_id.to_string(),
             dev_name.to_string(),
-            wasapi_mode,
+            wasapi_mode_label(is_excl_events),
             Some(wire),
             preamble_frames,
         ))
@@ -360,7 +379,7 @@ impl ActiveStream {
         let probe_client = device
             .get_iaudioclient()
             .map_err(|e| format!("get_iaudioclient: {e}"))?;
-        let ch = src_channels.clamp(1, 2);
+        let ch_candidates: &[usize] = if src_channels == 1 { &[1, 2] } else { &[2] };
         let carrier = DsdWire::Dop24.carrier_rate(dsd_rate);
 
         let candidates: [(DsdWire, usize, usize); 3] = [
@@ -370,11 +389,20 @@ impl ActiveStream {
         ];
 
         let mut chosen: Option<(WaveFormat, DsdWire)> = None;
-        for &(wire, valid_bits, store_bits) in &candidates {
-            let wf = WaveFormat::new(store_bits, valid_bits, SampleType::Int, carrier as usize, ch, None);
-            if let Ok(supported) = probe_client.is_supported_exclusive_with_quirks(&wf) {
-                chosen = Some((supported, wire));
-                break;
+        'dop: for &ch in ch_candidates {
+            for &(wire, valid_bits, store_bits) in &candidates {
+                let wf = WaveFormat::new(
+                    store_bits,
+                    valid_bits,
+                    SampleType::Int,
+                    carrier as usize,
+                    ch,
+                    None,
+                );
+                if let Ok(supported) = probe_client.is_supported_exclusive_with_quirks(&wf) {
+                    chosen = Some((supported, wire));
+                    break 'dop;
+                }
             }
         }
 
@@ -389,11 +417,6 @@ impl ActiveStream {
             Self::init_exclusive_client(device, &wf)?;
         let preamble_frames = ((out_rate as f64) * 0.025).round() as usize;
 
-        let wasapi_mode = if is_excl_events {
-            "WASAPI Exclusive (Event)"
-        } else {
-            "WASAPI Exclusive (Polling)"
-        };
         Ok(Self::make_base(
             audio_client,
             render_client,
@@ -412,7 +435,7 @@ impl ActiveStream {
             ),
             dev_id.to_string(),
             dev_name.to_string(),
-            wasapi_mode,
+            wasapi_mode_label(is_excl_events),
             Some(wire),
             preamble_frames,
         ))
@@ -429,7 +452,7 @@ impl ActiveStream {
         let probe_client = device
             .get_iaudioclient()
             .map_err(|e| format!("get_iaudioclient: {e}"))?;
-        let ch = src_channels.clamp(1, 2);
+        let ch_candidates: &[usize] = if src_channels == 1 { &[1, 2] } else { &[2] };
 
         let candidate_rates = exclusive_rate_candidates(src_rate);
         let candidate_fmts = [
@@ -442,12 +465,14 @@ impl ActiveStream {
 
         let mut chosen: Option<(WaveFormat, bool)> = None;
         'outer: for &r in &candidate_rates {
-            for &(valid_bits, store_bits, st) in &candidate_fmts {
-                let wf = WaveFormat::new(store_bits, valid_bits, st, r as usize, ch, None);
-                if let Ok(supported) = probe_client.is_supported_exclusive_with_quirks(&wf) {
-                    let is_float = matches!(supported.get_subformat(), Ok(SampleType::Float));
-                    chosen = Some((supported, is_float));
-                    break 'outer;
+            for &ch in ch_candidates {
+                for &(valid_bits, store_bits, st) in &candidate_fmts {
+                    let wf = WaveFormat::new(store_bits, valid_bits, st, r as usize, ch, None);
+                    if let Ok(supported) = probe_client.is_supported_exclusive_with_quirks(&wf) {
+                        let is_float = matches!(supported.get_subformat(), Ok(SampleType::Float));
+                        chosen = Some((supported, is_float));
+                        break 'outer;
+                    }
                 }
             }
         }
@@ -463,11 +488,6 @@ impl ActiveStream {
 
         let tag = format_pcm_chain_label(true, is_dsd_pcm, src_rate, out_rate, dev_name);
 
-        let wasapi_mode = if is_excl_events {
-            "WASAPI Exclusive (Event)"
-        } else {
-            "WASAPI Exclusive (Polling)"
-        };
         Ok(Self::make_base(
             client,
             render_client,
@@ -483,7 +503,7 @@ impl ActiveStream {
             tag,
             dev_id.to_string(),
             dev_name.to_string(),
-            wasapi_mode,
+            wasapi_mode_label(is_excl_events),
             None,
             0,
         ))

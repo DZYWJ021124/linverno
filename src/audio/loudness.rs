@@ -84,15 +84,22 @@ impl Biquad {
 
     #[inline]
     fn step(&mut self, x: f64) -> f64 {
+        let x = if x.is_finite() { x } else { 0.0 };
         let y = self.b0 * x + self.z1;
         self.z1 = self.b1 * x - self.a1 * y + self.z2;
         self.z2 = self.b2 * x - self.a2 * y;
-        y
+        if y.is_finite() {
+            y
+        } else {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+            0.0
+        }
     }
 }
 
 /// ITU-R BS.1770-4 Stage 1 K-weighting pre-filter (high shelf: f0 = 1681.97 Hz, G = +4.0 dB, Q = 0.7072).
-pub fn k_pre_coeffs(fs: u32) -> [f64; 5] {
+pub(crate) fn k_pre_coeffs(fs: u32) -> [f64; 5] {
     const F0: f64 = 1681.974450955533;
     const G: f64 = 3.999843853973347;
     const Q: f64 = 0.7071752369554196;
@@ -110,7 +117,7 @@ pub fn k_pre_coeffs(fs: u32) -> [f64; 5] {
 }
 
 /// ITU-R BS.1770-4 Stage 2 RLB high-pass weighting (f0 = 38.135 Hz, Q = 0.5003).
-pub fn k_rlb_coeffs(fs: u32) -> [f64; 5] {
+pub(crate) fn k_rlb_coeffs(fs: u32) -> [f64; 5] {
     const F0: f64 = 38.13547087602444;
     const Q: f64 = 0.5003270373238773;
     let k = (std::f64::consts::PI * F0 / (fs as f64)).tan();
@@ -162,7 +169,8 @@ impl LoudnessMeter {
         for f in 0..frames {
             let base = f * ch;
             for c in 0..ch {
-                let x = samples[base + c] as f64;
+                let raw = samples[base + c] as f64;
+                let x = if raw.is_finite() { raw } else { 0.0 };
                 let a = x.abs();
                 if a > self.peak_lin {
                     self.peak_lin = a;
@@ -177,11 +185,28 @@ impl LoudnessMeter {
         }
     }
 
+    /// ITU-R BS.1770-4 channel weight (SMPTE/WAVE order: L, R, C, LFE=0.0, Ls/Rs/Lrs/Rrs=+1.5 dB).
+    #[inline]
+    fn bs1770_channel_weight(total_ch: usize, ch_idx: usize) -> f64 {
+        if total_ch <= 3 {
+            1.0
+        } else if ch_idx == 3 && total_ch >= 6 {
+            0.0 // LFE excluded per ITU-R BS.1770-4
+        } else if ch_idx >= 4 || (total_ch == 4 && ch_idx >= 2) {
+            1.4125375446227544 // 10^(+1.5 / 10) surround weight
+        } else {
+            1.0
+        }
+    }
+
     fn close_step(&mut self) {
         let mut pow = 0.0_f64;
         let denom = self.step_fill.max(1) as f64;
         for c in 0..self.ch {
-            pow += self.step_sum[c] / denom;
+            let g = Self::bs1770_channel_weight(self.ch, c);
+            if g > 0.0 {
+                pow += g * (self.step_sum[c] / denom);
+            }
             self.step_sum[c] = 0.0;
         }
         self.step_pow.push(pow);
@@ -193,7 +218,7 @@ impl LoudnessMeter {
             return;
         }
         self.finished = true;
-        if self.step_fill > 0 {
+        if self.step_fill > 0 && self.step_pow.len() < 4 {
             self.close_step();
         }
     }
@@ -554,15 +579,12 @@ pub fn cache_put_key(backing_path: &Path, cache_key: &str, lufs: f64, peak_db: f
         return;
     }
 
-    // Serialize & persist outside the main `CACHE` lock so real-time audio/preload cache
-    // lookups never stall on disk I/O or Windows Defender rename retries.
+    // Snapshot the map under the lock and serialize JSON outside `CACHE` so the real-time audio
+    // thread never stalls behind JSON serialization, disk I/O, or Defender rename retries.
     let wlock = CACHE_WRITE_LOCK.get_or_init(|| Mutex::new(()));
     if let Ok(_wg) = wlock.lock() {
-        let json_opt = cache_lock()
-            .lock()
-            .ok()
-            .and_then(|g| serde_json::to_string(&g.map).ok());
-        if let Some(json) = json_opt {
+        let map_snapshot = cache_lock().lock().ok().map(|g| g.map.clone());
+        if let Some(json) = map_snapshot.and_then(|m| serde_json::to_string(&m).ok()) {
             let p = cache_file_path();
             let _ = atomic_write(&p, json.as_bytes());
         }
@@ -754,6 +776,8 @@ pub struct LiveLoudnessMeter {
     lra_hist: [u32; LUFS_HIST_BINS],
     lra_count: u64,
     history_ver: u64,
+    history_dirty: bool,
+    publish_history: bool,
     history: VecDeque<LoudnessPoint>,
     pub snapshot: LiveLoudnessSnapshot,
 }
@@ -792,9 +816,29 @@ impl LiveLoudnessMeter {
             lra_hist: [0; LUFS_HIST_BINS],
             lra_count: 0,
             history_ver: 0,
+            history_dirty: false,
+            publish_history: true,
             history: VecDeque::with_capacity(LUFS_HISTORY_LEN),
             snapshot: LiveLoudnessSnapshot::default(),
         }
+    }
+
+    /// Enables or disables 20 Hz `Arc<Vec<LoudnessPoint>>` history snapshot publication.
+    /// Scalar metrics & ring history keep tracking either way; when re-enabled, flushes any
+    /// accumulated history immediately so switching to the `LUFS` view shows the full 36 s curve.
+    pub fn set_publish_history(&mut self, active: bool) {
+        self.publish_history = active;
+        if active && self.history_dirty {
+            self.flush_history_snapshot();
+        }
+    }
+
+    fn flush_history_snapshot(&mut self) {
+        self.history_dirty = false;
+        let mut vec_copy = Vec::with_capacity(self.history.len());
+        vec_copy.extend(self.history.iter().copied());
+        self.snapshot.history_ver = self.history_ver;
+        self.snapshot.history = Arc::new(vec_copy);
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
@@ -842,6 +886,7 @@ impl LiveLoudnessMeter {
         self.lra_hist = [0; LUFS_HIST_BINS];
         self.lra_count = 0;
         self.history_ver = self.history_ver.wrapping_add(1);
+        self.history_dirty = false;
         self.history.clear();
         self.snapshot = LiveLoudnessSnapshot {
             history_ver: self.history_ver,
@@ -860,6 +905,8 @@ impl LiveLoudnessMeter {
 
     #[inline]
     pub fn push_stereo(&mut self, l: f32, r: f32) {
+        let l = if l.is_finite() { l } else { 0.0 };
+        let r = if r.is_finite() { r } else { 0.0 };
         // 4× oversampled windowed-sinc True Peak per channel
         for (ch, s) in [l, r].into_iter().enumerate() {
             let h = &mut self.tp_hist[ch];
@@ -1106,12 +1153,12 @@ impl LiveLoudnessMeter {
         self.history.push_back(pt);
 
         self.history_ver = self.history_ver.wrapping_add(1);
-        let mut vec_copy = Vec::with_capacity(self.history.len());
-        vec_copy.extend(self.history.iter().copied());
-
         self.snapshot.sub_phase = 0.0;
-        self.snapshot.history_ver = self.history_ver;
-        self.snapshot.history = Arc::new(vec_copy);
+        if self.publish_history {
+            self.flush_history_snapshot();
+        } else {
+            self.history_dirty = true;
+        }
     }
 }
 
@@ -1320,5 +1367,28 @@ mod tests {
         assert!(!live.snapshot.has_signal);
         assert!(live.snapshot.history.is_empty());
         assert!(live.snapshot.history_ver > prev_ver, "reset must bump history_ver");
+    }
+
+    #[test]
+    fn loudness_meters_survive_nan_samples_and_deferred_history_flush() {
+        let sr = 48_000_u32;
+        let mut live = LiveLoudnessMeter::new(sr);
+        live.set_publish_history(false);
+        // Inject NaN / Inf samples followed by clean 1 kHz stereo sine
+        live.push_stereo(f32::NAN, f32::INFINITY);
+        live.push_stereo(f32::NEG_INFINITY, f32::NAN);
+        for n in 0..(sr as usize * 2) {
+            let s = 0.1_f32 * (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / sr as f32).sin();
+            live.push_stereo(s, s);
+        }
+        assert!(live.snapshot.st_lufs.is_finite());
+        assert!(live.snapshot.cur_tp_dbtp.is_finite());
+        assert!(live.snapshot.history.is_empty(), "history publishing disabled while LUFS hidden");
+        live.set_publish_history(true);
+        assert_eq!(
+            live.snapshot.history.len(),
+            40,
+            "re-enabling LUFS view must immediately flush buffered history"
+        );
     }
 }

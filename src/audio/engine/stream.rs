@@ -9,9 +9,36 @@ use crate::audio::dsd::{DsdWire, pack_dsd_silence};
 use crate::audio::fft::FftAnalyzer;
 use crate::audio::loudness::ProvisionalLoudnessGuard;
 use crate::audio::resampler::SincResampler;
+use crate::tags::format_rate_khz;
 
 use super::wasapi_io::{DitherRng, downmix_to_stereo, pack_pcm_samples};
 use super::{LOOKAHEAD_SECS, PendingGapless, PreloadedTrack, SignalPathInfo, VISUAL_LEAD_SECS};
+
+/// Formats the compact PCM / DSD→PCM signal path summary shown in the player status bar.
+pub(super) fn format_pcm_chain_label(
+    is_exclusive: bool,
+    is_dsd_pcm: bool,
+    src_rate: u32,
+    out_rate: u32,
+    dev_name: &str,
+) -> String {
+    let rate_str = format_rate_khz(out_rate);
+    if is_exclusive {
+        if is_dsd_pcm {
+            format!("EXCL · DSD→PCM {rate_str} · {dev_name}")
+        } else if out_rate == src_rate {
+            format!("EXCL · NATIVE · {rate_str} · {dev_name}")
+        } else {
+            format!("EXCL · SINC {rate_str} · {dev_name}")
+        }
+    } else if is_dsd_pcm {
+        format!("SHARED · DSD→PCM {rate_str} · {dev_name}")
+    } else if out_rate == src_rate {
+        format!("SHARED · FULL SPEC · {dev_name}")
+    } else {
+        format!("SHARED · SINC {rate_str} · {dev_name}")
+    }
+}
 
 pub(super) struct ActiveStream {
     pub(super) audio_client: AudioClient,
@@ -164,6 +191,22 @@ impl ActiveStream {
             bit_perfect_dsd: self.dsd_wire.is_some(),
             fallback_note: fallback_note.clone(),
         }
+    }
+
+    /// Recomputes `chain_label` after a gapless source swap on the same PCM stream (e.g.
+    /// `DSD→PCM` -> native PCM, or `SINC` <-> `FULL SPEC` across sample-rate changes in Shared mode).
+    pub(super) fn refresh_chain_label(&mut self, src: &AudioSource) {
+        if self.dsd_wire.is_some() {
+            return;
+        }
+        let is_excl = self.wasapi_mode.contains("Exclusive");
+        self.chain_label = format_pcm_chain_label(
+            is_excl,
+            src.is_dsd(),
+            src.sample_rate(),
+            self.out_rate,
+            &self.device_name,
+        );
     }
 
     pub(super) fn arm_preamble(&mut self) {
@@ -462,12 +505,17 @@ impl ActiveStream {
                 }
             }
             if hit_eof {
-                // Attempt sample-accurate gapless handoff into preloaded next track
+                // Attempt sample-accurate gapless handoff into preloaded next track.
+                // In Exclusive mode, avoid chaining out of a DSD track or a Shared fallback stream
+                // so the next PCM track re-probes native Exclusive cleanly.
                 let can_chain = pending_gapless.is_none()
                     && preloaded.as_ref().is_some_and(|next| {
                         !next.source.is_dsd()
                             && next.source.channels() == source.channels()
-                            && (!exclusive || next.source.sample_rate() == source.sample_rate())
+                            && (!exclusive
+                                || (!source.is_dsd()
+                                    && self.wasapi_mode.contains("Exclusive")
+                                    && next.source.sample_rate() == source.sample_rate()))
                     });
 
                 if can_chain {
@@ -478,6 +526,8 @@ impl ActiveStream {
                         *cur_end_secs = next.end_secs;
                         if rate_changed {
                             self.resampler = None;
+                        } else if let Some(ref mut rs) = self.resampler {
+                            rs.reset();
                         }
                         let scan_guard = if norm_on
                             && self.dsd_wire.is_none()

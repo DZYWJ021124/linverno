@@ -4,9 +4,8 @@ use wasapi::{
 };
 
 use crate::audio::dsd::{DsdMode, DsdWire};
-use crate::tags::format_rate_khz;
 
-use super::stream::ActiveStream;
+use super::stream::{ActiveStream, format_pcm_chain_label};
 use super::wasapi_io::{
     GUID_DSD_U16_LE, GUID_DSD_U32_LE, build_native_dsd_waveformat, exclusive_rate_candidates,
     is_buffer_not_aligned, pick_device,
@@ -462,14 +461,7 @@ impl ActiveStream {
         let (client, render_client, event, is_excl_events, block_align) =
             Self::init_exclusive_client(device, &wf)?;
 
-        let rate_str = format_rate_khz(out_rate);
-        let tag = if is_dsd_pcm {
-            format!("EXCL · DSD→PCM · {rate_str} · {dev_name}")
-        } else if out_rate == src_rate {
-            format!("EXCL · NATIVE · {rate_str} · {dev_name}")
-        } else {
-            format!("EXCL · SINC {rate_str} · {dev_name}")
-        };
+        let tag = format_pcm_chain_label(true, is_dsd_pcm, src_rate, out_rate, dev_name);
 
         let wasapi_mode = if is_excl_events {
             "WASAPI Exclusive (Event)"
@@ -565,14 +557,7 @@ impl ActiveStream {
             .map_err(|e| format!("render client: {e}"))?;
         let block_align = active_wf.get_blockalign() as usize;
 
-        let rate_str = format_rate_khz(out_rate);
-        let chain_label = if is_dsd_pcm {
-            format!("SHARED · DSD→PCM · {rate_str} · {dev_name}")
-        } else if out_rate == src_rate {
-            format!("SHARED · FULL SPEC · {dev_name}")
-        } else {
-            format!("SHARED · SINC {rate_str} · {dev_name}")
-        };
+        let chain_label = format_pcm_chain_label(false, is_dsd_pcm, src_rate, out_rate, dev_name);
 
         Ok(Self::make_base(
             active_client,

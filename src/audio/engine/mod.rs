@@ -505,12 +505,41 @@ mod tests {
     use wasapi::{DeviceEnumerator, Direction, initialize_mta};
 
     use super::scan::preload_scan_loudness;
-    use super::stream::{ActiveStream, apply_pcm_gain_and_boundary};
+    use super::stream::{ActiveStream, apply_pcm_gain_and_boundary, format_pcm_chain_label};
     use super::wasapi_io::{
         DitherRng, GUID_DSD_U16_LE, GUID_DSD_U32_LE, build_native_dsd_waveformat,
         downmix_to_stereo, exclusive_rate_candidates, pack_pcm_samples, should_write_after_wait,
     };
     use super::*;
+
+    #[test]
+    fn format_pcm_chain_label_covers_shared_exclusive_dsd_and_sinc() {
+        let dev = "扬声器 (Realtek(R) Audio)";
+        assert_eq!(
+            format_pcm_chain_label(false, true, 44_100, 48_000, dev),
+            "SHARED · DSD→PCM 48 kHz · 扬声器 (Realtek(R) Audio)"
+        );
+        assert_eq!(
+            format_pcm_chain_label(false, false, 48_000, 48_000, dev),
+            "SHARED · FULL SPEC · 扬声器 (Realtek(R) Audio)"
+        );
+        assert_eq!(
+            format_pcm_chain_label(false, false, 96_000, 48_000, dev),
+            "SHARED · SINC 48 kHz · 扬声器 (Realtek(R) Audio)"
+        );
+        assert_eq!(
+            format_pcm_chain_label(true, true, 44_100, 44_100, dev),
+            "EXCL · DSD→PCM 44.1 kHz · 扬声器 (Realtek(R) Audio)"
+        );
+        assert_eq!(
+            format_pcm_chain_label(true, false, 96_000, 96_000, dev),
+            "EXCL · NATIVE · 96 kHz · 扬声器 (Realtek(R) Audio)"
+        );
+        assert_eq!(
+            format_pcm_chain_label(true, false, 96_000, 48_000, dev),
+            "EXCL · SINC 48 kHz · 扬声器 (Realtek(R) Audio)"
+        );
+    }
 
     #[test]
     fn native_dsd_waveformat_extensible_builds_valid_descriptors() {

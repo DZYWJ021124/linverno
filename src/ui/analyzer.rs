@@ -29,6 +29,38 @@ use crate::ui::{
 use crate::waveform::{render_level_meter, render_waveform_canvas};
 use crate::{CoverLightbox, LinvernoApp, PlayOrder};
 
+/// Localizes known audio-engine fallback notices while preserving technical audio terminology.
+fn format_fallback_note(note: &str, lang: Lang) -> String {
+    if lang == Lang::En {
+        return note.to_string();
+    }
+    match note {
+        "DoP requires Exclusive · PCM" => "DoP 需要独占模式 · 已转为 PCM 软解".to_string(),
+        "Native DSD requires Exclusive · PCM" => {
+            "Native DSD 需要独占模式 · 已转为 PCM 软解".to_string()
+        }
+        "Native DSD unsupported · DoP fallback" => {
+            "设备不支持 Native DSD · 已回退至 DoP".to_string()
+        }
+        _ => {
+            if let Some(rest) = note.strip_prefix("Native DSD unsupported (") {
+                if let Some(reason) = rest.strip_suffix(") · PCM fallback") {
+                    return format!("设备不支持 Native DSD（{reason}）· 已转为 PCM 软解");
+                }
+            }
+            if let Some(rest) = note.strip_prefix("DoP unsupported (") {
+                if let Some(reason) = rest.strip_suffix(") · PCM") {
+                    return format!("设备不支持 DoP（{reason}）· 已转为 PCM 软解");
+                }
+            }
+            if let Some(reason) = note.strip_prefix("Exclusive fallback: ") {
+                return format!("独占模式不可用，已回退共享模式：{reason}");
+            }
+            note.to_string()
+        }
+    }
+}
+
 /// Formats the `Source` line in `SIGNAL PATH DIAGNOSTICS` without duplicating sample rate
 /// when the track's `spec` label already includes it (e.g. `FLAC · 176.4 kHz · 24-bit · 2 ch`).
 fn format_signal_path_source(sp_src_codec: &str, info: Option<&SignalPathInfo>) -> String {
@@ -223,11 +255,13 @@ impl LinvernoApp {
         };
 
         let view_mode = self.analyzer_view;
+        let has_active_stream = self.snap.signal_path.is_some();
         let chain_text = match self.snap.error.as_deref() {
-            Some(err) => format!("{}  ·  {err}", self.snap.chain_label),
-            None => self.snap.chain_label.to_string(),
+            Some(err) if !has_active_stream => format!("{}  ·  {err}", self.snap.chain_label),
+            _ => self.snap.chain_label.to_string(),
         };
         let chain_has_warn = self.snap.error.is_some();
+        let chain_hard_err = chain_has_warn && !has_active_stream;
         let chain_is_exclusive = self
             .snap
             .signal_path
@@ -260,11 +294,11 @@ impl LinvernoApp {
                     )
                     .child(
                         div()
-                            .max_w(px(345.0))
+                            .max_w(px(375.0))
                             .truncate()
                             .text_size(px(11.5))
                             .line_height(px(18.0))
-                            .text_color(if chain_has_warn { pal.amber } else { pal.muted })
+                            .text_color(if chain_hard_err { pal.amber } else { pal.muted })
                             .child(chain_text),
                     ),
             );
@@ -427,16 +461,28 @@ impl LinvernoApp {
                     } else {
                         "—".to_string()
                     };
-                    let rs_s = if info.bit_perfect_dsd {
-                        sp_lang
-                            .pick("Bypass (1-bit Bitstream)", "旁路 (1-bit Bitstream)")
-                            .to_string()
+                    let (rs_s, rs_accent) = if info.bit_perfect_dsd {
+                        (
+                            sp_lang
+                                .pick("Bypass (1-bit Bitstream)", "旁路 (1-bit Bitstream)")
+                                .to_string(),
+                            true,
+                        )
+                    } else if info.source_is_dsd {
+                        if info.resampler_active {
+                            (format!("CIC3 DSD→PCM + Sinc → {out_rate_s}"), false)
+                        } else {
+                            (format!("CIC3 DSD→PCM → {out_rate_s}"), false)
+                        }
                     } else if info.resampler_active {
-                        format!("64-tap Kaiser Sinc → {out_rate_s}")
+                        (format!("64-tap Kaiser Sinc → {out_rate_s}"), false)
                     } else {
-                        sp_lang
-                            .pick("Bypass (1:1 Native Rate)", "旁路 (1:1 原生采样率)")
-                            .to_string()
+                        (
+                            sp_lang
+                                .pick("Bypass (1:1 Native Rate)", "旁路 (1:1 原生采样率)")
+                                .to_string(),
+                            true,
+                        )
                     };
                     let (clip_txt, clip_col) = if sp_out_clips > 0 {
                         (
@@ -487,7 +533,7 @@ impl LinvernoApp {
                         .child(row_line(
                             sp_lang.pick("Resampler", "重采样器"),
                             rs_s,
-                            !info.resampler_active,
+                            rs_accent,
                         ))
                         .child(row_line(
                             sp_lang.pick("Loudness Norm", "响度归一化"),
@@ -511,6 +557,7 @@ impl LinvernoApp {
                             false,
                         ));
                     if let Some(ref note) = info.fallback_note {
+                        let note_s = format_fallback_note(note, sp_lang);
                         body = body.child(
                             div()
                                 .w_full()
@@ -524,7 +571,7 @@ impl LinvernoApp {
                                 .border_color(pal.amber.alpha(0.5))
                                 .text_xs()
                                 .text_color(pal.amber)
-                                .child(format!("{}{note}", sp_lang.pick("Note: ", "提示："))),
+                                .child(format!("{}{note_s}", sp_lang.pick("Note: ", "提示："))),
                         );
                     }
                 } else {
@@ -2030,7 +2077,7 @@ impl LinvernoApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{SignalPathInfo, format_signal_path_source};
+    use super::{Lang, SignalPathInfo, format_fallback_note, format_signal_path_source};
 
     fn sample_info(rate: u32, ch: usize, is_dsd: bool, tier: Option<&str>) -> SignalPathInfo {
         SignalPathInfo {
@@ -2066,6 +2113,22 @@ mod tests {
         assert_eq!(
             format_signal_path_source("DSD64", Some(&dsd)),
             "DSD64 · 2.82 MHz · 1-bit · 2 ch"
+        );
+    }
+
+    #[test]
+    fn fallback_note_localizes_dsd_and_exclusive_notices() {
+        assert_eq!(
+            format_fallback_note("DoP requires Exclusive · PCM", Lang::En),
+            "DoP requires Exclusive · PCM"
+        );
+        assert_eq!(
+            format_fallback_note("DoP requires Exclusive · PCM", Lang::Zh),
+            "DoP 需要独占模式 · 已转为 PCM 软解"
+        );
+        assert_eq!(
+            format_fallback_note("DoP unsupported (176.4 kHz rejected) · PCM", Lang::Zh),
+            "设备不支持 DoP（176.4 kHz rejected）· 已转为 PCM 软解"
         );
     }
 }

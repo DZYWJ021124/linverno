@@ -130,18 +130,6 @@ pub(crate) fn recessed_bay_bg(pal: Palette) -> Background {
     )
 }
 
-/// Crisp machined bevel perimeter for recessed bays so the sunken trough boundary remains clearly
-/// legible in Dark mode even under strong ambient room light.
-#[inline]
-pub(crate) fn recessed_bay_border(pal: Palette) -> Hsla {
-    let d = pal_darkness(pal);
-    mix_col(
-        pal.line.alpha(0.72),
-        mix_col(pal.btn_border, rgb(0x80d4ea).into(), 0.30).alpha(0.68),
-        d,
-    )
-}
-
 /// Soft recessed channel shadows (waveform display slot & segmented tab slider rail).
 pub(crate) fn recessed_bay_shadows(pal: Palette) -> Vec<BoxShadow> {
     let d = pal_darkness(pal);
@@ -199,19 +187,19 @@ pub(crate) fn sliding_tab_thumb_style(pal: Palette) -> (Background, Vec<BoxShado
         linear_color_stop(bot, 1.0),
     );
     let shadows = vec![
-        BoxShadow::new(px(0.0), px(3.0), sh.alpha(lerp_f32(0.16, 0.54, d)))
-            .blur_radius(px(7.0))
-            .spread_radius(px(-1.0)),
-        BoxShadow::new(px(0.0), px(1.0), sh.alpha(lerp_f32(0.14, 0.62, d)))
-            .blur_radius(px(2.0)),
-        BoxShadow::new(px(0.0), px(0.0), pal.accent.alpha(lerp_f32(0.15, 0.28, d)))
-            .blur_radius(px(10.0))
-            .spread_radius(px(-2.0)),
+        BoxShadow::new(px(0.0), px(2.0), sh.alpha(lerp_f32(0.16, 0.54, d)))
+            .blur_radius(px(5.5))
+            .spread_radius(px(-0.8)),
+        BoxShadow::new(px(0.0), px(0.8), sh.alpha(lerp_f32(0.14, 0.60, d)))
+            .blur_radius(px(1.8)),
+        BoxShadow::new(px(0.0), px(0.0), pal.accent.alpha(lerp_f32(0.14, 0.26, d)))
+            .blur_radius(px(8.0))
+            .spread_radius(px(-1.8)),
         BoxShadow::new(px(0.0), px(1.2), cyan_hi.alpha(lerp_f32(0.95, 0.34, d)))
-            .blur_radius(px(2.2))
+            .blur_radius(px(2.0))
             .inset(),
         BoxShadow::new(px(0.0), px(-1.2), sh.alpha(lerp_f32(0.10, 0.38, d)))
-            .blur_radius(px(2.0))
+            .blur_radius(px(1.8))
             .inset(),
     ];
     (bg, shadows)
@@ -282,12 +270,11 @@ fn sliding_segmented_toggle_items(
         );
     }
 
+    // Borderless recessed slot with tight concentric micro-gap (`outer_r - pad == thumb_r`)
     div()
         .relative()
         .p(px(spec.pad))
         .rounded(px(spec.outer_r))
-        .border_1()
-        .border_color(recessed_bay_border(pal))
         .bg(recessed_bay_bg(pal))
         .shadow(recessed_bay_shadows(pal))
         .child(

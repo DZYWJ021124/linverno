@@ -1283,11 +1283,11 @@ impl LinvernoApp {
                 let view_switcher = sliding_segmented_toggle_3(
                     SegmentedToggleSpec {
                         item_w: 52.0,
-                        item_h: 21.0,
-                        gap: 3.0,
-                        pad: 3.0,
+                        item_h: 22.0,
+                        gap: 2.0,
+                        pad: 2.0,
                         outer_r: 7.0,
-                        thumb_r: 4.5,
+                        thumb_r: 5.0,
                         font_size: 10.5,
                     },
                     view_slide,
@@ -1386,14 +1386,21 @@ impl LinvernoApp {
                             .into_any_element()
                     }
                     AnalyzerViewMode::Split => {
-                        let chip_bg = mix_col(pal.bg, pal.panel, lerp_f32(0.72, 0.36, d))
-                            .alpha(lerp_f32(0.84, 0.74, d));
-                        let chip_border = pal.accent.alpha(lerp_f32(0.24, 0.28, d));
-                        let chip_thumb_bg = pal.accent.alpha(lerp_f32(0.16, 0.21, d));
+                        // Purely flat Level-3 HUD micro-chip (zero 3D shadows, zero hard border)
+                        // with tight concentric micro-gap (`4.8 - 1.5 == 3.3`).
+                        let chip_bg = mix_col(
+                            mix_col(pal.track_bg, pal.bg, 0.38),
+                            mix_col(pal.bg, rgb(0x060e18).into(), 0.28),
+                            d,
+                        )
+                        .alpha(lerp_f32(0.78, 0.76, d));
+                        let chip_thumb_bg = pal.accent.alpha(lerp_f32(0.16, 0.22, d));
                         let chip_item_w = 36.0_f32;
-                        let chip_item_h = 17.0_f32;
-                        let chip_gap = 2.0_f32;
-                        let chip_pad = 2.0_f32;
+                        let chip_item_h = 18.0_f32;
+                        let chip_gap = 1.5_f32;
+                        let chip_pad = 1.5_f32;
+                        let chip_outer_r = 4.8_f32;
+                        let chip_r = 3.3_f32;
                         let thumb_left =
                             chip_pad + style_slide.clamp(0.0, 1.0) * (chip_item_w + chip_gap);
 
@@ -1406,7 +1413,7 @@ impl LinvernoApp {
                                 .id(id)
                                 .w(px(chip_item_w))
                                 .h(px(chip_item_h))
-                                .rounded(px(3.0))
+                                .rounded(px(chip_r))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1424,19 +1431,15 @@ impl LinvernoApp {
                                 }))
                                 .child(target.short_label())
                         };
-                        // Level-3 translucent micro-chip with smooth sliding thumb nested directly in
-                        // the spectrum plot's empty top-right corner (10K–20K, just left of -00dB).
                         let style_micro_chip = div()
                             .id("split-style-micro-chip")
                             .absolute()
                             .top(px(19.0))
                             .right(px(62.0))
                             .p(px(chip_pad))
-                            .rounded(px(4.5))
+                            .rounded(px(chip_outer_r))
                             .bg(chip_bg)
-                            .border_1()
-                            .border_color(chip_border)
-                            .opacity(0.74)
+                            .opacity(0.78)
                             .hover(|s| s.opacity(1.0))
                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                 if *hovered && this.spec_hover_pos.is_some() {
@@ -1452,7 +1455,7 @@ impl LinvernoApp {
                                     .left(px(thumb_left))
                                     .w(px(chip_item_w))
                                     .h(px(chip_item_h))
-                                    .rounded(px(3.0))
+                                    .rounded(px(chip_r))
                                     .bg(chip_thumb_bg),
                             )
                             .child(

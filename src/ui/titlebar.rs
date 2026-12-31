@@ -1540,10 +1540,10 @@ impl LinvernoApp {
             SegmentedToggleSpec {
                 item_w: 86.0,
                 item_h: 25.0,
-                gap: 3.0,
-                pad: 3.0,
+                gap: 2.0,
+                pad: 2.0,
                 outer_r: 7.5,
-                thumb_r: 5.0,
+                thumb_r: 5.5,
                 font_size: 12.0,
             },
             self.tab_anim.pos(),

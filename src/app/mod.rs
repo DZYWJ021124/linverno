@@ -35,14 +35,15 @@ use crate::win_integration::{
     post_swapchain_sync, restore_and_focus_window, sync_dwm_dark_mode,
 };
 
-/// Reusable eased sliding animation state (shared by 2-slot `ANALYZER/LIBRARY` & 3-slot `SPLIT/SPEC/LUFS`).
+/// Critically-damped sliding animation state with zero overshoot (shared by 2-slot
+/// `ANALYZER/LIBRARY`, 3-slot `SPLIT/SPEC/LUFS`, and 2-slot `BARS/FFT` toggles).
 #[derive(Clone, Copy)]
 pub(crate) struct SlideAnim {
     pos: f32,
-    from: f32,
+    vel: f32,
     to: f32,
     elapsed: f32,
-    duration: f32,
+    omega: f32,
     max_pos: f32,
     active: bool,
 }
@@ -55,12 +56,13 @@ impl SlideAnim {
     pub(crate) fn with_max(initial: f32, duration: f32, max_pos: f32) -> Self {
         let max_p = max_pos.max(1.0);
         let p = initial.clamp(0.0, max_p);
+        let dur = duration.max(0.04);
         Self {
             pos: p,
-            from: p,
+            vel: 0.0,
             to: p,
             elapsed: 0.0,
-            duration: duration.max(0.01),
+            omega: 5.5 / dur,
             max_pos: max_p,
             active: false,
         }
@@ -83,28 +85,47 @@ impl SlideAnim {
 
     pub(crate) fn animate_to(&mut self, target: f32) {
         let target = target.clamp(0.0, self.max_pos);
-        if (self.pos - target).abs() > 1e-4 {
-            self.from = self.pos;
+        if (self.pos - target).abs() > 1e-4 || self.vel.abs() > 1e-3 {
             self.to = target;
             self.elapsed = 0.0;
             self.active = true;
         } else {
             self.pos = target;
+            self.vel = 0.0;
+            self.to = target;
             self.active = false;
         }
     }
 
-    /// Advances the animation by `dt`. Returns `(stepped, just_finished)`.
+    /// Advances the critically-damped glide by `dt`. Returns `(stepped, just_finished)`.
     pub(crate) fn step(&mut self, dt: f32) -> (bool, bool) {
         if !self.active {
             return (false, false);
         }
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.016
+        };
         self.elapsed += dt;
-        let raw = (self.elapsed / self.duration).clamp(0.0, 1.0);
-        let eased = render::ease_out_quart(raw);
-        self.pos = self.from + (self.to - self.from) * eased;
-        if raw >= 1.0 {
+
+        // Sub-step integration keeps the critically-damped ODE unconditionally stable at any FPS.
+        const ZETA: f32 = 1.05;
+        let steps = ((dt / 0.008).ceil() as usize).clamp(1, 16);
+        let h = dt / steps as f32;
+        let w = self.omega;
+        let w2 = w * w;
+        let c = 2.0 * ZETA * w;
+        for _ in 0..steps {
+            let acc = w2 * (self.to - self.pos) - c * self.vel;
+            self.vel += acc * h;
+            self.pos += self.vel * h;
+        }
+        self.pos = self.pos.clamp(0.0, self.max_pos);
+
+        if (self.to - self.pos).abs() < 0.0008 && self.vel.abs() < 0.005 {
             self.pos = self.to;
+            self.vel = 0.0;
             self.active = false;
             (true, true)
         } else {
@@ -1020,5 +1041,24 @@ mod tests {
             assert!(v > prev && v <= 1.0);
             prev = v;
         }
+    }
+
+    #[test]
+    fn slide_anim_critically_damped_converges_without_overshoot() {
+        let mut anim = super::SlideAnim::with_max(0.0, 0.22, 2.0);
+        anim.animate_to(2.0);
+        let mut prev = 0.0_f32;
+        let mut finished = false;
+        for _ in 0..80 {
+            let (_, done) = anim.step(0.016);
+            assert!(anim.pos() >= prev - 1e-6 && anim.pos() <= 2.0);
+            prev = anim.pos();
+            if done {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished);
+        assert_eq!(anim.pos(), 2.0);
     }
 }

@@ -1,8 +1,11 @@
 use std::fs::File;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use symphonia::core::audio::sample::Sample;
 use symphonia::core::codecs::audio::{AudioDecoder as SymphAudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::common::Tier;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
@@ -11,6 +14,17 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase};
 
 use crate::audio::dsd::DsdDecoder;
+
+/// Shared Symphonia codec registry augmented with pure-Rust `symphonia_opus::OpusDecoder`.
+pub(crate) fn codec_registry() -> &'static CodecRegistry {
+    static REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut reg = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut reg);
+        reg.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+        reg
+    })
+}
 
 pub enum AudioSource {
     Symphonia(SymphoniaSource),
@@ -158,7 +172,7 @@ impl SymphoniaSource {
             _ => 0.0,
         };
 
-        let decoder = symphonia::default::get_codecs()
+        let decoder = codec_registry()
             .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
             .map_err(|e| format!("decoder init failed: {e}"))?;
 
@@ -296,5 +310,33 @@ impl SymphoniaSource {
         }
 
         produced
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::codec_registry;
+    use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+    use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
+    use symphonia::core::packet::PacketRef;
+    use symphonia::core::units::{Duration, Timestamp};
+
+    #[test]
+    fn codec_registry_decodes_opus_packet_in_pure_rust() {
+        let opus_head: [u8; 19] = [
+            b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', 1, 2, 0x38, 0x01, 0x80, 0xBB, 0x00,
+            0x00, 0x00, 0x00, 0,
+        ];
+        let mut params = AudioCodecParameters::new();
+        params
+            .for_codec(CODEC_ID_OPUS)
+            .with_extra_data(Box::new(opus_head));
+        let mut dec = codec_registry()
+            .make_audio_decoder(&params, &AudioDecoderOptions::default())
+            .expect("OpusDecoder must be registered");
+        let pkt_bytes = [0xFC, 0xFF, 0xFE];
+        let pkt = PacketRef::new(0, Timestamp::from(0u32), Duration::from(960u64), &pkt_bytes);
+        let decoded = dec.decode_ref(&pkt).expect("decode Opus frame");
+        assert_eq!(decoded.frames(), 960);
     }
 }

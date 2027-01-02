@@ -2,17 +2,21 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::audio::NormSource;
-use crate::fonts::FONT_UI;
+use crate::fonts::{FONT_MONO, ui_font};
 use crate::i18n::Lang;
 use crate::spectrum::render_window_bg_bars;
 use crate::theme::{Palette, apply_gpui_palette, apply_gpui_theme};
 use crate::transition::{ThemeTransition, render_theme_transition_overlay};
+use crate::ui::{
+    cool_shadow_base, glacial_card_bg, ice_highlight_base, lerp_f32, mix_col, pal_darkness,
+};
 use crate::win_integration::sync_dwm_dark_mode;
 
 use super::{LinvernoApp, Page};
@@ -34,10 +38,15 @@ impl LinvernoApp {
         let marquee_active = self.page == Page::Analyzer
             && self.title_overflow.get()
             && (self.snap.is_playing || self.title_hovered);
+        let drop_fading = self
+            .drop_overlay_shown_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(180));
         self.theme_anim.is_some()
             || self.tab_anim.is_active()
             || self.view_anim.is_active()
             || self.split_style_anim.is_active()
+            || self.playlist_anim.is_active()
+            || drop_fading
             || self.snap.applied_gen < self.engine.pending_gen()
             || self.snap.is_playing
             || self.snap.rms > 1e-6
@@ -152,9 +161,9 @@ impl LinvernoApp {
         }
 
         // Preload upcoming track up to 10 seconds before EOF (or halfway for short tracks) so both
-        // gapless audio handoff and background EBU R128 loudness pre-scanning complete BEFORE Track B starts.
+        // gapless audio handoff (PCM, DSD→PCM, and same-spec Bit-Perfect DoP/Native DSD) and
+        // background EBU R128 loudness pre-scanning complete BEFORE Track B starts.
         if self.snap.is_playing
-            && !self.snap.is_bit_perfect
             && self.snap.duration_secs > 2.0
             && self.preloaded_for_seq != self.current_seq
         {
@@ -163,8 +172,15 @@ impl LinvernoApp {
             if rem <= lead && rem > 0.25 {
                 self.preloaded_for_seq = self.current_seq;
                 if let Some(next_seq) = self.peek_next_seq_for_gapless() {
-                    if let Some(next_tr) = self.tracks.iter().find(|t| t.seq == next_seq) {
-                        if !next_tr.meta.is_dsd {
+                    if let Some(next_tr) = self.track_by_seq(next_seq).cloned() {
+                        let bit_perfect_compatible = !self.snap.is_bit_perfect
+                            || self.current_track().is_some_and(|cur| {
+                                next_tr.meta.is_dsd
+                                    && cur.meta.is_dsd
+                                    && next_tr.meta.sample_rate == cur.meta.sample_rate
+                                    && next_tr.meta.channels == cur.meta.channels
+                            });
+                        if bit_perfect_compatible {
                             let (rg_g, rg_p) = self.effective_rg_for(&next_tr.meta);
                             self.engine.preload_next(
                                 next_seq,
@@ -285,10 +301,11 @@ impl LinvernoApp {
         let (tab_stepped, _) = self.tab_anim.step(dt);
         let (view_stepped, view_finished) = self.view_anim.step(dt);
         let (style_stepped, _) = self.split_style_anim.step(dt);
+        let (pl_stepped, _) = self.playlist_anim.step(dt);
         if view_finished {
             self.sync_stereo_active();
         }
-        let tab_anim_stepped = tab_stepped || view_stepped || style_stepped;
+        let tab_anim_stepped = tab_stepped || view_stepped || style_stepped || pl_stepped;
 
         let should_paint = if self.fps_cap == 0 || wave_updated || anim_active || tab_anim_stepped {
             true
@@ -344,10 +361,63 @@ impl LinvernoApp {
         self.ensure_raf(window, cx);
         cx.notify();
     }
+
+    fn clear_drop_overlay(&mut self, window: &mut Window) {
+        self.external_drag_count = None;
+        self.external_drag_has_playlist = false;
+        self.drop_blur_ready = false;
+        self.drop_overlay_shown_at = None;
+        self.drop_blur_gen = self.drop_blur_gen.wrapping_add(1);
+        if let Some(old) = self.drop_blur_image.take() {
+            let _ = window.drop_image(old);
+        }
+    }
+
+    fn begin_drop_overlay_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_blur_gen = self.drop_blur_gen.wrapping_add(1);
+        let blur_gen = self.drop_blur_gen;
+        self.drop_blur_ready = false;
+        self.drop_overlay_shown_at = None;
+        if let Some(old) = self.drop_blur_image.take() {
+            let _ = window.drop_image(old);
+        }
+        cx.spawn_in(window, async move |weak, cx| {
+            let captured = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::win_integration::capture_blurred_window_bgra().and_then(
+                        |(w, h, bgra)| {
+                            let rgba = image::RgbaImage::from_raw(w, h, bgra)?;
+                            Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+                        },
+                    )
+                })
+                .await;
+            let _ = weak.update_in(cx, |this, win, cx| {
+                if this.drop_blur_gen != blur_gen || this.external_drag_count.is_none() {
+                    if let Some(stale) = captured {
+                        let _ = win.drop_image(stale);
+                    }
+                    return;
+                }
+                this.drop_blur_image = captured;
+                this.drop_blur_ready = true;
+                this.drop_overlay_shown_at = Some(Instant::now());
+                this.ensure_raf(win, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 impl Render for LinvernoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag()
+            && (self.external_drag_count.is_some() || self.drop_blur_image.is_some())
+        {
+            self.clear_drop_overlay(window);
+        }
         if self.needs_animation() && !self.raf_running {
             self.ensure_raf(window, cx);
         }
@@ -375,13 +445,45 @@ impl Render for LinvernoApp {
                 || !self.analyzer_view.shows_stereo()
                 || self.stereo.settled)
             && !self.view_anim.is_active()
-            && !self.split_style_anim.is_active();
+            && !self.split_style_anim.is_active()
+            && !self.playlist_anim.is_active();
+
+        let drop_overlay_count = if cx.has_active_drag() && self.drop_blur_ready {
+            self.external_drag_count
+        } else {
+            None
+        };
+        let drop_overlay_has_pl = self.external_drag_has_playlist;
 
         div()
+            .id("linverno-app-root")
             .relative()
             .size_full()
             .bg(pal.bg)
-            .font_family(FONT_UI)
+            .font(ui_font())
+            .on_drag_move::<ExternalPaths>(cx.listener(
+                |this, ev: &DragMoveEvent<ExternalPaths>, win, cx| {
+                    let paths = ev.drag(cx).paths();
+                    let count = paths.len().max(1);
+                    let has_pl = paths.iter().any(|p| crate::tags::is_playlist_file(p));
+                    if this.external_drag_count.is_none() {
+                        this.external_drag_count = Some(count);
+                        this.external_drag_has_playlist = has_pl;
+                        this.begin_drop_overlay_capture(win, cx);
+                    } else if this.external_drag_count != Some(count)
+                        || this.external_drag_has_playlist != has_pl
+                    {
+                        this.external_drag_count = Some(count);
+                        this.external_drag_has_playlist = has_pl;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, win, cx| {
+                this.clear_drop_overlay(win);
+                let list = paths.paths().to_vec();
+                this.import_paths_async(list, true, false, win, cx);
+            }))
             .child(
                 div()
                     .absolute()
@@ -413,10 +515,6 @@ impl Render for LinvernoApp {
                             }
                         }),
                     )
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, win, cx| {
-                        let list = paths.paths().to_vec();
-                        this.import_paths_async(list, true, false, win, cx);
-                    }))
                     .child(self.render_title_bar(pal, window, cx))
                     .child(self.render_header(pal, cx))
                     .child(
@@ -660,11 +758,150 @@ impl Render for LinvernoApp {
             )
             .when_some(
                 self.track_info_seq
-                    .and_then(|s| self.tracks.iter().find(|t| t.seq == s).cloned()),
+                    .and_then(|s| self.track_by_seq(s).cloned()),
                 |this, entry| this.child(self.render_track_info_modal(&entry, pal, cx)),
             )
             .when_some(self.cover_lightbox.clone(), |this, lb| {
                 this.child(self.render_cover_lightbox_modal(&lb, pal, cx))
+            })
+            .when_some(drop_overlay_count, |this, count| {
+                let d = pal_darkness(pal);
+                let pl_name = self.active_playlist_display_name();
+                let title = if drop_overlay_has_pl {
+                    lang.pick("Drop Audio or Playlists to Import", "松开以导入音频或播放列表")
+                } else {
+                    lang.pick("Drop Audio Files or Folders", "松开以添加音频文件或文件夹")
+                };
+                let subtitle = match lang {
+                    Lang::En if count == 1 => format!("1 item ready · {pl_name}"),
+                    Lang::En => format!("{count} items ready · {pl_name}"),
+                    Lang::Zh => format!("{count} 个项目已就绪 · 添加至「{pl_name}」"),
+                };
+                let fade_t = self
+                    .drop_overlay_shown_at
+                    .map(|t| (t.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0))
+                    .unwrap_or(1.0);
+                let u = 1.0 - fade_t;
+                let fade = 1.0 - u * u * u;
+                let blur_img = self.drop_blur_image.clone();
+                let veil_alpha = if blur_img.is_some() {
+                    lerp_f32(0.24, 0.30, d)
+                } else {
+                    lerp_f32(0.62, 0.68, d)
+                };
+                let sh = cool_shadow_base(d);
+                let hi = ice_highlight_base(d);
+                let rim_tint = mix_col(hi, pal.accent, lerp_f32(0.18, 0.38, d));
+                // Borderless floating frosted-glass sheet shadows: deep elevated cast + soft
+                // grounding contact + delicate inset icy bevel (zero hard 1px border seam).
+                let card_shadows = vec![
+                    BoxShadow::new(px(0.0), px(22.0), sh.alpha(lerp_f32(0.22, 0.66, d)))
+                        .blur_radius(px(46.0))
+                        .spread_radius(px(-8.0)),
+                    BoxShadow::new(px(0.0), px(6.0), sh.alpha(lerp_f32(0.12, 0.44, d)))
+                        .blur_radius(px(16.0))
+                        .spread_radius(px(-2.0)),
+                    BoxShadow::new(px(0.0), px(0.0), pal.accent.alpha(lerp_f32(0.09, 0.16, d)))
+                        .blur_radius(px(26.0))
+                        .spread_radius(px(-6.0)),
+                    BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(0.92, 0.24, d)))
+                        .blur_radius(px(1.5))
+                        .inset(),
+                    BoxShadow::new(px(0.0), px(-1.0), sh.alpha(lerp_f32(0.08, 0.36, d)))
+                        .blur_radius(px(1.5))
+                        .inset(),
+                    BoxShadow::new(px(0.0), px(0.0), rim_tint.alpha(lerp_f32(0.38, 0.22, d)))
+                        .blur_radius(px(1.5))
+                        .inset(),
+                ];
+                let badge_shadows = vec![
+                    BoxShadow::new(px(0.0), px(1.0), hi.alpha(lerp_f32(0.75, 0.20, d)))
+                        .blur_radius(px(1.5))
+                        .inset(),
+                    BoxShadow::new(px(0.0), px(0.0), pal.accent.alpha(lerp_f32(0.24, 0.34, d)))
+                        .blur_radius(px(2.0))
+                        .inset(),
+                ];
+
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .overflow_hidden()
+                        .opacity(fade)
+                        .bg(pal.bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when_some(blur_img, |layer, img_arc| {
+                            layer.child(
+                                img(ImageSource::Render(img_arc))
+                                    .absolute()
+                                    .inset(px(-2.0))
+                                    .object_fit(ObjectFit::Fill),
+                            )
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(pal.bg.alpha(veil_alpha)),
+                        )
+                        .child(
+                            v_flex()
+                                .relative()
+                                .w(px(384.0))
+                                .px(px(30.0))
+                                .py(px(26.0))
+                                .gap(px(10.0))
+                                .items_center()
+                                .rounded(px(14.0))
+                                .bg(glacial_card_bg(pal, lerp_f32(0.92, 0.90, d)))
+                                .shadow(card_shadows)
+                                .child(
+                                    div()
+                                        .size(px(48.0))
+                                        .rounded(px(24.0))
+                                        .bg(pal.accent_soft)
+                                        .shadow(badge_shadows)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(if drop_overlay_has_pl {
+                                                IconName::ListMusic
+                                            } else {
+                                                IconName::FolderPlus
+                                            })
+                                            .size(px(22.0))
+                                            .text_color(pal.accent),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(15.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(pal.text)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(pal.muted)
+                                        .child(subtitle),
+                                )
+                                .child(
+                                    div()
+                                        .pt(px(2.0))
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.0))
+                                        .text_color(pal.accent_dim)
+                                        .child(
+                                            "FLAC · WAV · DSD · OPUS · M4A · MP3 · OGG · M3U8 · CUE",
+                                        ),
+                                ),
+                        ),
+                )
             })
             .when_some(theme_overlay, |this, overlay| this.child(overlay))
     }

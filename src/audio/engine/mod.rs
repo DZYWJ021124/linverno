@@ -940,6 +940,64 @@ mod tests {
     }
 
     #[test]
+    fn dsd_gapless_chaining_rules_match_shared_pcm_and_bitperfect_constraints() {
+        use super::stream::{can_chain_dsd_bitperfect, can_chain_pcm_gapless};
+
+        // Shared mode: DSD↔DSD and DSD↔PCM chain seamlessly when channel count matches
+        assert!(can_chain_pcm_gapless(
+            true, 44_100, Some(2_822_400), 2,
+            true, 44_100, Some(2_822_400), 2,
+            false, false, DsdMode::Dop
+        ));
+        assert!(can_chain_pcm_gapless(
+            true, 44_100, Some(11_289_600), 2,
+            false, 96_000, None, 2,
+            false, false, DsdMode::Dop
+        ));
+        assert!(!can_chain_pcm_gapless(
+            true, 44_100, Some(2_822_400), 2,
+            true, 44_100, Some(2_822_400), 1,
+            false, false, DsdMode::Dop
+        ));
+
+        // Exclusive PCM mode: DSD→DSD chains when rate matches, never crosses DSD↔PCM
+        assert!(can_chain_pcm_gapless(
+            true, 44_100, Some(2_822_400), 2,
+            true, 44_100, Some(11_289_600), 2,
+            true, true, DsdMode::Pcm
+        ));
+        assert!(!can_chain_pcm_gapless(
+            true, 44_100, Some(11_289_600), 2,
+            true, 44_100, Some(2_822_400), 2,
+            true, true, DsdMode::Dop
+        ));
+        assert!(can_chain_pcm_gapless(
+            true, 44_100, Some(11_289_600), 2,
+            true, 44_100, Some(11_289_600), 2,
+            true, true, DsdMode::Dop
+        ));
+        assert!(!can_chain_pcm_gapless(
+            true, 44_100, Some(2_822_400), 2,
+            false, 44_100, None, 2,
+            true, true, DsdMode::Pcm
+        ));
+
+        // Bit-Perfect DoP / Native DSD: requires exact matching DSD rate, channels, and tap rate
+        assert!(can_chain_dsd_bitperfect(
+            Some((11_289_600, "DSD256")), 2, 44_100,
+            Some((11_289_600, "DSD256")), 2, 44_100
+        ));
+        assert!(!can_chain_dsd_bitperfect(
+            Some((11_289_600, "DSD256")), 2, 44_100,
+            Some((2_822_400, "DSD64")), 2, 44_100
+        ));
+        assert!(!can_chain_dsd_bitperfect(
+            Some((2_822_400, "DSD64")), 2, 44_100,
+            None, 2, 44_100
+        ));
+    }
+
+    #[test]
     #[ignore = "live WASAPI hardware wall-clock playback rate test"]
     fn live_wasapi_exclusive_and_shared_playback_rate_is_1x() {
         use std::fs::File;

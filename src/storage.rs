@@ -60,6 +60,9 @@ pub struct AppSettings {
     // Remember last active track & playback position across restarts
     pub last_track_key: Option<String>,
     pub last_pos_secs: f32,
+    // Optional Windows system tray behavior (hide window to notification area on minimize)
+    #[serde(default)]
+    pub minimize_to_tray: bool,
 }
 
 impl Default for AppSettings {
@@ -89,6 +92,7 @@ impl Default for AppSettings {
             win_maximized: false,
             last_track_key: None,
             last_pos_secs: 0.0,
+            minimize_to_tray: false,
         }
     }
 }
@@ -281,6 +285,60 @@ pub fn flush_settings_saves() {
     }
 }
 
+pub const DEFAULT_PLAYLIST_ID: &str = "default";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedPlaylist {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub tracks: Vec<TrackMeta>,
+    #[serde(default)]
+    pub sort_idx: u8,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlaylistsStore {
+    pub active_id: String,
+    pub playlists: Vec<SavedPlaylist>,
+}
+
+impl PlaylistsStore {
+    pub fn single_default(tracks: Vec<TrackMeta>, sort_idx: u8) -> Self {
+        Self {
+            active_id: DEFAULT_PLAYLIST_ID.to_string(),
+            playlists: vec![SavedPlaylist {
+                id: DEFAULT_PLAYLIST_ID.to_string(),
+                name: String::new(),
+                tracks,
+                sort_idx,
+            }],
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        let mut seen_ids = std::collections::HashSet::new();
+        self.playlists.retain_mut(|pl| {
+            let trimmed = pl.id.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            if trimmed.len() != pl.id.len() {
+                pl.id = trimmed.to_string();
+            }
+            seen_ids.insert(pl.id.clone())
+        });
+        if self.playlists.is_empty() {
+            return Self::single_default(Vec::new(), 0);
+        }
+        if !self.playlists.iter().any(|p| p.id == self.active_id) {
+            self.active_id = self.playlists[0].id.clone();
+        }
+        self
+    }
+}
+
 pub fn load_library() -> Vec<TrackMeta> {
     let p = data_dir().join("library.json");
     fs::read_to_string(p)
@@ -289,27 +347,41 @@ pub fn load_library() -> Vec<TrackMeta> {
         .unwrap_or_default()
 }
 
-pub fn save_library(tracks: &[TrackMeta]) {
-    let p = data_dir().join("library.json");
-    if let Ok(json) = serde_json::to_string(tracks) {
+/// Loads all saved local playlists from `playlists.json`, transparently migrating legacy single-list
+/// `library.json` installations on first run.
+pub fn load_playlists(default_sort_idx: u8) -> PlaylistsStore {
+    let p = data_dir().join("playlists.json");
+    if let Ok(raw) = fs::read_to_string(&p) {
+        if let Ok(store) = serde_json::from_str::<PlaylistsStore>(&raw) {
+            if !store.playlists.is_empty() {
+                return store.sanitized();
+            }
+        }
+    }
+    PlaylistsStore::single_default(load_library(), default_sort_idx)
+}
+
+pub fn save_playlists(store: &PlaylistsStore) {
+    let p = data_dir().join("playlists.json");
+    if let Ok(json) = serde_json::to_string(store) {
         let _ = atomic_write(&p, json.as_bytes());
     }
 }
 
-struct LibraryWriter {
-    tx: mpsc::Sender<Vec<TrackMeta>>,
+struct PlaylistsWriter {
+    tx: mpsc::Sender<PlaylistsStore>,
     pending: Arc<(Mutex<usize>, Condvar)>,
 }
 
-static LIB_WRITER: OnceLock<LibraryWriter> = OnceLock::new();
+static PLAYLISTS_WRITER: OnceLock<PlaylistsWriter> = OnceLock::new();
 
-fn library_writer() -> &'static LibraryWriter {
-    LIB_WRITER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Vec<TrackMeta>>();
+fn playlists_writer() -> &'static PlaylistsWriter {
+    PLAYLISTS_WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<PlaylistsStore>();
         let pending = Arc::new((Mutex::new(0_usize), Condvar::new()));
         let pend_bg = pending.clone();
         let _ = std::thread::Builder::new()
-            .name("linverno-library-io".into())
+            .name("linverno-playlists-io".into())
             .spawn(move || {
                 while let Ok(mut latest) = rx.recv() {
                     let mut batch = 1_usize;
@@ -317,7 +389,7 @@ fn library_writer() -> &'static LibraryWriter {
                         latest = newer;
                         batch += 1;
                     }
-                    save_library(&latest);
+                    save_playlists(&latest);
                     let (lock, cv) = &*pend_bg;
                     if let Ok(mut cnt) = lock.lock() {
                         *cnt = cnt.saturating_sub(batch);
@@ -327,28 +399,28 @@ fn library_writer() -> &'static LibraryWriter {
                     }
                 }
             });
-        LibraryWriter { tx, pending }
+        PlaylistsWriter { tx, pending }
     })
 }
 
-/// Non-blocking library persistence: coalesces rapid import/remove/clear edits onto a single
-/// background thread so UI interaction stays 0 ms stall-free even with 10,000+ tracks.
-pub fn save_library_async(tracks: Vec<TrackMeta>) {
-    let w = library_writer();
+/// Non-blocking multi-playlist persistence: coalesces rapid edits onto a dedicated background thread
+/// so switching/importing/deleting playlists stays 0 ms stall-free even with 10,000+ tracks.
+pub fn save_playlists_async(store: PlaylistsStore) {
+    let w = playlists_writer();
     let (lock, _) = &*w.pending;
     if let Ok(mut cnt) = lock.lock() {
         *cnt += 1;
     }
-    if w.tx.send(tracks).is_err() {
+    if w.tx.send(store).is_err() {
         if let Ok(mut cnt) = lock.lock() {
             *cnt = cnt.saturating_sub(1);
         }
     }
 }
 
-/// Waits briefly on clean window close so any in-flight background `library.json` write finishes.
-pub fn flush_library_saves() {
-    let Some(w) = LIB_WRITER.get() else {
+/// Waits briefly on clean window close so any in-flight background `playlists.json` write finishes.
+pub fn flush_playlists_saves() {
+    let Some(w) = PLAYLISTS_WRITER.get() else {
         return;
     };
     let (lock, cv) = &*w.pending;
@@ -421,5 +493,44 @@ mod tests {
         assert_eq!(s.last_pos_secs, 0.0);
         assert_eq!(s.norm_target_lufs, -9.0);
         assert_eq!(s.av_sync_offset_ms, 200);
+    }
+
+    #[test]
+    fn playlists_store_sanitizes_duplicates_and_repairs_missing_active_id() {
+        let raw = PlaylistsStore {
+            active_id: "missing".to_string(),
+            playlists: vec![
+                SavedPlaylist {
+                    id: "  ".to_string(),
+                    name: "Bad".to_string(),
+                    tracks: Vec::new(),
+                    sort_idx: 0,
+                },
+                SavedPlaylist {
+                    id: "p1".to_string(),
+                    name: "Classical".to_string(),
+                    tracks: Vec::new(),
+                    sort_idx: 2,
+                },
+                SavedPlaylist {
+                    id: "p1".to_string(),
+                    name: "Duplicate".to_string(),
+                    tracks: Vec::new(),
+                    sort_idx: 0,
+                },
+            ],
+        };
+        let clean = raw.sanitized();
+        assert_eq!(clean.playlists.len(), 1);
+        assert_eq!(clean.active_id, "p1");
+        assert_eq!(clean.playlists[0].name, "Classical");
+
+        let empty = PlaylistsStore {
+            active_id: "none".to_string(),
+            playlists: Vec::new(),
+        }
+        .sanitized();
+        assert_eq!(empty.playlists.len(), 1);
+        assert_eq!(empty.active_id, DEFAULT_PLAYLIST_ID);
     }
 }

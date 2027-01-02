@@ -161,9 +161,38 @@ pub fn shape_canvas_line(
         .shape_line(s, px(size_px), &runs, None)
 }
 
+/// Safe system sans-serif fallback chain for bundled `FONT_UI` (`Noto Sans SC`), covering
+/// Korean Hangul (`Malgun Gothic`), Japanese extensions (`Yu Gothic UI`), Extended Latin/Greek/
+/// Cyrillic (`Segoe UI`), Traditional Chinese (`Microsoft JhengHei UI`), and musical/technical
+/// symbols (`Segoe UI Symbol`) without ever referencing a bundled font family name (preventing
+/// DirectWrite system-vs-bundled glyph-ID collisions).
+pub fn ui_font_fallbacks() -> FontFallbacks {
+    static FALLBACKS: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
+    FALLBACKS
+        .get_or_init(|| {
+            FontFallbacks::from_fonts(vec![
+                "Malgun Gothic".to_string(),
+                "Yu Gothic UI".to_string(),
+                "Segoe UI".to_string(),
+                "Microsoft JhengHei UI".to_string(),
+                "Segoe UI Symbol".to_string(),
+            ])
+        })
+        .clone()
+}
+
+/// Primary UI `Font` (`Noto Sans SC` + safe system script/symbol fallbacks).
+pub fn ui_font() -> Font {
+    Font {
+        family: FONT_UI.into(),
+        fallbacks: Some(ui_font_fallbacks()),
+        ..Default::default()
+    }
+}
+
 /// Serif fallback chain for `FONT_TITLE` (`Pa1 Serif SC`) so characters outside the CJK/ASCII
-/// subset (e.g. Greek `Λ Ω Δ Σ`, Cyrillic, Extended Latin, math symbols `∧`) stay in matching
-/// high-contrast bold serif instead of falling back to Windows sans-serif `Segoe UI`.
+/// subset (e.g. Greek `Λ Ω Δ Σ`, Cyrillic, Extended Latin, Hangul variants, musical/math symbols
+/// `♯ ♭ ∧`) stay in matching high-contrast serif / clean script fallback instead of tofu.
 pub fn title_font_fallbacks() -> FontFallbacks {
     static FALLBACKS: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
     FALLBACKS
@@ -173,6 +202,9 @@ pub fn title_font_fallbacks() -> FontFallbacks {
                 "Times New Roman".to_string(),
                 "Cambria".to_string(),
                 "Palatino Linotype".to_string(),
+                "Batang".to_string(),
+                "Malgun Gothic".to_string(),
+                "Segoe UI Symbol".to_string(),
             ])
         })
         .clone()
@@ -232,8 +264,36 @@ pub fn register_bundled_fonts(cx: &App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FONT_MONO, FONT_UI, build_canvas_text_runs};
+    use super::{
+        FONT_BRAND, FONT_MONO, FONT_TITLE, FONT_UI, build_canvas_text_runs, title_font_fallbacks,
+        ui_font, ui_font_fallbacks,
+    };
     use gpui_kit::{Font, Hsla};
+
+    #[test]
+    fn system_font_fallbacks_cover_hangul_and_never_collide_with_bundled_families() {
+        let bundled = [FONT_BRAND, FONT_TITLE, FONT_UI, FONT_MONO];
+        let ui_fb = ui_font_fallbacks();
+        let ui_list = ui_fb.fallback_list();
+        assert!(ui_list.iter().any(|f| f == "Malgun Gothic"));
+        assert!(ui_list.iter().any(|f| f == "Segoe UI"));
+        for fam in ui_list {
+            assert!(
+                !bundled.contains(&fam.as_str()),
+                "UI fallback must never reference bundled family `{fam}`"
+            );
+        }
+        let title_fb = title_font_fallbacks();
+        for fam in title_fb.fallback_list() {
+            assert!(
+                !bundled.contains(&fam.as_str()),
+                "Title fallback must never reference bundled family `{fam}`"
+            );
+        }
+        let f = ui_font();
+        assert_eq!(f.family.as_ref(), FONT_UI);
+        assert!(f.fallbacks.is_some());
+    }
 
     fn test_mono_font() -> Font {
         Font {

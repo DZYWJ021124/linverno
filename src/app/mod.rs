@@ -24,14 +24,13 @@ use crate::spectrogram::{SpectrogramState, SpectrogramTexCache};
 use crate::spectrum::{SpectrumState, SplitSpectrumStyle};
 use crate::stereo::{AnalyzerViewMode, StereoState};
 use crate::storage::{
-    AppSettings, flush_library_saves, flush_settings_saves, load_library, save_library_async,
-    save_settings_async,
+    AppSettings, DEFAULT_PLAYLIST_ID, PlaylistsStore, SavedPlaylist, flush_playlists_saves,
+    flush_settings_saves, load_playlists, save_playlists_async, save_settings_async,
 };
-use crate::tags::TrackMeta;
 use crate::theme::apply_gpui_theme;
 use crate::transition::ThemeTransition;
 use crate::win_integration::{
-    IpcEvent, MediaKeyCommand, SingleInstanceGuard, SmtcBridge, TaskbarProgress,
+    DesktopAction, IpcEvent, MediaKeyCommand, SingleInstanceGuard, SmtcBridge, TaskbarProgress,
     post_swapchain_sync, restore_and_focus_window, sync_dwm_dark_mode,
 };
 
@@ -97,6 +96,25 @@ impl SlideAnim {
         }
     }
 
+    /// Updates the upper bound of the sliding range (for dynamic-length switchers like playlists).
+    pub(crate) fn set_max_pos(&mut self, max_pos: f32) {
+        let max_p = max_pos.max(1.0);
+        self.max_pos = max_p;
+        self.pos = self.pos.clamp(0.0, max_p);
+        self.to = self.to.clamp(0.0, max_p);
+    }
+
+    /// Immediately locks the thumb to `target` with zero velocity (used after playlist deletion
+    /// or inline rename so reindexing never triggers a spurious glide).
+    pub(crate) fn snap_to(&mut self, target: f32) {
+        let t = target.clamp(0.0, self.max_pos);
+        self.pos = t;
+        self.to = t;
+        self.vel = 0.0;
+        self.elapsed = 0.0;
+        self.active = false;
+    }
+
     /// Advances the critically-damped glide by `dt`. Returns `(stepped, just_finished)`.
     pub(crate) fn step(&mut self, dt: f32) -> (bool, bool) {
         if !self.active {
@@ -140,6 +158,28 @@ pub(crate) struct CoverLightbox {
     pub(crate) orig_dims: Option<(u32, u32)>,
     pub(crate) title: String,
     pub(crate) subtitle: String,
+}
+
+/// A local library playlist tab. While active (`idx == active_playlist_idx`), its live track vector
+/// is swapped into `LinvernoApp::tracks` (leaving `self.tracks` empty with zero duplicated memory).
+pub(crate) struct LocalPlaylist {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) tracks: Vec<TrackEntry>,
+    pub(crate) sort_mode: SortMode,
+}
+
+impl LocalPlaylist {
+    pub(crate) fn display_name(&self, lang: Lang) -> String {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() && self.id == DEFAULT_PLAYLIST_ID {
+            lang.pick("Default", "默认曲库").to_string()
+        } else if trimmed.is_empty() {
+            lang.pick("Untitled", "未命名歌单").to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -228,6 +268,8 @@ pub(crate) struct LinvernoApp {
     pub(crate) volume_pct: f32,
     pub(crate) muted_prev_vol: Option<f32>,
     pub(crate) last_dir: Option<PathBuf>,
+    pub(crate) minimize_to_tray: bool,
+    force_quit: bool,
     pub(crate) no_save: bool,
 
     // Persisted window geometry snapshot (updated on bounds changes & close)
@@ -241,9 +283,15 @@ pub(crate) struct LinvernoApp {
     pub(crate) vol_slider: Entity<SliderState>,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) search_query: String,
+    pub(crate) playlist_rename_input: Entity<InputState>,
+    pub(crate) renaming_playlist_id: Option<String>,
     pub(crate) lib_scroll: UniformListScrollHandle,
 
-    // Library & playback state
+    // Multi-playlist library & playback state
+    pub(crate) playlists: Vec<LocalPlaylist>,
+    pub(crate) active_playlist_idx: usize,
+    pub(crate) playing_playlist_id: Option<String>,
+    pub(crate) next_playlist_uid: u64,
     pub(crate) tracks: Vec<TrackEntry>,
     pub(crate) visible_entries_cache: Rc<Vec<TrackEntry>>,
     pub(crate) visible_dur_secs: f64,
@@ -269,6 +317,13 @@ pub(crate) struct LinvernoApp {
     pub(crate) is_stopped: bool,
     settings_save_gen: u64,
 
+    pub(crate) external_drag_count: Option<usize>,
+    pub(crate) external_drag_has_playlist: bool,
+    pub(super) drop_blur_image: Option<Arc<RenderImage>>,
+    pub(super) drop_blur_ready: bool,
+    pub(super) drop_blur_gen: u64,
+    pub(super) drop_overlay_shown_at: Option<Instant>,
+
     // Interactive waveform hover/scrub + spectrum/stereo/lufs hover probe + overflowing long-title marquee
     pub(crate) wave_hover_ratio: Option<f32>,
     pub(crate) wave_scrubbing: bool,
@@ -292,6 +347,7 @@ pub(crate) struct LinvernoApp {
     pub(crate) tab_anim: SlideAnim,         // 0.0 = Analyzer, 1.0 = Library
     pub(crate) view_anim: SlideAnim,        // 0.0 = SPLIT, 1.0 = SPEC, 2.0 = LUFS
     pub(crate) split_style_anim: SlideAnim, // 0.0 = BARS, 1.0 = FFT
+    pub(crate) playlist_anim: SlideAnim,    // 0.0 ..= (playlists.len() - 1)
     raf_running: bool,
     last_frame: Instant,
     pub(crate) fps_budget_ms: f32,
@@ -358,6 +414,9 @@ impl LinvernoApp {
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(lang.search_placeholder()));
+        let playlist_rename_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(lang.pick("Playlist name…", "输入歌单名…"))
+        });
 
         let sub_vol = cx.subscribe(&vol_slider, |this, _, event: &SliderEvent, cx| {
             if let SliderEvent::Change(val) = event {
@@ -379,6 +438,18 @@ impl LinvernoApp {
                 cx.notify();
             }
         });
+
+        let sub_rename = cx.subscribe_in(
+            &playlist_rename_input,
+            window,
+            |this, _, event: &InputEvent, win, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    if this.renaming_playlist_id.is_some() {
+                        this.commit_rename_playlist(win, cx);
+                    }
+                }
+            },
+        );
 
         let sub_bounds = cx.observe_window_bounds(window, |this, win, _cx| {
             let prev_size = this.last_win_size;
@@ -455,21 +526,49 @@ impl LinvernoApp {
             }
         });
 
-        let mut tracks = Vec::new();
-        let mut seen = HashSet::new();
         let mut next_seq = 0_usize;
-
-        if !no_save {
-            for meta in load_library() {
+        let store = if no_save {
+            PlaylistsStore::single_default(Vec::new(), settings.sort_idx)
+        } else {
+            load_playlists(settings.sort_idx)
+        };
+        let mut playlists: Vec<LocalPlaylist> = Vec::with_capacity(store.playlists.len());
+        let mut active_playlist_idx = 0_usize;
+        for (i, saved) in store.playlists.into_iter().enumerate() {
+            if saved.id == store.active_id {
+                active_playlist_idx = i;
+            }
+            let mut seen = HashSet::new();
+            let mut entries = Vec::with_capacity(saved.tracks.len());
+            for meta in saved.tracks {
                 let key = track_key(&meta);
                 if seen.insert(key) {
-                    tracks.push(TrackEntry::new(next_seq, meta));
+                    entries.push(TrackEntry::new(next_seq, meta));
                     next_seq += 1;
                 }
             }
+            playlists.push(LocalPlaylist {
+                id: saved.id,
+                name: saved.name,
+                tracks: entries,
+                sort_mode: SortMode::from_idx(saved.sort_idx),
+            });
         }
+        if playlists.is_empty() {
+            playlists.push(LocalPlaylist {
+                id: DEFAULT_PLAYLIST_ID.to_string(),
+                name: String::new(),
+                tracks: Vec::new(),
+                sort_mode: SortMode::from_idx(settings.sort_idx),
+            });
+            active_playlist_idx = 0;
+        }
+        let next_playlist_uid = (playlists.len() as u64) + 1;
+        let active_sort_mode = playlists[active_playlist_idx].sort_mode;
+        let mut tracks = std::mem::take(&mut playlists[active_playlist_idx].tracks);
 
-        // Import any CLI --add / positional paths (supports audio files, folders, .m3u8, .cue)
+        // Import any CLI --add / positional paths into the active playlist
+        let mut seen: HashSet<String> = tracks.iter().map(|t| t.path_key.clone()).collect();
         let mut first_cli_seq = None;
         let mut cli_added_any = false;
         let first_cli_key = cli_add.first().map(|p| canonical_key(p));
@@ -500,6 +599,7 @@ impl LinvernoApp {
         let now = Instant::now();
         let initial_view_pos = analyzer_view.slide_pos();
         let initial_style_pos = split_style.slide_pos();
+        let initial_pl_max = playlists.len().saturating_sub(1).max(1) as f32;
         let spectrum_state = SpectrumState::new(settings.db_floor);
         let spec_snapshot_cache = Arc::new(spectrum_state.clone());
         let mut app = Self {
@@ -526,6 +626,8 @@ impl LinvernoApp {
             volume_pct: settings.volume_pct,
             muted_prev_vol: None,
             last_dir: settings.last_dir,
+            minimize_to_tray: settings.minimize_to_tray,
+            force_quit: false,
             no_save,
             win_x: settings.win_x,
             win_y: settings.win_y,
@@ -535,14 +637,20 @@ impl LinvernoApp {
             vol_slider,
             search_input,
             search_query: String::new(),
+            playlist_rename_input,
+            renaming_playlist_id: None,
             lib_scroll: UniformListScrollHandle::new(),
+            playlists,
+            active_playlist_idx,
+            playing_playlist_id: None,
+            next_playlist_uid,
             tracks,
             visible_entries_cache: Rc::new(Vec::new()),
             visible_dur_secs: 0.0,
             offline_count: 0,
             visible_cache_dirty: true,
             next_seq,
-            sort_mode: SortMode::from_idx(settings.sort_idx),
+            sort_mode: active_sort_mode,
             current_seq: None,
             selected_seq: None,
             selected_seqs: HashSet::new(),
@@ -560,6 +668,12 @@ impl LinvernoApp {
             library_gen: 0,
             is_stopped: true,
             settings_save_gen: 0,
+            external_drag_count: None,
+            external_drag_has_playlist: false,
+            drop_blur_image: None,
+            drop_blur_ready: false,
+            drop_blur_gen: 0,
+            drop_overlay_shown_at: None,
             wave_hover_ratio: None,
             wave_scrubbing: false,
             spec_hover_pos: None,
@@ -580,6 +694,7 @@ impl LinvernoApp {
             tab_anim: SlideAnim::new(0.0, 0.24),
             view_anim: SlideAnim::with_max(initial_view_pos, 0.22, 2.0),
             split_style_anim: SlideAnim::new(initial_style_pos, 0.22),
+            playlist_anim: SlideAnim::with_max(active_playlist_idx as f32, 0.22, initial_pl_max),
             raf_running: false,
             last_frame: now,
             fps_budget_ms: 0.0,
@@ -601,6 +716,7 @@ impl LinvernoApp {
             _subscriptions: vec![
                 sub_vol,
                 sub_search,
+                sub_rename,
                 sub_bounds,
                 sub_visibility,
                 sub_appearance,
@@ -610,17 +726,32 @@ impl LinvernoApp {
         };
 
         sync_dwm_dark_mode(app.dark);
+        app.taskbar.set_minimize_to_tray(app.minimize_to_tray);
+        app.taskbar.set_language(app.lang == Lang::Zh);
 
-        // Persist exact final window bounds + playback position synchronously right when window closes
+        // Persist exact final window bounds + playback position synchronously right when window closes,
+        // or intercept Close (`×` / Alt+F4) to hide into the Windows System Tray when enabled.
         let weak_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |win, app_cx| {
+            let mut allow_close = true;
             let _ = weak_close.update(app_cx, |this, _cx| {
-                this.record_window_bounds(win);
+                if !this.was_hidden {
+                    this.record_window_bounds(win);
+                }
                 this.snap = this.engine.snapshot();
+                if this.minimize_to_tray && !this.force_quit && this.taskbar.hide_to_tray() {
+                    this.was_hidden = true;
+                    this.engine.set_fft_active(false);
+                    this.sync_stereo_active();
+                    this.spectrogram_tex.borrow_mut().evict(win);
+                    this.persist_settings();
+                    allow_close = false;
+                    return;
+                }
                 this.persist_settings_sync();
-                flush_library_saves();
+                flush_playlists_saves();
             });
-            true
+            allow_close
         });
 
         if cli_added_any {
@@ -633,10 +764,20 @@ impl LinvernoApp {
             app.play_seq_at(start_seq, true, 0.0, window, cx);
         } else if !no_save {
             if let Some(ref key) = restore_key {
-                if let Some(tr) = app.tracks.iter().find(|t| &t.path_key == key) {
-                    let seq = tr.seq;
-                    let clamped_pos = if tr.meta.duration_secs > 0.0 {
-                        (restore_pos as f64).min((tr.meta.duration_secs as f64 - 0.5).max(0.0))
+                let found = app
+                    .tracks
+                    .iter()
+                    .find(|t| &t.path_key == key)
+                    .or_else(|| {
+                        app.playlists
+                            .iter()
+                            .flat_map(|pl| pl.tracks.iter())
+                            .find(|t| &t.path_key == key)
+                    })
+                    .map(|t| (t.seq, t.meta.duration_secs));
+                if let Some((seq, dur)) = found {
+                    let clamped_pos = if dur > 0.0 {
+                        (restore_pos as f64).min((dur as f64 - 0.5).max(0.0))
                     } else {
                         restore_pos as f64
                     };
@@ -682,6 +823,7 @@ impl LinvernoApp {
 
     fn start_os_event_pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let smtc_wake = self.smtc.wake_flag.clone();
+        let taskbar_wake = self.taskbar.wake_flag.clone();
         let ipc_wake = self.ipc_guard.as_ref().map(|g| g.wake_flag.clone());
         let engine_playing = self.engine.playing_flag();
         let engine_event_gen = self.engine.event_gen();
@@ -689,12 +831,13 @@ impl LinvernoApp {
         let epoch = self.bg_epoch;
 
         cx.spawn_in(window, async move |weak, cx| {
-            // Brief startup delay so GPUI's native Win32 HWND is visible before SMTC attaches
+            // Brief startup delay so GPUI's native Win32 HWND is visible before SMTC/Taskbar attach
             cx.background_executor()
                 .timer(Duration::from_millis(160))
                 .await;
             let _ = weak.update_in(cx, |this, _win, _cx| {
                 this.smtc.try_attach();
+                this.taskbar.try_attach();
                 this.sync_smtc();
             });
 
@@ -705,6 +848,7 @@ impl LinvernoApp {
                     .timer(Duration::from_millis(100))
                     .await;
                 let has_smtc = smtc_wake.swap(false, Ordering::AcqRel);
+                let has_taskbar = taskbar_wake.swap(false, Ordering::AcqRel);
                 let has_ipc = ipc_wake
                     .as_ref()
                     .map(|f| f.swap(false, Ordering::AcqRel))
@@ -714,16 +858,16 @@ impl LinvernoApp {
                 if has_engine_ev {
                     seen_ev_gen = cur_ev;
                 }
-                // When the window is minimized, occluded, or on another virtual desktop, Windows
-                // pauses/throttles GPUI's `on_next_frame` RAF loop. Keep EOF auto-advance, 3.5 s
-                // gapless preloading, SMTC timeline, and Taskbar progress running seamlessly.
+                // When the window is minimized, hidden to tray, occluded, or on another virtual
+                // desktop, Windows pauses/throttles GPUI's `on_next_frame` RAF loop. Keep EOF
+                // auto-advance, gapless preloading, SMTC timeline, and Taskbar progress running.
                 let is_playing = engine_playing.load(Ordering::Relaxed);
                 let now_ms = epoch.elapsed().as_millis() as u64;
                 let raf_stalled = is_playing
                     && now_ms.saturating_sub(last_raf_ms_bg.load(Ordering::Relaxed)) >= 220;
 
                 // Strictly ZERO UI-thread wakeups while idle (0.00% CPU!)
-                if !has_smtc && !has_ipc && !has_engine_ev && !raf_stalled {
+                if !has_smtc && !has_taskbar && !has_ipc && !has_engine_ev && !raf_stalled {
                     continue;
                 }
                 let alive = weak.update_in(cx, |this, win, cx| {
@@ -734,7 +878,7 @@ impl LinvernoApp {
                             this.ensure_raf(win, cx);
                         }
                         cx.notify();
-                    } else if !this.was_hidden && (has_smtc || has_ipc) {
+                    } else if !this.was_hidden && (has_smtc || has_taskbar || has_ipc) {
                         this.ensure_raf(win, cx);
                     }
                 });
@@ -774,6 +918,48 @@ impl LinvernoApp {
             }
         }
 
+        let mut desktop_actions = Vec::new();
+        while let Ok(act) = self.taskbar.rx.try_recv() {
+            desktop_actions.push(act);
+        }
+        for act in desktop_actions {
+            match act {
+                DesktopAction::TogglePlay => self.toggle_play(window, cx),
+                DesktopAction::Previous => self.step_track(-1, window, cx),
+                DesktopAction::Next => self.step_track(1, window, cx),
+                DesktopAction::MinimizedToTray => {
+                    self.was_hidden = true;
+                    self.engine.set_fft_active(false);
+                    self.sync_stereo_active();
+                    self.spectrogram_tex.borrow_mut().evict(window);
+                }
+                DesktopAction::RestoredFromTray => {
+                    self.was_hidden = false;
+                    self.engine.set_fft_active(true);
+                    self.sync_stereo_active();
+                    self.spectrum.settled = false;
+                    if self.page == Page::Analyzer && self.analyzer_view.shows_stereo() {
+                        self.stereo.settled = false;
+                    }
+                    self.sync_taskbar_progress(true);
+                    self.schedule_swapchain_resync(40, true, window, cx);
+                    self.ensure_raf(window, cx);
+                    cx.notify();
+                }
+                DesktopAction::Quit => {
+                    self.force_quit = true;
+                    if !self.was_hidden {
+                        self.record_window_bounds(window);
+                    }
+                    self.snap = self.engine.snapshot();
+                    self.persist_settings_sync();
+                    flush_playlists_saves();
+                    cx.quit();
+                    return;
+                }
+            }
+        }
+
         let mut ipc_events = Vec::new();
         if let Some(ref guard) = self.ipc_guard {
             while let Ok(ev) = guard.rx.try_recv() {
@@ -803,8 +989,15 @@ impl LinvernoApp {
             let png = self.cover_png.clone();
             self.smtc
                 .update_metadata(&title, &artist, &album, png.as_deref());
+            let tip = if artist.is_empty() {
+                format!("L'inverno — {title}")
+            } else {
+                format!("L'inverno — {title} · {artist}")
+            };
+            self.taskbar.update_tray_tooltip(&tip);
         } else {
             self.smtc.update_metadata("", "", "", None);
+            self.taskbar.update_tray_tooltip("L'inverno");
         }
         self.sync_smtc_timeline(true);
         self.sync_taskbar_progress(true);
@@ -930,8 +1123,63 @@ impl LinvernoApp {
         self.status_hint = None;
         self.search_input
             .update(cx, |s, cx| s.set_placeholder(lang.search_placeholder(), window, cx));
+        self.playlist_rename_input.update(cx, |s, cx| {
+            s.set_placeholder(lang.pick("Playlist name…", "输入歌单名…"), window, cx)
+        });
+        self.taskbar.set_language(lang == Lang::Zh);
         self.persist_settings();
         cx.notify();
+    }
+
+    pub(crate) fn set_minimize_to_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.minimize_to_tray == enabled {
+            return;
+        }
+        self.minimize_to_tray = enabled;
+        self.taskbar.set_minimize_to_tray(enabled);
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn active_playlist_id(&self) -> &str {
+        self.playlists
+            .get(self.active_playlist_idx)
+            .map(|p| p.id.as_str())
+            .unwrap_or(DEFAULT_PLAYLIST_ID)
+    }
+
+    pub(crate) fn active_playlist_display_name(&self) -> String {
+        self.playlists
+            .get(self.active_playlist_idx)
+            .map(|p| p.display_name(self.lang))
+            .unwrap_or_else(|| self.lang.pick("Default", "默认曲库").to_string())
+    }
+
+    pub(crate) fn track_by_seq(&self, seq: usize) -> Option<&TrackEntry> {
+        if let Some(t) = self.tracks.iter().find(|t| t.seq == seq) {
+            return Some(t);
+        }
+        for (i, pl) in self.playlists.iter().enumerate() {
+            if i == self.active_playlist_idx {
+                continue;
+            }
+            if let Some(t) = pl.tracks.iter().find(|t| t.seq == seq) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn playlist_idx_of_seq(&self, seq: usize) -> Option<usize> {
+        if self.tracks.iter().any(|t| t.seq == seq) {
+            return Some(self.active_playlist_idx);
+        }
+        for (i, pl) in self.playlists.iter().enumerate() {
+            if i != self.active_playlist_idx && pl.tracks.iter().any(|t| t.seq == seq) {
+                return Some(i);
+            }
+        }
+        None
     }
 
     fn build_settings_snapshot(&self) -> AppSettings {
@@ -961,6 +1209,7 @@ impl LinvernoApp {
             win_maximized: self.win_maximized,
             last_track_key,
             last_pos_secs: self.snap.position_secs,
+            minimize_to_tray: self.minimize_to_tray,
         }
     }
 
@@ -1005,8 +1254,29 @@ impl LinvernoApp {
         if self.no_save {
             return;
         }
-        let metas: Vec<TrackMeta> = self.tracks.iter().map(|t| t.meta.clone()).collect();
-        save_library_async(metas);
+        let active_id = self.active_playlist_id().to_string();
+        let playlists: Vec<SavedPlaylist> = self
+            .playlists
+            .iter()
+            .enumerate()
+            .map(|(idx, pl)| {
+                let (entries, sort_mode) = if idx == self.active_playlist_idx {
+                    (self.tracks.as_slice(), self.sort_mode)
+                } else {
+                    (pl.tracks.as_slice(), pl.sort_mode)
+                };
+                SavedPlaylist {
+                    id: pl.id.clone(),
+                    name: pl.name.clone(),
+                    tracks: entries.iter().map(|t| t.meta.clone()).collect(),
+                    sort_idx: sort_mode.to_idx(),
+                }
+            })
+            .collect();
+        save_playlists_async(PlaylistsStore {
+            active_id,
+            playlists,
+        });
     }
 }
 
@@ -1059,6 +1329,30 @@ mod tests {
             }
         }
         assert!(finished);
+        assert_eq!(anim.pos(), 2.0);
+    }
+
+    #[test]
+    fn slide_anim_dynamic_playlist_bounds_and_snap_work_cleanly() {
+        let mut anim = super::SlideAnim::with_max(0.0, 0.22, 1.0);
+        anim.set_max_pos(4.0);
+        anim.animate_to(3.0);
+        assert!(anim.is_active());
+        for _ in 0..80 {
+            let (_, done) = anim.step(0.016);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(anim.pos(), 3.0);
+        assert!(!anim.is_active());
+
+        // Shrinking playlist count clamps cleanly and snap_to cancels active motion.
+        anim.animate_to(1.0);
+        assert!(anim.is_active());
+        anim.set_max_pos(2.0);
+        anim.snap_to(2.0);
+        assert!(!anim.is_active());
         assert_eq!(anim.pos(), 2.0);
     }
 }

@@ -227,6 +227,11 @@ impl LinvernoApp {
         let Some(cur_seq) = self.current_seq else {
             return;
         };
+        if let Some(pl_idx) = self.playlist_idx_of_seq(cur_seq) {
+            if pl_idx != self.active_playlist_idx {
+                self.switch_playlist(pl_idx, window, cx);
+            }
+        }
         if self.page != Page::Library {
             self.switch_page(Page::Library, window, cx);
         }
@@ -357,7 +362,24 @@ impl LinvernoApp {
 
     pub(crate) fn current_track(&self) -> Option<&TrackEntry> {
         let seq = self.current_seq?;
-        self.tracks.iter().find(|t| t.seq == seq)
+        self.track_by_seq(seq)
+    }
+
+    /// Returns the ordered playback pool for the playlist currently owning `current_seq`
+    /// (falling back to the active visible library when browsing the same playlist or idle).
+    fn playback_pool(&mut self) -> Vec<TrackEntry> {
+        if let Some(cur_seq) = self.current_seq {
+            if let Some(pl_idx) = self.playlist_idx_of_seq(cur_seq) {
+                if pl_idx != self.active_playlist_idx {
+                    let pl = &self.playlists[pl_idx];
+                    let mut refs: Vec<&TrackEntry> = pl.tracks.iter().collect();
+                    Self::sort_track_refs_with_mode(pl.sort_mode, &mut refs);
+                    return refs.into_iter().cloned().collect();
+                }
+            }
+        }
+        self.ensure_visible_cache();
+        (*self.visible_entries_cache).clone()
     }
 
     /// Shared sequential / AlbumOrder / RepeatAll track stepping used by both live track
@@ -436,12 +458,11 @@ impl LinvernoApp {
         if let Some(&queued) = self
             .up_next
             .iter()
-            .find(|&&s| self.tracks.iter().any(|t| t.seq == s && !t.offline))
+            .find(|&&s| self.track_by_seq(s).is_some_and(|t| !t.offline))
         {
             return Some(queued);
         }
-        self.ensure_visible_cache();
-        let vis = self.visible_entries_cache.clone();
+        let vis = self.playback_pool();
         if vis.is_empty() {
             return None;
         }
@@ -483,9 +504,10 @@ impl LinvernoApp {
     }
 
     pub(super) fn on_gapless_advanced(&mut self, next_seq: usize, cx: &mut Context<Self>) {
-        let Some(track) = self.tracks.iter().find(|t| t.seq == next_seq).cloned() else {
+        let Some(track) = self.track_by_seq(next_seq).cloned() else {
             self.engine.unload();
             self.current_seq = None;
+            self.playing_playlist_id = None;
             self.is_stopped = true;
             self.wave_scrubbing = false;
             self.wave_hover_ratio = None;
@@ -502,7 +524,12 @@ impl LinvernoApp {
             }
         }
         self.current_seq = Some(next_seq);
-        self.select_single(next_seq);
+        if let Some(pl_idx) = self.playlist_idx_of_seq(next_seq) {
+            self.playing_playlist_id = self.playlists.get(pl_idx).map(|p| p.id.clone());
+            if pl_idx == self.active_playlist_idx {
+                self.select_single(next_seq);
+            }
+        }
         self.preloaded_for_seq = None;
         self.wave_scrubbing = false;
         self.wave_hover_ratio = None;
@@ -539,16 +566,14 @@ impl LinvernoApp {
         if delta > 0 {
             while let Some(queued) = self.up_next.pop_front() {
                 if self
-                    .tracks
-                    .iter()
-                    .any(|t| t.seq == queued && (!auto || !t.offline))
+                    .track_by_seq(queued)
+                    .is_some_and(|t| !auto || !t.offline)
                 {
                     return Some(queued);
                 }
             }
         }
-        self.ensure_visible_cache();
-        let vis = self.visible_entries_cache.clone();
+        let vis = self.playback_pool();
         if vis.is_empty() {
             return None;
         }
@@ -628,7 +653,7 @@ impl LinvernoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(track) = self.tracks.iter().find(|t| t.seq == seq).cloned() else {
+        let Some(track) = self.track_by_seq(seq).cloned() else {
             return;
         };
         let clamped_pos = if initial_pos_secs.is_finite() {
@@ -642,7 +667,12 @@ impl LinvernoApp {
             0.0
         };
         self.current_seq = Some(seq);
-        self.select_single(seq);
+        if let Some(pl_idx) = self.playlist_idx_of_seq(seq) {
+            self.playing_playlist_id = self.playlists.get(pl_idx).map(|p| p.id.clone());
+            if pl_idx == self.active_playlist_idx {
+                self.select_single(seq);
+            }
+        }
         self.preloaded_for_seq = None;
         self.wave_scrubbing = false;
         self.wave_hover_ratio = None;

@@ -351,12 +351,18 @@ fn render_volume_slider(
         )
 }
 
+const APP_OPUS_LABEL: &str = "Op.1 No.3";
+const APP_GITHUB_URL: &str = "https://github.com/DZYWJ021124/linverno";
+
 const SETTINGS_CHROME_H: f32 = 12.0; // p(5px) top+bottom + border_1() top+bottom
 const SETTINGS_L1_ROW_H: f32 = 30.0;
 const SETTINGS_L2_ROW_H: f32 = 28.0;
 const SETTINGS_SEP_H: f32 = 9.0; // 1px divider + 4px top/bottom margin
-const SETTINGS_L1_H: f32 =
-    SETTINGS_CHROME_H + 10.0 * SETTINGS_L1_ROW_H + 2.0 * SETTINGS_SEP_H; // 330.0 px
+const SETTINGS_FOOTER_H: f32 = 26.0;
+const SETTINGS_L1_H: f32 = SETTINGS_CHROME_H
+    + 11.0 * SETTINGS_L1_ROW_H
+    + 3.0 * SETTINGS_SEP_H
+    + SETTINGS_FOOTER_H; // 395.0 px
 
 const SETTINGS_ROW_Y: [f32; 10] = [
     0.0,   // 0: Output Device
@@ -438,6 +444,7 @@ impl LinvernoApp {
                     av_sync_offset_ms,
                     norm_menu_val,
                     has_tracks,
+                    minimize_to_tray,
                     active_sub,
                 ) = {
                     let s = e_menu.read(pop_cx);
@@ -469,6 +476,7 @@ impl LinvernoApp {
                         s.av_sync_offset_ms,
                         norm_val,
                         !s.tracks.is_empty(),
+                        s.minimize_to_tray,
                         s.settings_submenu,
                     )
                 };
@@ -658,6 +666,112 @@ impl LinvernoApp {
                             ),
                     );
                 }
+
+                // Direct toggle row: Minimize to System Tray (no submenu needed)
+                let e_tray_hov = e_menu.clone();
+                let e_tray_clk = e_menu.clone();
+                l1 = l1
+                    .child(
+                        h_flex()
+                            .id("settings-minimize-tray")
+                            .w_full()
+                            .h(px(SETTINGS_L1_ROW_H))
+                            .flex_shrink_0()
+                            .px(px(9.0))
+                            .rounded(px(5.0))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_hover(pop_cx.listener(move |_, hovered: &bool, _, cx| {
+                                if *hovered && e_tray_hov.read(cx).settings_submenu.is_some() {
+                                    e_tray_hov.update(cx, |t, cx| {
+                                        t.settings_submenu = None;
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(pop_cx.listener(move |_, _, _, cx| {
+                                e_tray_clk.update(cx, |t, cx| {
+                                    t.set_minimize_to_tray(!t.minimize_to_tray, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(pal.text)
+                                    .child(live_lang.pick("Close to Tray", "关闭时最小化到托盘")),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(if minimize_to_tray {
+                                        pal.accent_soft
+                                    } else {
+                                        pal.panel_alt.alpha(0.75)
+                                    })
+                                    .when(live_lang == Lang::En, |d| d.font_family(FONT_MONO))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if minimize_to_tray {
+                                        pal.accent
+                                    } else {
+                                        pal.muted
+                                    })
+                                    .child(if minimize_to_tray {
+                                        live_lang.pick("ON", "开启")
+                                    } else {
+                                        live_lang.pick("OFF", "关闭")
+                                    }),
+                            ),
+                    )
+                    .child(sep_line())
+                    // Subtle version & GitHub repository footer
+                    .child(
+                        h_flex()
+                            .id("settings-version-footer")
+                            .w_full()
+                            .h(px(SETTINGS_FOOTER_H))
+                            .flex_shrink_0()
+                            .px(px(9.0))
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .text_color(pal.muted.alpha(0.85))
+                                    .child(format!(
+                                        "{APP_OPUS_LABEL} · v{}",
+                                        env!("CARGO_PKG_VERSION")
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("settings-open-github")
+                                    .cursor_pointer()
+                                    .items_center()
+                                    .gap(px(3.5))
+                                    .px(px(5.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.muted)
+                                    .hover(move |s| s.bg(hover_bg).text_color(pal.accent))
+                                    .on_click(pop_cx.listener(|state, _, win, cx| {
+                                        cx.open_url(APP_GITHUB_URL);
+                                        state.dismiss(win, cx);
+                                    }))
+                                    .child("GitHub")
+                                    .child(Icon::new(IconName::ExternalLink).size(px(10.0))),
+                            ),
+                    );
 
                 // Helper for Level-2 rows with consistent 28px height, left check slot, and optional shortcut hint
                 let sub_row = |id_key: (&'static str, usize),
@@ -1166,15 +1280,16 @@ impl LinvernoApp {
                         8 => {
                             let ef = e_menu.clone();
                             let ed = e_menu.clone();
+                            let ent = e_menu.clone();
                             let el = e_menu.clone();
                             let ei = e_menu.clone();
                             let ex = e_menu.clone();
                             let export_row = sub_row(
-                                ("set-lib", 4),
+                                ("set-lib", 5),
                                 live_lang
                                     .pick(
-                                        "Export Library as Playlist…",
-                                        "导出曲库为播放列表…",
+                                        "Export Current Playlist…",
+                                        "导出当前歌单为播放列表…",
                                     )
                                     .to_string(),
                                 Some("Ctrl+S"),
@@ -1242,8 +1357,29 @@ impl LinvernoApp {
                                         ("set-lib", 2),
                                         live_lang
                                             .pick(
-                                                "New Library from Playlist…",
-                                                "从播放列表新建曲库…",
+                                                "New Playlist Tab from File…",
+                                                "从播放列表新建歌单…",
+                                            )
+                                            .to_string(),
+                                        None,
+                                        false,
+                                        true,
+                                    )
+                                    .on_click(pop_cx.listener(move |state, _, win, cx| {
+                                        ent.update(cx, |t, cx| {
+                                            t.settings_submenu = None;
+                                            t.open_new_playlist_from_file_dialog(win, cx);
+                                        });
+                                        state.dismiss(win, cx);
+                                    })),
+                                )
+                                .child(
+                                    sub_row(
+                                        ("set-lib", 3),
+                                        live_lang
+                                            .pick(
+                                                "Replace Current from File…",
+                                                "从文件替换当前歌单…",
                                             )
                                             .to_string(),
                                         Some("Ctrl+Shift+O"),
@@ -1260,7 +1396,7 @@ impl LinvernoApp {
                                 )
                                 .child(
                                     sub_row(
-                                        ("set-lib", 3),
+                                        ("set-lib", 4),
                                         live_lang
                                             .pick(
                                                 "Import Playlist (Append)…",
@@ -1280,7 +1416,7 @@ impl LinvernoApp {
                                     })),
                                 )
                                 .child(export_row);
-                            (5, 1, 296.0_f32, b)
+                            (6, 1, 296.0_f32, b)
                         }
                         _ => {
                             let mut b = v_flex().w_full();

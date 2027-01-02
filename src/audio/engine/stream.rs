@@ -5,7 +5,7 @@ use std::time::Instant;
 use wasapi::{AudioClient, AudioRenderClient, Handle};
 
 use crate::audio::decoder::AudioSource;
-use crate::audio::dsd::{DsdWire, pack_dsd_silence};
+use crate::audio::dsd::{DsdMode, DsdWire, pack_dsd_silence};
 use crate::audio::fft::FftAnalyzer;
 use crate::audio::loudness::ProvisionalLoudnessGuard;
 use crate::audio::resampler::SincResampler;
@@ -13,6 +13,57 @@ use crate::tags::format_rate_khz;
 
 use super::wasapi_io::{DitherRng, downmix_to_stereo, pack_pcm_samples};
 use super::{LOOKAHEAD_SECS, PendingGapless, PreloadedTrack, SignalPathInfo, VISUAL_LEAD_SECS};
+
+/// Returns `true` when Track B can seamlessly chain onto an active PCM / DSD→PCM WASAPI stream
+/// without reopening the audio endpoint.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn can_chain_pcm_gapless(
+    cur_is_dsd: bool,
+    cur_rate: u32,
+    cur_dsd_rate: Option<u32>,
+    cur_ch: usize,
+    next_is_dsd: bool,
+    next_rate: u32,
+    next_dsd_rate: Option<u32>,
+    next_ch: usize,
+    exclusive: bool,
+    stream_is_exclusive: bool,
+    dsd_mode: DsdMode,
+) -> bool {
+    if next_ch != cur_ch {
+        return false;
+    }
+    if !exclusive {
+        // Shared mode outputs to the Windows Audio Engine mix rate via `SincResampler`, so
+        // PCM↔PCM, DSD↔DSD, and DSD↔PCM transitions are all sample-accurate and click-free.
+        return true;
+    }
+    if !stream_is_exclusive || next_rate != cur_rate {
+        return false;
+    }
+    match (cur_is_dsd, next_is_dsd) {
+        (false, false) => true,
+        (true, true) => dsd_mode == DsdMode::Pcm || cur_dsd_rate == next_dsd_rate,
+        // Never chain across PCM ↔ DSD in Exclusive mode so DSD can probe DoP/Native cleanly
+        // and PCM can probe its exact native sample rate cleanly.
+        _ => false,
+    }
+}
+
+/// Returns `true` when Track B can seamlessly chain onto an active Bit-Perfect DSD (DoP / Native
+/// DSD) WASAPI Exclusive stream with continuous bitstream & DoP marker phase (zero DAC unlock).
+pub(super) fn can_chain_dsd_bitperfect(
+    cur_dsd: Option<(u32, &'static str)>,
+    cur_ch: usize,
+    cur_tap_rate: u32,
+    next_dsd: Option<(u32, &'static str)>,
+    next_ch: usize,
+    next_tap_rate: u32,
+) -> bool {
+    matches!((cur_dsd, next_dsd), (Some((r1, _)), Some((r2, _))) if r1 == r2)
+        && next_ch == cur_ch
+        && next_tap_rate == cur_tap_rate
+}
 
 /// Formats the compact PCM / DSD→PCM signal path summary shown in the player status bar.
 pub(super) fn format_pcm_chain_label(
@@ -516,6 +567,7 @@ impl ActiveStream {
         cur_end_secs: &mut Option<f64>,
         cur_dur_secs: f64,
         exclusive: bool,
+        dsd_mode: DsdMode,
         norm_on: bool,
         preloaded: &mut Option<PreloadedTrack>,
         pending_gapless: &mut Option<PendingGapless>,
@@ -540,17 +592,24 @@ impl ActiveStream {
                 }
             }
             if hit_eof {
-                // Attempt sample-accurate gapless handoff into preloaded next track.
-                // In Exclusive mode, avoid chaining out of a DSD track or a Shared fallback stream
-                // so the next PCM track re-probes native Exclusive cleanly.
+                // Attempt sample-accurate gapless handoff into preloaded next track (supports
+                // both native PCM and DSD→PCM / same-spec DSD albums).
+                let stream_is_excl = self.wasapi_mode.contains("Exclusive");
                 let can_chain = pending_gapless.is_none()
                     && preloaded.as_ref().is_some_and(|next| {
-                        !next.source.is_dsd()
-                            && next.source.channels() == source.channels()
-                            && (!exclusive
-                                || (!source.is_dsd()
-                                    && self.wasapi_mode.contains("Exclusive")
-                                    && next.source.sample_rate() == source.sample_rate()))
+                        can_chain_pcm_gapless(
+                            source.is_dsd(),
+                            source.sample_rate(),
+                            source.dsd_info().map(|(r, _)| r),
+                            source.channels(),
+                            next.source.is_dsd(),
+                            next.source.sample_rate(),
+                            next.source.dsd_info().map(|(r, _)| r),
+                            next.source.channels(),
+                            exclusive,
+                            stream_is_excl,
+                            dsd_mode,
+                        )
                     });
 
                 if can_chain {
@@ -605,50 +664,77 @@ impl ActiveStream {
     }
 
     /// Tops up the bit-perfect DSD wire lookahead queue and feeds its 44.1 kHz CIC3 monitor tap to FFT,
-    /// respecting optional CUE `end_secs`. Zero heap allocations (reuses `self.tmp_wire`).
+    /// respecting optional CUE `end_secs`. When Track A reaches EOF and a same-rate, same-channel
+    /// preloaded DSD track is ready, seamlessly chains Track B onto the active DoP / Native DSD wire
+    /// with uninterrupted DoP marker phase and zero DAC unlock! Zero heap allocations in steady state.
+    #[allow(clippy::too_many_arguments)]
     fn top_up_dsd(
         &mut self,
-        dsd: &mut crate::audio::dsd::DsdDecoder,
+        source: &mut AudioSource,
+        cur_end_secs: &mut Option<f64>,
+        cur_dur_secs: f64,
+        preloaded: &mut Option<PreloadedTrack>,
+        pending_gapless: &mut Option<PendingGapless>,
         wire: DsdWire,
-        end_secs: Option<f64>,
         min_frames: usize,
         tap_f32: &mut Vec<f32>,
         fft: &mut FftAnalyzer,
     ) {
         let out_ch = self.out_channels;
         let frame_bytes = self.block_align;
-        let tap_ch = dsd.channels().clamp(1, 2);
         while !self.source_eof && self.dsd_lookahead_frames() < min_frames {
             let mut need = (min_frames - self.dsd_lookahead_frames()).max(512);
             let mut hit_end = false;
-            if let Some(end) = end_secs {
-                let rem_secs = end - dsd.position_secs();
-                if rem_secs <= 0.0 {
+            let (got, tap_ch) = {
+                let Some(dsd) = source.as_dsd_mut() else {
                     self.source_eof = true;
                     break;
+                };
+                let tap_ch = dsd.channels().clamp(1, 2);
+                if let Some(end) = *cur_end_secs {
+                    let rem_secs = end - dsd.position_secs();
+                    if rem_secs <= 0.0 {
+                        (0, tap_ch)
+                    } else {
+                        let rem_frames = (rem_secs * self.out_rate.max(1) as f64).ceil() as usize;
+                        if rem_frames <= need {
+                            need = rem_frames;
+                            hit_end = true;
+                        }
+                        if need == 0 {
+                            (0, tap_ch)
+                        } else {
+                            let need_bytes = need * frame_bytes;
+                            if self.tmp_wire.len() < need_bytes {
+                                self.tmp_wire.resize(need_bytes, 0);
+                            }
+                            let got = dsd.read_bitstream_and_tap(
+                                wire,
+                                need,
+                                out_ch,
+                                &mut self.tmp_wire[..need_bytes],
+                                &mut self.dop_marker_phase,
+                                tap_f32,
+                            );
+                            (got, tap_ch)
+                        }
+                    }
+                } else {
+                    let need_bytes = need * frame_bytes;
+                    if self.tmp_wire.len() < need_bytes {
+                        self.tmp_wire.resize(need_bytes, 0);
+                    }
+                    let got = dsd.read_bitstream_and_tap(
+                        wire,
+                        need,
+                        out_ch,
+                        &mut self.tmp_wire[..need_bytes],
+                        &mut self.dop_marker_phase,
+                        tap_f32,
+                    );
+                    (got, tap_ch)
                 }
-                let rem_frames = (rem_secs * self.out_rate.max(1) as f64).ceil() as usize;
-                if rem_frames <= need {
-                    need = rem_frames;
-                    hit_end = true;
-                }
-            }
-            if need == 0 {
-                self.source_eof = true;
-                break;
-            }
-            let need_bytes = need * frame_bytes;
-            if self.tmp_wire.len() < need_bytes {
-                self.tmp_wire.resize(need_bytes, 0);
-            }
-            let got = dsd.read_bitstream_and_tap(
-                wire,
-                need,
-                out_ch,
-                &mut self.tmp_wire[..need_bytes],
-                &mut self.dop_marker_phase,
-                tap_f32,
-            );
+            };
             if got > 0 {
                 self.dsd_lookahead
                     .extend(self.tmp_wire[..got * frame_bytes].iter().copied());
@@ -657,6 +743,39 @@ impl ActiveStream {
                 }
             }
             if got < need || (hit_end && got == need) {
+                let can_chain = pending_gapless.is_none()
+                    && preloaded.as_ref().is_some_and(|next| {
+                        can_chain_dsd_bitperfect(
+                            source.dsd_info(),
+                            source.channels(),
+                            source.sample_rate(),
+                            next.source.dsd_info(),
+                            next.source.channels(),
+                            next.source.sample_rate(),
+                        )
+                    });
+                if can_chain {
+                    if let Some(next) = preloaded.take() {
+                        let boundary_frames = self.dsd_lookahead_frames();
+                        let prev_end_secs = *cur_end_secs;
+                        *source = next.source;
+                        *cur_end_secs = next.end_secs;
+                        *pending_gapless = Some(PendingGapless {
+                            boundary_frames,
+                            prev_dur_secs: cur_dur_secs,
+                            prev_end_secs,
+                            track_seq: next.track_seq,
+                            path: next.path,
+                            rg_gain_db: next.rg_gain_db,
+                            rg_peak: next.rg_peak,
+                            scanned_lufs: next.scanned_lufs,
+                            scan_guard: None,
+                            start_secs: next.start_secs,
+                            end_secs: next.end_secs,
+                        });
+                        continue;
+                    }
+                }
                 self.source_eof = true;
                 break;
             }
@@ -672,6 +791,7 @@ impl ActiveStream {
         cur_end_secs: &mut Option<f64>,
         cur_dur_secs: f64,
         exclusive: bool,
+        dsd_mode: DsdMode,
         norm_on: bool,
         norm_target_lufs: f64,
         snap_norm_immediate: bool,
@@ -696,9 +816,9 @@ impl ActiveStream {
 
         let lookahead_target = self.lookahead_target_frames();
 
-        // ── Bit-Perfect DSD Bitstream Path (DoP 1.1 / Native DSD U32/U16) ──
+        // ── Bit-Perfect DSD Bitstream Path (DoP 1.1 / Native DSD U32/U16, gapless-capable) ──
         if let Some(wire) = self.dsd_wire {
-            if let Some(dsd) = source.as_dsd_mut() {
+            if source.is_dsd() {
                 let out_ch = self.out_channels;
                 let frame_bytes = self.block_align;
                 out_bytes.resize(n_out_frames * frame_bytes, 0);
@@ -734,12 +854,16 @@ impl ActiveStream {
                     off_frames += pre;
                 }
 
+                let mut gapless_crossed = false;
                 let rem_frames = n_out_frames - off_frames;
                 if self.preamble_frames == 0 && rem_frames > 0 {
                     self.top_up_dsd(
-                        dsd,
+                        source,
+                        cur_end_secs,
+                        cur_dur_secs,
+                        preloaded,
+                        pending_gapless,
                         wire,
-                        *cur_end_secs,
                         rem_frames + lookahead_target,
                         out_f32,
                         fft,
@@ -749,6 +873,14 @@ impl ActiveStream {
                     let dst_off = off_frames * frame_bytes;
                     for b in &mut out_bytes[dst_off..dst_off + pop_bytes] {
                         *b = self.dsd_lookahead.pop_front().unwrap_or(0);
+                    }
+                    if let Some(pg) = pending_gapless.as_mut() {
+                        if pop_frames >= pg.boundary_frames {
+                            pg.boundary_frames = 0;
+                            gapless_crossed = true;
+                        } else {
+                            pg.boundary_frames -= pop_frames;
+                        }
                     }
                     if pop_frames < rem_frames {
                         let tail = rem_frames - pop_frames;
@@ -770,7 +902,7 @@ impl ActiveStream {
                     .write_to_device(out_bytes, None)
                     .map_err(|e| format!("WASAPI write failed: {e}"))?;
                 self.shared_pad_t.set(None);
-                return Ok((false, false));
+                return Ok((false, gapless_crossed));
             }
         }
 
@@ -822,6 +954,7 @@ impl ActiveStream {
             cur_end_secs,
             cur_dur_secs,
             exclusive,
+            dsd_mode,
             norm_on,
             preload_slot,
             pending_gapless,
@@ -948,6 +1081,7 @@ impl ActiveStream {
         cur_end_secs: &mut Option<f64>,
         cur_dur_secs: f64,
         exclusive: bool,
+        dsd_mode: DsdMode,
         norm_on: bool,
         norm_target_lufs: f64,
         preloaded: &mut Option<PreloadedTrack>,
@@ -979,6 +1113,7 @@ impl ActiveStream {
                     cur_end_secs,
                     cur_dur_secs,
                     exclusive,
+                    dsd_mode,
                     norm_on,
                     norm_target_lufs,
                     true,

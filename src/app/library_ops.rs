@@ -14,21 +14,46 @@ use crate::stereo::StereoState;
 use crate::tags::{AUDIO_EXTS, PLAYLIST_EXTS, TrackMeta};
 use crate::waveform::WaveformData;
 
-use super::{LinvernoApp, Page};
+use super::{LinvernoApp, LocalPlaylist, Page};
+
+fn sanitize_playlist_filename(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "L'inverno Playlist".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 impl LinvernoApp {
     pub(super) fn start_async_availability_check(&self, cx: &mut Context<Self>) {
-        if self.tracks.is_empty() {
-            return;
-        }
-        // Deduplicate backing file paths (CUE slices share one file) & key by path instead of seq
+        // Deduplicate backing file paths across ALL saved playlists (CUE slices share one file)
         let mut unique_paths: Vec<(String, PathBuf)> = Vec::new();
         let mut seen = HashSet::new();
-        for t in &self.tracks {
+        for t in self
+            .tracks
+            .iter()
+            .chain(self.playlists.iter().flat_map(|pl| pl.tracks.iter()))
+        {
             let k = canonical_key(&t.meta.path);
             if seen.insert(k.clone()) {
                 unique_paths.push((k, t.meta.path.clone()));
             }
+        }
+        if unique_paths.is_empty() {
+            return;
         }
         let check_gen = self.library_gen;
         cx.spawn(async move |weak, cx| {
@@ -48,14 +73,21 @@ impl LinvernoApp {
                 if this.library_gen != check_gen {
                     return;
                 }
-                let mut changed = false;
+                let mut active_changed = false;
                 for t in &mut this.tracks {
                     if missing_keys.contains(&canonical_key(&t.meta.path)) && !t.offline {
                         t.offline = true;
-                        changed = true;
+                        active_changed = true;
                     }
                 }
-                if changed {
+                for pl in &mut this.playlists {
+                    for t in &mut pl.tracks {
+                        if missing_keys.contains(&canonical_key(&t.meta.path)) && !t.offline {
+                            t.offline = true;
+                        }
+                    }
+                }
+                if active_changed {
                     this.mark_library_dirty();
                     cx.notify();
                 }
@@ -133,6 +165,7 @@ impl LinvernoApp {
         self.wave_hover_ratio = None;
         self.preloaded_for_seq = None;
         self.current_seq = None;
+        self.playing_playlist_id = None;
         self.spectrum.has_content = false;
         self.spectrum.settled = false;
         self.spec_snapshot_dirty = true;
@@ -148,8 +181,8 @@ impl LinvernoApp {
         self.ensure_raf(window, cx);
     }
 
-    fn sort_track_refs(&self, list: &mut Vec<&TrackEntry>) {
-        match self.sort_mode {
+    pub(super) fn sort_track_refs_with_mode(sort_mode: SortMode, list: &mut Vec<&TrackEntry>) {
+        match sort_mode {
             SortMode::Import => list.sort_by_key(|t| t.seq),
             SortMode::TitleAsc => list.sort_by(|a, b| a.title_lc.cmp(&b.title_lc)),
             SortMode::TitleDesc => list.sort_by(|a, b| b.title_lc.cmp(&a.title_lc)),
@@ -182,6 +215,398 @@ impl LinvernoApp {
                     .then_with(|| a.title_lc.cmp(&b.title_lc))
             }),
         }
+    }
+
+    fn sort_track_refs(&self, list: &mut Vec<&TrackEntry>) {
+        Self::sort_track_refs_with_mode(self.sort_mode, list);
+    }
+
+    fn alloc_playlist_id(&mut self) -> String {
+        loop {
+            let candidate = format!("pl_{}", self.next_playlist_uid);
+            self.next_playlist_uid = self.next_playlist_uid.wrapping_add(1);
+            if !self.playlists.iter().any(|p| p.id == candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    /// Switches the active Library view to playlist `target_idx` without interrupting playback.
+    pub(crate) fn switch_playlist(
+        &mut self,
+        target_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.renaming_playlist_id.is_some() {
+            self.commit_rename_playlist(window, cx);
+        }
+        if target_idx == self.active_playlist_idx || target_idx >= self.playlists.len() {
+            return;
+        }
+        let prev_idx = self.active_playlist_idx;
+        self.playlists[prev_idx].sort_mode = self.sort_mode;
+        std::mem::swap(&mut self.tracks, &mut self.playlists[prev_idx].tracks);
+
+        self.active_playlist_idx = target_idx;
+        std::mem::swap(&mut self.tracks, &mut self.playlists[target_idx].tracks);
+        self.sort_mode = self.playlists[target_idx].sort_mode;
+
+        if !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.selected_seq = None;
+        self.selected_seqs.clear();
+        self.selection_anchor = None;
+        self.clear_confirm_until = None;
+        self.track_info_seq = None;
+        self.status_hint = None;
+        self.mark_library_dirty();
+        self.ensure_visible_cache();
+        self.lib_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.playlist_anim
+            .set_max_pos(self.playlists.len().saturating_sub(1) as f32);
+        self.playlist_anim.animate_to(target_idx as f32);
+        self.ensure_raf(window, cx);
+        self.persist_library();
+        self.persist_settings();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn create_new_playlist(
+        &mut self,
+        name: Option<String>,
+        start_rename: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.alloc_playlist_id();
+        let label = name.unwrap_or_else(|| {
+            let n = self.playlists.len() + 1;
+            match self.lang {
+                crate::i18n::Lang::En => format!("Playlist {n}"),
+                crate::i18n::Lang::Zh => format!("歌单 {n}"),
+            }
+        });
+        self.playlists.push(LocalPlaylist {
+            id: id.clone(),
+            name: label,
+            tracks: Vec::new(),
+            sort_mode: SortMode::Import,
+        });
+        let new_idx = self.playlists.len() - 1;
+        self.switch_playlist(new_idx, window, cx);
+        if start_rename {
+            self.start_rename_playlist(id, window, cx);
+        }
+    }
+
+    pub(crate) fn duplicate_playlist(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.playlists.len() {
+            return;
+        }
+        let base_name = self.playlists[idx].display_name(self.lang);
+        let sort_mode = if idx == self.active_playlist_idx {
+            self.sort_mode
+        } else {
+            self.playlists[idx].sort_mode
+        };
+        let metas: Vec<TrackMeta> = if idx == self.active_playlist_idx {
+            self.tracks.iter().map(|t| t.meta.clone()).collect()
+        } else {
+            self.playlists[idx]
+                .tracks
+                .iter()
+                .map(|t| t.meta.clone())
+                .collect()
+        };
+        let mut cloned_entries = Vec::with_capacity(metas.len());
+        for meta in metas {
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            cloned_entries.push(TrackEntry::new(seq, meta));
+        }
+        let id = self.alloc_playlist_id();
+        let copy_name = match self.lang {
+            crate::i18n::Lang::En => format!("{base_name} (Copy)"),
+            crate::i18n::Lang::Zh => format!("{base_name}（副本）"),
+        };
+        self.playlists.push(LocalPlaylist {
+            id,
+            name: copy_name,
+            tracks: cloned_entries,
+            sort_mode,
+        });
+        let new_idx = self.playlists.len() - 1;
+        self.switch_playlist(new_idx, window, cx);
+    }
+
+    pub(crate) fn start_rename_playlist(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pl) = self.playlists.iter().find(|p| p.id == id) else {
+            return;
+        };
+        let cur_name = pl.display_name(self.lang);
+        self.renaming_playlist_id = Some(id);
+        self.playlist_rename_input.update(cx, |s, cx| {
+            s.set_value(cur_name, window, cx);
+        });
+        let fh = self.playlist_rename_input.focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn commit_rename_playlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.renaming_playlist_id.take() else {
+            return;
+        };
+        let raw = self.playlist_rename_input.read(cx).value().trim().to_string();
+        if !raw.is_empty() {
+            if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == id) {
+                pl.name = raw;
+            }
+            self.persist_library();
+        }
+        self.playlist_anim
+            .set_max_pos(self.playlists.len().saturating_sub(1) as f32);
+        self.playlist_anim.snap_to(self.active_playlist_idx as f32);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_rename_playlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming_playlist_id.take().is_some() {
+            self.playlist_anim
+                .set_max_pos(self.playlists.len().saturating_sub(1) as f32);
+            self.playlist_anim.snap_to(self.active_playlist_idx as f32);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn delete_playlist(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playlists.len() <= 1 || idx >= self.playlists.len() {
+            return;
+        }
+        let target_id = self.playlists[idx].id.clone();
+        if self.renaming_playlist_id.as_deref() == Some(target_id.as_str()) {
+            self.renaming_playlist_id = None;
+        }
+        let removed_seqs: HashSet<usize> = if idx == self.active_playlist_idx {
+            self.tracks.iter().map(|t| t.seq).collect()
+        } else {
+            self.playlists[idx].tracks.iter().map(|t| t.seq).collect()
+        };
+        if self.current_seq.is_some_and(|s| removed_seqs.contains(&s)) {
+            self.clear_current_track_state(window, cx);
+        }
+        self.up_next.retain(|s| !removed_seqs.contains(s));
+        if self.track_info_seq.is_some_and(|s| removed_seqs.contains(&s)) {
+            self.track_info_seq = None;
+        }
+
+        if idx == self.active_playlist_idx {
+            self.tracks.clear();
+            self.playlists.remove(idx);
+            let next_idx = idx.min(self.playlists.len() - 1);
+            self.active_playlist_idx = next_idx;
+            std::mem::swap(&mut self.tracks, &mut self.playlists[next_idx].tracks);
+            self.sort_mode = self.playlists[next_idx].sort_mode;
+            if !self.search_query.is_empty() {
+                self.search_query.clear();
+                self.search_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            self.selected_seq = None;
+            self.selected_seqs.clear();
+            self.selection_anchor = None;
+            self.clear_confirm_until = None;
+            self.status_hint = None;
+            self.mark_library_dirty();
+            self.ensure_visible_cache();
+            self.lib_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        } else {
+            self.playlists.remove(idx);
+            if idx < self.active_playlist_idx {
+                self.active_playlist_idx -= 1;
+            }
+        }
+        self.preloaded_for_seq = None;
+        self.engine.clear_preload();
+        self.playlist_anim
+            .set_max_pos(self.playlists.len().saturating_sub(1) as f32);
+        self.playlist_anim.snap_to(self.active_playlist_idx as f32);
+        self.persist_library();
+        self.persist_settings();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Picks a standard playlist file (`.m3u8`, `.m3u`, `.pls`, `.cue`) and opens it as a new
+    /// named local playlist tab without replacing any existing playlist.
+    pub(crate) fn open_new_playlist_from_file_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start_dir = self.last_dir.clone();
+        let lang = self.lang;
+        let win_handle = window.window_handle();
+        cx.spawn(async move |weak, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut dlg = rfd::FileDialog::new()
+                        .set_title(lang.pick(
+                            "New Playlist Tab from File",
+                            "从播放列表文件新建歌单",
+                        ))
+                        .add_filter(
+                            lang.pick(
+                                "Standard Playlists (*.m3u8, *.m3u, *.pls, *.cue)",
+                                "标准播放列表 (*.m3u8, *.m3u, *.pls, *.cue)",
+                            ),
+                            PLAYLIST_EXTS,
+                        );
+                    if let Some(dir) = start_dir {
+                        if dir.exists() {
+                            dlg = dlg.set_directory(dir);
+                        }
+                    }
+                    dlg.pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let _ = cx.update(|app| {
+                    let _ = win_handle.update(app, |_, window, app| {
+                        let _ = weak.update(app, |this, cx| {
+                            this.load_playlist_as_new_tab_async(path, window, cx);
+                        });
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn load_playlist_as_new_tab_async(
+        &mut self,
+        playlist_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(parent) = playlist_path.parent() {
+            self.last_dir = Some(parent.to_path_buf());
+            self.persist_settings();
+        }
+        let file_label = playlist_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("playlist")
+            .to_string();
+        let tab_name = playlist_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Playlist")
+            .to_string();
+        self.status_hint = Some(self.lang.format_loading_file(&file_label));
+        cx.notify();
+
+        let win_handle = window.window_handle();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { load_playlist_tracks(&playlist_path) })
+                .await;
+            let _ = cx.update(|app| {
+                let _ = win_handle.update(app, |_, window, app| {
+                    let _ = weak.update(app, |this, cx| {
+                        if result.metas.is_empty() {
+                            this.status_hint = Some(
+                                this.lang
+                                    .format_playlist_empty(&file_label, result.missing_count),
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        let mut entries = Vec::with_capacity(result.metas.len());
+                        for meta in result.metas {
+                            let seq = this.next_seq;
+                            this.next_seq += 1;
+                            entries.push(TrackEntry::new(seq, meta));
+                        }
+                        let loaded = entries.len();
+                        let id = this.alloc_playlist_id();
+                        this.playlists.push(LocalPlaylist {
+                            id,
+                            name: tab_name.clone(),
+                            tracks: entries,
+                            sort_mode: SortMode::Import,
+                        });
+                        let new_idx = this.playlists.len() - 1;
+                        this.switch_playlist(new_idx, window, cx);
+                        if let Some(first) = this.tracks.first() {
+                            this.select_single(first.seq);
+                        }
+                        this.status_hint = Some(this.lang.format_playlist_created(
+                            &tab_name,
+                            loaded,
+                            result.missing_count,
+                        ));
+                        if this.page != Page::Library {
+                            this.switch_page(Page::Library, window, cx);
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_export_specific_playlist_dialog(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.playlists.len() {
+            return;
+        }
+        if idx == self.active_playlist_idx {
+            self.open_export_playlist_dialog(PlaylistExportScope::FullLibrary, None, window, cx);
+            return;
+        }
+        let pl = &self.playlists[idx];
+        let mut refs: Vec<&TrackEntry> = pl.tracks.iter().collect();
+        Self::sort_track_refs_with_mode(pl.sort_mode, &mut refs);
+        let metas: Vec<TrackMeta> = refs.into_iter().map(|t| t.meta.clone()).collect();
+        if metas.is_empty() {
+            self.status_hint = Some(self.lang.pick("No tracks to export", "没有可导出的曲目").into());
+            cx.notify();
+            return;
+        }
+        let default_name = format!("{}.m3u8", sanitize_playlist_filename(&pl.display_name(self.lang)));
+        self.spawn_export_metas_dialog(metas, default_name, window, cx);
     }
 
     pub(crate) fn filtered_sorted_tracks(&self) -> Vec<&TrackEntry> {
@@ -235,6 +660,7 @@ impl LinvernoApp {
         let existing: HashSet<String> = self.tracks.iter().map(|t| t.path_key.clone()).collect();
         let first_input_key = inputs.first().map(|p| crate::library::canonical_key(p));
         let req_lib_gen = self.library_gen;
+        let target_pl_id = self.active_playlist_id().to_string();
         self.status_hint = Some(
             self.lang
                 .pick("Scanning audio files...", "正在扫描音频文件…")
@@ -258,11 +684,24 @@ impl LinvernoApp {
                         if this.library_gen != req_lib_gen {
                             return;
                         }
+                        let Some(target_idx) =
+                            this.playlists.iter().position(|p| p.id == target_pl_id)
+                        else {
+                            return;
+                        };
+                        let is_active = target_idx == this.active_playlist_idx;
                         let (added, mut skipped) = metas;
-                        // Re-deduplicate against live `this.tracks` to prevent duplicates from
-                        // concurrent imports finishing back-to-back.
-                        let mut live_keys: HashSet<String> =
-                            this.tracks.iter().map(|t| t.path_key.clone()).collect();
+                        // Re-deduplicate against live tracks in the target playlist to prevent
+                        // duplicates from concurrent imports finishing back-to-back.
+                        let mut live_keys: HashSet<String> = if is_active {
+                            this.tracks.iter().map(|t| t.path_key.clone()).collect()
+                        } else {
+                            this.playlists[target_idx]
+                                .tracks
+                                .iter()
+                                .map(|t| t.path_key.clone())
+                                .collect()
+                        };
                         let mut added_count = 0_usize;
                         let mut first_new_seq = None;
                         for meta in added {
@@ -275,20 +714,31 @@ impl LinvernoApp {
                             if first_new_seq.is_none() {
                                 first_new_seq = Some(seq);
                             }
-                            this.tracks.push(TrackEntry::new(seq, meta));
+                            if is_active {
+                                this.tracks.push(TrackEntry::new(seq, meta));
+                            } else {
+                                this.playlists[target_idx]
+                                    .tracks
+                                    .push(TrackEntry::new(seq, meta));
+                            }
                             this.next_seq += 1;
                             added_count += 1;
                         }
-                        this.mark_library_dirty();
+                        if is_active {
+                            this.mark_library_dirty();
+                            this.status_hint =
+                                Some(this.lang.format_added_hint(added_count, skipped));
+                        }
                         this.persist_library();
-                        this.status_hint = Some(this.lang.format_added_hint(added_count, skipped));
                         if force_play_first {
                             let target = first_new_seq.or_else(|| {
                                 first_input_key.as_ref().and_then(|k| {
-                                    this.tracks
-                                        .iter()
-                                        .find(|t| &t.path_key == k)
-                                        .map(|t| t.seq)
+                                    let list = if is_active {
+                                        this.tracks.as_slice()
+                                    } else {
+                                        this.playlists[target_idx].tracks.as_slice()
+                                    };
+                                    list.iter().find(|t| &t.path_key == k).map(|t| t.seq)
                                 })
                             });
                             if let Some(seq) = target {
@@ -465,13 +915,17 @@ impl LinvernoApp {
                             return;
                         }
 
-                        // Replace current library cleanly while preserving playlist track order
+                        // Replace current playlist cleanly while preserving playlist track order
                         // (keep `next_seq` monotonic so stale seqs never collide across libraries).
-                        this.clear_current_track_state(window, cx);
+                        let replaced_seqs: HashSet<usize> =
+                            this.tracks.iter().map(|t| t.seq).collect();
+                        if this.current_seq.is_some_and(|s| replaced_seqs.contains(&s)) {
+                            this.clear_current_track_state(window, cx);
+                        }
                         this.tracks.clear();
                         this.shuffle_deck.clear();
                         this.shuffle_pos = 0;
-                        this.up_next.clear();
+                        this.up_next.retain(|s| !replaced_seqs.contains(s));
                         this.clear_confirm_until = None;
                         this.track_info_seq = None;
                         this.preloaded_for_seq = None;
@@ -614,13 +1068,24 @@ impl LinvernoApp {
             return;
         }
 
+        let base_pl = sanitize_playlist_filename(&self.active_playlist_display_name());
+        let default_name = match scope {
+            PlaylistExportScope::Selected => format!("{base_pl} Selection.m3u8"),
+            PlaylistExportScope::VisibleFiltered => format!("{base_pl} Filtered.m3u8"),
+            PlaylistExportScope::FullLibrary => format!("{base_pl}.m3u8"),
+        };
+        self.spawn_export_metas_dialog(metas, default_name, window, cx);
+    }
+
+    fn spawn_export_metas_dialog(
+        &mut self,
+        metas: Vec<TrackMeta>,
+        default_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let start_dir = self.last_dir.clone();
         let lang = self.lang;
-        let default_name = match scope {
-            PlaylistExportScope::Selected => "L'inverno Selection.m3u8",
-            PlaylistExportScope::VisibleFiltered => "L'inverno Filtered.m3u8",
-            PlaylistExportScope::FullLibrary => "L'inverno Library.m3u8",
-        };
         let win_handle = window.window_handle();
 
         cx.spawn(async move |weak, cx| {
@@ -896,12 +1361,15 @@ impl LinvernoApp {
 
     pub(crate) fn clear_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.library_gen = self.library_gen.wrapping_add(1);
-        self.clear_current_track_state(window, cx);
+        let cleared_seqs: HashSet<usize> = self.tracks.iter().map(|t| t.seq).collect();
+        if self.current_seq.is_some_and(|s| cleared_seqs.contains(&s)) {
+            self.clear_current_track_state(window, cx);
+        }
         self.tracks.clear();
         self.shuffle_deck.clear();
         self.shuffle_pos = 0;
         self.mark_library_dirty();
-        self.up_next.clear();
+        self.up_next.retain(|s| !cleared_seqs.contains(s));
         self.clear_confirm_until = None;
         self.track_info_seq = None;
         self.selected_seq = None;

@@ -11,6 +11,20 @@ impl LinvernoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.playlist_rename_input.focus_handle(cx).is_focused(window) {
+            match ev.keystroke.key.as_str() {
+                "escape" => {
+                    self.cancel_rename_playlist(window, cx);
+                    cx.stop_propagation();
+                }
+                "enter" => {
+                    self.commit_rename_playlist(window, cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+            return;
+        }
         if !self.search_input.focus_handle(cx).is_focused(window) {
             return;
         }
@@ -39,7 +53,9 @@ impl LinvernoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.search_input.focus_handle(cx).is_focused(window) {
+        if self.search_input.focus_handle(cx).is_focused(window)
+            || self.playlist_rename_input.focus_handle(cx).is_focused(window)
+        {
             return;
         }
         let key = ev.keystroke.key.as_str();

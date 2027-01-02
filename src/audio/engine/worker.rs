@@ -487,6 +487,7 @@ impl PlaybackWorker {
             &mut self.cur_end_secs,
             seg_dur,
             self.exclusive,
+            self.dsd_mode,
             self.norm_on,
             self.norm_target_lufs,
             &mut self.preloaded,
@@ -804,7 +805,8 @@ impl PlaybackWorker {
                     let pg_flag = self.preload_gen.clone();
                     let tx_bg = self.tx.clone();
                     let no_save = self.no_save;
-                    let should_prescan = self.norm_on && rg_gain_db.is_none();
+                    let should_prescan =
+                        self.norm_on && !self.last_bit_perfect && rg_gain_db.is_none();
                     thread::Builder::new()
                         .name("linverno-preload".into())
                         .spawn(move || {
@@ -1266,6 +1268,7 @@ impl PlaybackWorker {
                                 &mut self.cur_end_secs,
                                 seg_dur,
                                 self.exclusive,
+                                self.dsd_mode,
                                 self.norm_on,
                                 self.norm_target_lufs,
                                 false,

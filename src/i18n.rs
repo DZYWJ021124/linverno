@@ -272,6 +272,15 @@ impl Lang {
         }
     }
 
+    pub fn format_playlist_created(self, name: &str, loaded: usize, missing: usize) -> String {
+        match self {
+            Self::En if missing > 0 => format!("Playlist \"{name}\" · {loaded} tracks ({missing} missing)"),
+            Self::En => format!("Playlist \"{name}\" · {loaded} tracks"),
+            Self::Zh if missing > 0 => format!("已新建歌单「{name}」· {loaded} 首（{missing} 首缺失）"),
+            Self::Zh => format!("已新建歌单「{name}」· {loaded} 首"),
+        }
+    }
+
     pub fn format_footer_status(self, is_playing: bool, fps_cap: u32, settled: bool) -> String {
         if is_playing {
             let active = self.pick("ACTIVE", "运行中");

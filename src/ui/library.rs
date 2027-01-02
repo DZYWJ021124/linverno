@@ -18,7 +18,8 @@ use crate::theme::Palette;
 use crate::ui::{
     StudioKeyTone, StudioPopoverTrigger, cool_shadow_base, glacial_card_bg, glacial_card_border,
     glacial_card_shadows, glacial_popover_shadows, lerp_f32, mix_col, pal_darkness,
-    recessed_bay_bg, recessed_input_shadows, studio_key,
+    recessed_bay_bg, recessed_bay_shadows, recessed_input_shadows, sliding_tab_thumb_style,
+    studio_key,
 };
 use crate::{LinvernoApp, Page};
 
@@ -792,6 +793,8 @@ impl LinvernoApp {
                 let can_export_filtered = is_filtered && filtered_tracks_count > 0;
                 let can_export_sel = sel_count > 0 && total_tracks_count > 0;
 
+                let e_new_empty = e_pl.clone();
+                let e_new_tab = e_pl.clone();
                 let e_load = e_pl.clone();
                 let e_imp = e_pl.clone();
                 let e_exp_all = e_pl.clone();
@@ -826,7 +829,7 @@ impl LinvernoApp {
                 };
 
                 let mut menu = v_flex()
-                    .w(px(232.0))
+                    .w(px(248.0))
                     .p(px(5.0))
                     .gap(px(2.0))
                     .bg(pal.panel)
@@ -845,9 +848,38 @@ impl LinvernoApp {
                     )
                     .child(
                         make_row(
-                            "pl-act-load-replace",
+                            "pl-act-new-tab-file",
                             IconName::FolderInput,
-                            lang.pick("New Library from Playlist…", "从播放列表新建曲库…")
+                            lang.pick("New Playlist Tab from File…", "从播放列表新建歌单…")
+                                .to_string(),
+                            true,
+                        )
+                        .on_click(pop_cx.listener(move |state, _, win, cx| {
+                            e_new_tab.update(cx, |this, cx| {
+                                this.open_new_playlist_from_file_dialog(win, cx);
+                            });
+                            state.dismiss(win, cx);
+                        })),
+                    )
+                    .child(
+                        make_row(
+                            "pl-act-new-empty",
+                            IconName::Plus,
+                            lang.pick("New Empty Playlist", "新建空白歌单").to_string(),
+                            true,
+                        )
+                        .on_click(pop_cx.listener(move |state, _, win, cx| {
+                            e_new_empty.update(cx, |this, cx| {
+                                this.create_new_playlist(None, false, win, cx);
+                            });
+                            state.dismiss(win, cx);
+                        })),
+                    )
+                    .child(
+                        make_row(
+                            "pl-act-load-replace",
+                            IconName::ListMusic,
+                            lang.pick("Replace Current from File…", "从文件替换当前歌单…")
                                 .to_string(),
                             true,
                         )
@@ -882,12 +914,14 @@ impl LinvernoApp {
                     )
                     .child({
                         let lbl = match (lang, can_export_all) {
-                            (Lang::En, true) => format!("Export Library ({total_tracks_count})…"),
-                            (Lang::En, false) => "Export Library…".to_string(),
-                            (Lang::Zh, true) => {
-                                format!("导出全部曲库 ({total_tracks_count})…")
+                            (Lang::En, true) => {
+                                format!("Export Current Playlist ({total_tracks_count})…")
                             }
-                            (Lang::Zh, false) => "导出全部曲库…".to_string(),
+                            (Lang::En, false) => "Export Current Playlist…".to_string(),
+                            (Lang::Zh, true) => {
+                                format!("导出当前歌单 ({total_tracks_count})…")
+                            }
+                            (Lang::Zh, false) => "导出当前歌单…".to_string(),
                         };
                         let row = make_row(
                             "pl-act-export-all",
@@ -969,6 +1003,304 @@ impl LinvernoApp {
                 menu
             });
 
+        // Native borderless recessed trough + critically-damped sliding matte satin thumb
+        // (matching `ANALYZER | LIBRARY` and `SPLIT | SPEC | LUFS` physics and concentric radii),
+        // with invariant per-tab widths (zero layout jump on switch) and a quiet `+` trigger beside it.
+        let card_playlist_shelf = {
+            let d_strip = pal_darkness(pal);
+            let (thumb_bg, thumb_shadows) = sliding_tab_thumb_style(pal);
+            let add_hover_bg = mix_col(pal.panel, pal.accent, lerp_f32(0.08, 0.14, d_strip))
+                .alpha(lerp_f32(0.75, 0.55, d_strip));
+            let pl_count = self.playlists.len().max(1);
+            let playing_pl_id = if pl_count > 1 && self.current_seq.is_some() {
+                self.playing_playlist_id.as_deref()
+            } else {
+                None
+            };
+            let is_playing_now = self.snap.is_playing;
+            let entity_pl = cx.entity().clone();
+
+            const ITEM_H: f32 = 23.0;
+            const GAP: f32 = 2.0;
+            const PAD: f32 = 2.0;
+            const OUTER_R: f32 = 7.5;
+            const THUMB_R: f32 = 5.5;
+            const FONT_SZ: f32 = 11.5;
+
+            let max_tab_w: f32 = if pl_count > 6 {
+                (660.0 / pl_count as f32).clamp(64.0, 156.0)
+            } else {
+                172.0
+            };
+
+            let mut tab_font = crate::fonts::ui_font();
+            tab_font.weight = FontWeight::SEMIBOLD;
+
+            let mut tab_x = Vec::with_capacity(pl_count);
+            let mut tab_w = Vec::with_capacity(pl_count);
+            let mut labels = Vec::with_capacity(pl_count);
+            let mut any_renaming = false;
+            let mut cursor_x = PAD;
+
+            for pl in &self.playlists {
+                let is_renaming = self.renaming_playlist_id.as_deref() == Some(pl.id.as_str());
+                let is_playing_pl = playing_pl_id == Some(pl.id.as_str());
+                let label = pl.display_name(lang);
+                let w = if is_renaming {
+                    any_renaming = true;
+                    136.0_f32
+                } else {
+                    let text_w: f32 = if label.is_empty() {
+                        0.0
+                    } else {
+                        let run = [TextRun {
+                            len: label.len(),
+                            font: tab_font.clone(),
+                            color: pal.text,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }];
+                        window
+                            .text_system()
+                            .shape_line(SharedString::from(label.clone()), px(FONT_SZ), &run, None)
+                            .width
+                            .into()
+                    };
+                    let dot_w = if is_playing_pl { 4.5 + 5.5 } else { 0.0 };
+                    // Identical width across active & inactive states: zero horizontal jump!
+                    (22.0 + dot_w + text_w.ceil() + 2.0).clamp(54.0, max_tab_w)
+                };
+                tab_x.push(cursor_x);
+                tab_w.push(w);
+                labels.push(label);
+                cursor_x += w + GAP;
+            }
+
+            let slide = self
+                .playlist_anim
+                .pos()
+                .clamp(0.0, pl_count.saturating_sub(1) as f32);
+            let i0 = (slide.floor() as usize).min(tab_x.len().saturating_sub(1));
+            let i1 = (i0 + 1).min(tab_x.len().saturating_sub(1));
+            let frac = (slide - i0 as f32).clamp(0.0, 1.0);
+            let thumb_left = tab_x
+                .get(i0)
+                .zip(tab_x.get(i1))
+                .map(|(&a, &b)| lerp_f32(a, b, frac))
+                .unwrap_or(PAD);
+            let thumb_w = tab_w
+                .get(i0)
+                .zip(tab_w.get(i1))
+                .map(|(&a, &b)| lerp_f32(a, b, frac))
+                .unwrap_or(72.0);
+
+            let mut tabs_row = h_flex().relative().items_center().gap(px(GAP));
+
+            for (pl_idx, pl) in self.playlists.iter().enumerate() {
+                let is_playing_pl = playing_pl_id == Some(pl.id.as_str());
+                let is_renaming = self.renaming_playlist_id.as_deref() == Some(pl.id.as_str());
+                let w = tab_w[pl_idx];
+                let label = labels[pl_idx].clone();
+                let pl_id_click = pl.id.clone();
+                let pl_id_ctx = pl.id.clone();
+
+                if is_renaming {
+                    tabs_row = tabs_row.child(
+                        div()
+                            .id(("pl-tab-rename", pl_idx))
+                            .w(px(w))
+                            .h(px(ITEM_H))
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .rounded(px(THUMB_R))
+                            .bg(pal.panel)
+                            .border_1()
+                            .border_color(pal.accent.alpha(0.65))
+                            .flex()
+                            .items_center()
+                            .child(
+                                Input::new(&self.playlist_rename_input)
+                                    .appearance(false)
+                                    .xsmall(),
+                            ),
+                    );
+                    continue;
+                }
+
+                let weight = (1.0 - (slide - pl_idx as f32).abs()).clamp(0.0, 1.0);
+                let fg = mix_col(pal.muted, pal.accent, weight);
+                let hover_fg = mix_col(pal.text, pal.accent, weight);
+                let dot_col = if is_playing_now {
+                    pal.amber
+                } else {
+                    pal.amber.alpha(0.55)
+                };
+
+                let e_ctx = entity_pl.clone();
+                let can_delete = pl_count > 1;
+                tabs_row = tabs_row.child(
+                    h_flex()
+                        .id(("pl-tab", pl_idx))
+                        .w(px(w))
+                        .h(px(ITEM_H))
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .gap(px(5.5))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(THUMB_R))
+                        .cursor_pointer()
+                        .text_size(px(FONT_SZ))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .hover(move |s| s.text_color(hover_fg))
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, win, cx| {
+                            if ev.click_count() >= 2 && pl_idx == this.active_playlist_idx {
+                                this.start_rename_playlist(pl_id_click.clone(), win, cx);
+                            } else {
+                                this.switch_playlist(pl_idx, win, cx);
+                            }
+                        }))
+                        .context_menu(move |menu, _, _| {
+                            let e_ren = e_ctx.clone();
+                            let e_dup = e_ctx.clone();
+                            let e_exp = e_ctx.clone();
+                            let e_del = e_ctx.clone();
+                            let id_ren = pl_id_ctx.clone();
+                            let mut m = menu
+                                .item(
+                                    PopupMenuItem::new(lang.pick("Rename…", "重命名…")).on_click(
+                                        move |_, win, app| {
+                                            e_ren.update(app, |this, cx| {
+                                                this.start_rename_playlist(
+                                                    id_ren.clone(),
+                                                    win,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    PopupMenuItem::new(lang.pick("Duplicate", "复制副本"))
+                                        .on_click(move |_, win, app| {
+                                            e_dup.update(app, |this, cx| {
+                                                this.duplicate_playlist(pl_idx, win, cx);
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(lang.pick(
+                                        "Export Playlist…",
+                                        "导出歌单…",
+                                    ))
+                                    .on_click(move |_, win, app| {
+                                        e_exp.update(app, |this, cx| {
+                                            this.open_export_specific_playlist_dialog(
+                                                pl_idx, win, cx,
+                                            );
+                                        });
+                                    }),
+                                );
+                            if can_delete {
+                                m = m.separator().item(
+                                    PopupMenuItem::new(lang.pick(
+                                        "Delete Playlist",
+                                        "删除歌单",
+                                    ))
+                                    .on_click(move |_, win, app| {
+                                        e_del.update(app, |this, cx| {
+                                            this.delete_playlist(pl_idx, win, cx);
+                                        });
+                                    }),
+                                );
+                            }
+                            m
+                        })
+                        .when(is_playing_pl, |el| {
+                            el.child(
+                                div()
+                                    .size(px(4.5))
+                                    .rounded(px(2.25))
+                                    .flex_shrink_0()
+                                    .bg(dot_col),
+                            )
+                        })
+                        .child(div().min_w(px(0.0)).truncate().child(label)),
+                );
+            }
+
+            let trough = div()
+                .relative()
+                .flex_shrink_0()
+                .p(px(PAD))
+                .rounded(px(OUTER_R))
+                .bg(recessed_bay_bg(pal))
+                .shadow(recessed_bay_shadows(pal))
+                .when(!any_renaming, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(PAD))
+                            .left(px(thumb_left))
+                            .w(px(thumb_w))
+                            .h(px(ITEM_H))
+                            .rounded(px(THUMB_R))
+                            .bg(thumb_bg)
+                            .shadow(thumb_shadows),
+                    )
+                })
+                .child(tabs_row);
+
+            // Quiet inline `+` trigger sitting outside the segmented trough (same 27px height)
+            let add_btn = div()
+                .id("pl-tab-add")
+                .size(px(ITEM_H + PAD * 2.0))
+                .flex_shrink_0()
+                .rounded(px(7.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(pal.muted)
+                .hover(move |s| s.bg(add_hover_bg).text_color(pal.accent))
+                .on_click(cx.listener(|this, _, win, cx| {
+                    this.create_new_playlist(None, false, win, cx);
+                }))
+                .child(Icon::new(IconName::Plus).size(px(13.0)));
+
+            h_flex()
+                .flex_shrink_0()
+                .w_full()
+                .rounded_t(px(7.0))
+                .px(px(12.0))
+                .py(px(7.0))
+                .gap(px(12.0))
+                .bg(pal.panel_alt.alpha(lerp_f32(0.56, 0.50, d_strip)))
+                .border_b_1()
+                .border_color(pal.line.alpha(0.55))
+                .justify_between()
+                .items_center()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(trough)
+                        .child(add_btn),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(pal.muted)
+                        .child(stats),
+                )
+        };
+
         v_flex()
             .flex_1()
             .min_h(px(0.0))
@@ -986,7 +1318,6 @@ impl LinvernoApp {
                         h_flex()
                             .flex_1()
                             .min_w(px(0.0))
-                            .overflow_hidden()
                             .items_center()
                             .gap(px(8.0))
                             .child(
@@ -1145,18 +1476,7 @@ impl LinvernoApp {
                                             lang.pick("NEXT", "待播")
                                         )),
                                 )
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(pal.muted)
-                                    .pl(px(4.0))
-                                    .child(stats),
-                            ),
+                            }),
                     )
                     .child(
                         div()
@@ -1198,11 +1518,11 @@ impl LinvernoApp {
                     .rounded(px(8.0))
                     .shadow(glacial_card_shadows(pal))
                     .overflow_hidden()
+                    .child(card_playlist_shelf)
                     .child(
                         h_flex()
                             .flex_shrink_0()
                             .w_full()
-                            .rounded_t(px(7.0))
                             .bg(pal.panel_alt.alpha(0.82))
                             .border_b_1()
                             .border_color(pal.line)
@@ -1263,6 +1583,13 @@ impl LinvernoApp {
                             .w_full()
                             .flex()
                             .flex_col()
+                            .opacity(if self.playlist_anim.is_active() {
+                                let t = (self.playlist_anim.elapsed() / 0.16).clamp(0.0, 1.0);
+                                let u = 1.0 - t;
+                                0.32 + 0.68 * (1.0 - u * u * u * u)
+                            } else {
+                                1.0
+                            })
                             .child(list_body)
                             .child(Scrollbar::vertical(&self.lib_scroll)),
                     ),

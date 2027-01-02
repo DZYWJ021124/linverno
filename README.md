@@ -8,7 +8,7 @@
 
 Built with Rust 2024, GPUI (Direct3D 11), WASAPI, and Symphonia — distributed as a single portable executable with zero external runtime dependencies.
 
-[English](README.md) · [简体中文](README_CN.md) · [Releases (`Op.1 No.1`)](https://github.com/DZYWJ021124/linverno/releases/tag/Op.1-No.1)
+[English](README.md) · [简体中文](README_CN.md) · [Latest Release](https://github.com/DZYWJ021124/linverno/releases/latest)
 
 </div>
 
@@ -40,8 +40,8 @@ https://github.com/user-attachments/assets/dcdf6c98-4555-486e-a1ca-52563d72e86d
 
 ### Hi-Res & Bit-Perfect Audio Engine
 - **WASAPI Shared & Exclusive (Event-Driven)**: Automatic `1:1` native sample-rate bypass in Exclusive mode, with a live **Signal Path Diagnostics** popover inspecting source format, driver mode, buffer period, resampler state, loudness gain, and clipping events.
-- **DSD Playback (`.dsf` / `.dff`)**: Supports **Native DSD** (`DSD_U32_LE` / `DSD_U16_LE`), **DoP v1.1** (`24-bit` and `24-in-32`), and real-time CIC3 DSD-to-PCM software decoding.
-- **Format Support**: `FLAC`, `WAV`, `ALAC`, `MP3`, `AAC` / `M4A`, `OGG` / `Vorbis`, `AIFF`, `PCM`, `DSF`, `DFF` (via Symphonia with `opt-simd`, plus `.dsf`/`.dff` parsing).
+- **DSD Playback (`.dsf` / `.dff`) & Gapless**: Supports **Native DSD** (`DSD_U32_LE` / `DSD_U16_LE`), **DoP v1.1** (`24-bit` and `24-in-32`), and real-time CIC3 DSD-to-PCM software decoding — with seamless gapless preloading for both DSD→PCM and same-spec Bit-Perfect DoP / Native DSD albums.
+- **Format Support**: `FLAC`, `WAV`, `ALAC`, `MP3` / `MP2` / `MP1`, `AAC` / `M4A`, `OGG` / `Vorbis`, `Opus`, `MKA` / `WebM`, `CAF`, `AIFF`, `ADPCM`, `PCM`, `DSF`, `DFF` (pure-Rust decoding via Symphonia with `opt-simd`, `symphonia-opus`, and native `.dsf`/`.dff` parsing).
 - **Loudness Normalization**: EBU R128 / ReplayGain track gain normalization (`-18 LUFS` target) with live true-peak awareness.
 
 ### Real-Time Acoustic Analyzers
@@ -53,10 +53,11 @@ https://github.com/user-attachments/assets/dcdf6c98-4555-486e-a1ca-52563d72e86d
 - **LUFS View**: VSync-matched 36-second rolling EBU R128 trace with live **Short-Term (3s)**, **Momentary (400ms)**, **Integrated**, **LRA**, **Dynamics (PSR)**, and **True Peak (`dBTP`)** meters.
 
 ### Library, Playlists & Desktop Integration
-- **Fast Local Library**: Instant search (`Ctrl+F`), multi-column sorting, embedded cover art lightbox, and full tag inspection via `lofty`.
-- **Standard Playlists & CUE Sheets**: Import `.m3u`, `.m3u8`, `.pls`, and `.cue` (with virtual track splitting and automatic folder deduplication); load playlists directly as a library or export the current library / selection back to standard playlist formats.
+- **Built-in Multi-Playlist Quick Switcher**: Maintain multiple local playlists as top-bar tabs with one-click switching, inline rename, duplicate, export, and uninterrupted playback while browsing other playlists.
+- **Fast Local Library**: Instant search (`Ctrl+F`), multi-column sorting, embedded cover art lightbox, full tag inspection via `lofty`, and safe system font fallbacks for Korean Hangul and international track scripts.
+- **Standard Playlists & CUE Sheets**: Import `.m3u`, `.m3u8`, `.pls`, and `.cue` (with virtual track splitting and automatic folder deduplication); open playlists as new tabs, append to the active list, or export back to standard playlist formats.
 - **Dual Themes & Live Bilingual UI**: Switch smoothly between **Midnight Deep Blue** (Dark) and **Glacier Mist** (Light), and toggle **English / 简体中文** at runtime.
-- **Native Windows Polish**: Sculpted 3D icon-only transport deck, interactive waveform scrubbing, L/R peak LED meters, Windows SMTC media key integration, and single-instance Named Pipe file forwarding.
+- **Native Windows Polish**: Sculpted 3D icon-only transport deck, interactive waveform scrubbing, frosted drag-and-drop hover overlay, L/R peak LED meters, Windows SMTC media key integration, Taskbar progress & hover playback buttons (`ITaskbarList3`), optional Close to System Tray, and single-instance Named Pipe file forwarding.
 
 ## Download & Requirements
 
@@ -84,7 +85,7 @@ The standalone executable is emitted to `target\release\Linverno.exe` (staticall
 
 ## Credits & Third-Party Licenses
 
-- **Core Crates**: `gpui-kit` / `gpui-pre` (`Apache-2.0`), `symphonia` (`MPL-2.0`), `wasapi` (`MIT`), `rustfft` & `lofty` (`MIT OR Apache-2.0`), `rfd` (`MIT`), `windows-rs` (`MIT OR Apache-2.0`).
+- **Core Crates**: `gpui-kit` / `gpui-pre` (`Apache-2.0`), `symphonia` & `symphonia-opus` (`MPL-2.0`), `wasapi` (`MIT`), `rustfft` & `lofty` (`MIT OR Apache-2.0`), `rfd` (`MIT`), `windows-rs` (`MIT OR Apache-2.0`).
 - **Bundled Fonts** (compressed in `assets/fonts/` and inflated in memory on startup):
   - **Cormorant Garamond** — SIL Open Font License 1.1
   - **Noto Sans SC** — SIL Open Font License 1.1

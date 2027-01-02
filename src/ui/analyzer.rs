@@ -923,9 +923,7 @@ impl LinvernoApp {
                                                             app.up_next
                                                                 .iter()
                                                                 .filter_map(|&seq| {
-                                                                    app.tracks
-                                                                        .iter()
-                                                                        .find(|t| t.seq == seq)
+                                                                    app.track_by_seq(seq)
                                                                         .map(|t| (seq, t.meta.title.clone()))
                                                                 })
                                                                 .collect(),
@@ -2094,8 +2092,12 @@ impl LinvernoApp {
                                     .gap(px(2.0))
                                     .child(
                                         div()
-                                            .font_family(FONT_TITLE)
-                                            .font_weight(FontWeight::BOLD)
+                                            .font(Font {
+                                                family: FONT_TITLE.into(),
+                                                weight: FontWeight::BOLD,
+                                                fallbacks: Some(title_font_fallbacks()),
+                                                ..Default::default()
+                                            })
                                             .text_size(px(15.0))
                                             .text_color(pal.text)
                                             .truncate()

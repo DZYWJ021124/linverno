@@ -12,7 +12,8 @@ use lofty::tag::{Accessor, ItemKey};
 use serde::{Deserialize, Serialize};
 
 pub const AUDIO_EXTS: &[&str] = &[
-    "flac", "wav", "mp3", "m4a", "alac", "aac", "ogg", "aiff", "aif", "dsf", "dff",
+    "flac", "wav", "mp3", "mp2", "mp1", "m4a", "alac", "aac", "ogg", "oga", "opus", "mka",
+    "webm", "caf", "aiff", "aif", "dsf", "dff",
 ];
 
 pub const PLAYLIST_EXTS: &[&str] = &["m3u", "m3u8", "pls", "cue"];
@@ -269,9 +270,63 @@ pub fn read_track_meta(path: &Path) -> TrackMeta {
         }
     }
 
+    // Fallback audio-property probe via Symphonia for containers Lofty doesn't inspect
+    // (e.g. `.mka`, `.webm`, `.caf`) or Opus streams missing duration/sample-rate metadata.
+    if meta.sample_rate == 0 || meta.duration_secs <= 0.0 {
+        if let Ok(file) = File::open(path) {
+            let mss = symphonia::core::io::MediaSourceStream::new(Box::new(file), Default::default());
+            let mut hint = symphonia::core::formats::probe::Hint::new();
+            if !ext.is_empty() {
+                hint.with_extension(&ext);
+            }
+            if let Ok(fmt) = symphonia::default::get_probe().probe(
+                &hint,
+                mss,
+                symphonia::core::formats::FormatOptions::default(),
+                symphonia::core::meta::MetadataOptions::default(),
+            ) {
+                if let Some(track) = fmt.default_track(symphonia::core::formats::TrackType::Audio) {
+                    if let Some(ap) = track.codec_params.as_ref().and_then(|p| p.audio()) {
+                        if meta.sample_rate == 0 {
+                            if let Some(sr) = ap.sample_rate.filter(|&r| r > 0) {
+                                meta.sample_rate = sr;
+                            }
+                        }
+                        if let Some(ch) = ap.channels.as_ref().map(|c| c.count() as u32) {
+                            if ch > 0 {
+                                meta.channels = ch;
+                            }
+                        }
+                        if meta.bit_depth == 0 {
+                            if let Some(bd) = ap.bits_per_sample.filter(|&b| b > 0) {
+                                meta.bit_depth = bd;
+                            }
+                        }
+                        if meta.duration_secs <= 0.0 {
+                            let sr = meta.sample_rate.max(48_000) as f64;
+                            let dur = match (track.duration, track.time_base, track.num_frames) {
+                                (Some(d), Some(tb), _) if d.get() > 0 => {
+                                    (d.get() as f64) * (tb.numer.get() as f64)
+                                        / (tb.denom.get() as f64)
+                                }
+                                (_, _, Some(n)) if n > 0 => n as f64 / sr,
+                                _ => 0.0,
+                            };
+                            if dur > 0.0 {
+                                meta.duration_secs = dur as f32;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Refine format label for M4A (ALAC vs AAC)
     if ext == "m4a" && meta.bit_depth >= 16 {
         meta.format = "ALAC".to_string();
+    } else if ext == "oga" {
+        meta.format = "OGG".to_string();
     }
 
     meta

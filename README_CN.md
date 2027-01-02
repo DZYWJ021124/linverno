@@ -8,7 +8,7 @@
 
 基于 Rust 2024、GPUI（Direct3D 11）、WASAPI 与 Symphonia 构建 —— 单文件绿色便携，零外部运行库依赖。
 
-[English](README.md) · [简体中文](README_CN.md) · [下载 Releases (`Op.1 No.1`)](https://github.com/DZYWJ021124/linverno/releases/tag/Op.1-No.1)
+[English](README.md) · [简体中文](README_CN.md) · [下载最新版 Release](https://github.com/DZYWJ021124/linverno/releases/latest)
 
 </div>
 
@@ -40,8 +40,8 @@ https://github.com/user-attachments/assets/dcdf6c98-4555-486e-a1ca-52563d72e86d
 
 ### 高解析与独占直通音频引擎
 - **WASAPI 共享 / 独占（事件驱动）**：独占模式下自动 `1:1` 原生采样率零重采样直通；内置**信号链诊断（Signal Path Diagnostics）**浮窗，实时透明呈现源格式、驱动模式、缓冲周期、重采样状态、响度增益与零削波监测。
-- **DSD 播放（`.dsf` / `.dff`）**：支持 **Native DSD**（`DSD_U32_LE` / `DSD_U16_LE`）、**DoP v1.1**（`24-bit` / `24-in-32`）以及实时 CIC3 流式 DSD → PCM 软解。
-- **格式支持**：支持 `FLAC`、`WAV`、`ALAC`、`MP3`、`AAC` / `M4A`、`OGG` / `Vorbis`、`AIFF`、`PCM`（基于 Symphonia `opt-simd`）以及 `DSF` / `DFF`。
+- **DSD 播放（`.dsf` / `.dff`）与无缝衔接**：支持 **Native DSD**（`DSD_U32_LE` / `DSD_U16_LE`）、**DoP v1.1**（`24-bit` / `24-in-32`）以及实时 CIC3 流式 DSD → PCM 软解，并支持 DSD→PCM 与同规格 Bit-Perfect DoP / Native DSD 整轨无缝预加载衔接。
+- **格式支持**：支持 `FLAC`、`WAV`、`ALAC`、`MP3` / `MP2` / `MP1`、`AAC` / `M4A`、`OGG` / `Vorbis`、`Opus`、`MKA` / `WebM`、`CAF`、`AIFF`、`ADPCM`、`PCM`（纯 Rust `Symphonia opt-simd` + `symphonia-opus`）以及 `DSF` / `DFF`。
 - **响度归一化**：支持 EBU R128 / ReplayGain 曲目响度归一化（`-18 LUFS` 目标）与真峰值防削波保护。
 
 ### 实时声学分析仪表
@@ -53,10 +53,11 @@ https://github.com/user-attachments/assets/dcdf6c98-4555-486e-a1ca-52563d72e86d
 - **LUFS 视图**：匹配屏幕刷新率的 36 秒滚动 EBU R128 响度曲线，实时监测 **短期（3s）**、**瞬时（400ms）**、**整合响度**、**响度范围（LRA）**、**动态余量（PSR）** 与 **真峰值（`dBTP`）**。
 
 ### 曲库、播放列表与桌面体验
-- **极速本地曲库**：即时检索（`Ctrl+F`）、多列排序、高分辨率封面灯箱浏览，以及基于 `lofty` 的完整元数据检查。
-- **标准播放列表与 CUE 分轨**：支持导入 `.m3u`、`.m3u8`、`.pls` 与 `.cue`（自动识别 CUE 虚拟分轨并去重），支持按播放列表直接重建曲库，也支持将当前曲库或选中曲目导出为标准播放列表文件。
+- **内置多歌单快速切换**：曲库顶部支持多本地歌单标签页一键切换、双击原位重命名、复制、导出，浏览其他歌单时不会打断当前播放。
+- **极速本地曲库**：即时检索（`Ctrl+F`）、多列排序、高分辨率封面灯箱浏览、基于 `lofty` 的完整元数据检查，以及韩文/多语种曲名安全系统字体回退。
+- **标准播放列表与 CUE 分轨**：支持导入 `.m3u`、`.m3u8`、`.pls` 与 `.cue`（自动识别 CUE 虚拟分轨并去重），支持从播放列表直接新建歌单标签页、追加导入或导出为标准播放列表文件。
 - **双主题与实时双语**：支持**冬夜深蓝（Dark）**与**冰川雾蓝（Glacier Mist）**双主题丝滑切换，以及 **English / 简体中文**界面实时切换。
-- **Windows 原生细节**：3D 雕刻无字硬件风格播控键帽、交互式波形进度拖拽定位、双通道峰值电平表、Windows SMTC 系统媒体控制整合、单实例命名管道传参唤起。
+- **Windows 原生细节**：3D 雕刻无字硬件风格播控键帽、交互式波形进度拖拽定位、拖入文件冰川磨砂悬停提示、双通道峰值电平表、Windows SMTC 系统媒体控制、任务栏进度条与缩略图悬停播控按钮（`ITaskbarList3`）、可选关闭时最小化到系统托盘，以及单实例命名管道传参唤起。
 
 ## 下载与运行环境
 
@@ -84,7 +85,7 @@ cargo build --release
 
 ## 致谢与第三方开源许可
 
-- **核心依赖**：`gpui-kit` / `gpui-pre`（`Apache-2.0`）、`symphonia`（`MPL-2.0`）、`wasapi`（`MIT`）、`rustfft` 与 `lofty`（`MIT OR Apache-2.0`）、`rfd`（`MIT`）、`windows-rs`（`MIT OR Apache-2.0`）。
+- **核心依赖**：`gpui-kit` / `gpui-pre`（`Apache-2.0`）、`symphonia` 与 `symphonia-opus`（`MPL-2.0`）、`wasapi`（`MIT`）、`rustfft` 与 `lofty`（`MIT OR Apache-2.0`）、`rfd`（`MIT`）、`windows-rs`（`MIT OR Apache-2.0`）。
 - **内置字体**（压缩存放于 `assets/fonts/`，启动时内存解压加载）：
   - **Cormorant Garamond** — SIL Open Font License 1.1
   - **Noto Sans SC** — SIL Open Font License 1.1

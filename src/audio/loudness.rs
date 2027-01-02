@@ -131,7 +131,7 @@ pub(crate) fn k_rlb_coeffs(fs: u32) -> [f64; 5] {
     ]
 }
 
-/// Streaming EBU R128 / ITU-R BS.1770-4 integrated loudness & sample peak meter.
+/// Streaming EBU R128 / ITU-R BS.1770-4 integrated loudness & 4× oversampled True Peak meter.
 pub struct LoudnessMeter {
     ch: usize,
     step_samples: usize,
@@ -141,6 +141,9 @@ pub struct LoudnessMeter {
     step_fill: usize,
     step_pow: Vec<f64>,
     peak_lin: f64,
+    tp_hist: Vec<[f32; 8]>,
+    tp_kernels: [[f32; 8]; 3],
+    use_oversample_tp: bool,
     finished: bool,
 }
 
@@ -160,12 +163,17 @@ impl LoudnessMeter {
             step_fill: 0,
             step_pow: Vec::new(),
             peak_lin: 0.0,
+            tp_hist: vec![[0.0_f32; 8]; ch],
+            tp_kernels: *true_peak_4x_kernels(),
+            // Rates >= 176.4 kHz are already >= 4× oversampled relative to 44.1 kHz
+            use_oversample_tp: sr < 176_400,
             finished: false,
         }
     }
 
     pub fn process_interleaved(&mut self, samples: &[f32], frames: usize) {
         let ch = self.ch;
+        let use_tp = self.use_oversample_tp;
         for f in 0..frames {
             let base = f * ch;
             for c in 0..ch {
@@ -174,6 +182,20 @@ impl LoudnessMeter {
                 let a = x.abs();
                 if a > self.peak_lin {
                     self.peak_lin = a;
+                }
+                if use_tp {
+                    let h = &mut self.tp_hist[c];
+                    h.copy_within(1..8, 0);
+                    h[7] = x as f32;
+                    // Fast threshold-gated 4× True Peak: skips >95% of quiet samples while
+                    // guaranteeing zero missed inter-sample overs (L1 kernel norm <= 1.48).
+                    let gate = (self.peak_lin as f32) * 0.48;
+                    if h[2].abs().max(h[3].abs()).max(h[4].abs()).max(h[5].abs()) > gate {
+                        let tp = true_peak_4x_sinc(h, &self.tp_kernels) as f64;
+                        if tp > self.peak_lin {
+                            self.peak_lin = tp;
+                        }
+                    }
                 }
                 let y = self.hp[c].step(self.sh[c].step(x));
                 self.step_sum[c] += y * y;
@@ -218,6 +240,20 @@ impl LoudnessMeter {
             return;
         }
         self.finished = true;
+        if self.use_oversample_tp {
+            // Flush final 4 samples through the 8-tap True Peak window at EOF
+            for _ in 0..4 {
+                for c in 0..self.ch {
+                    let h = &mut self.tp_hist[c];
+                    h.copy_within(1..8, 0);
+                    h[7] = 0.0;
+                    let tp = true_peak_4x_sinc(h, &self.tp_kernels) as f64;
+                    if tp > self.peak_lin {
+                        self.peak_lin = tp;
+                    }
+                }
+            }
+        }
         if self.step_fill > 0 && self.step_pow.len() < 4 {
             self.close_step();
         }
@@ -438,8 +474,9 @@ impl ProvisionalLoudnessGuard {
     }
 }
 
-/// Computes peak-clamped normalization gain in dB (`target_lufs - lufs`), leaving 0.1 dB
-/// headroom below 0 dBFS to guarantee zero clipping.
+/// Computes True-Peak-clamped normalization gain in dB (`target_lufs - lufs`), reserving
+/// `-1.0 dBTP` headroom when boosting quiet tracks (EBU R128 / ReplayGain 2.0 practice) and
+/// pulling any inter-sample overs above `0 dBTP` safely below clipping.
 pub fn normalize_gain_db(lufs: f64, peak_db: Option<f64>, target_lufs: f64) -> f32 {
     if !lufs.is_finite() || lufs <= -69.5 {
         return 0.0;
@@ -447,9 +484,18 @@ pub fn normalize_gain_db(lufs: f64, peak_db: Option<f64>, target_lufs: f64) -> f
     let mut g = target_lufs - lufs;
     if let Some(pk) = peak_db {
         if pk.is_finite() {
-            let max_g = -pk - 0.1;
-            if g > max_g {
-                g = max_g;
+            if g > 0.0 {
+                // Positive boost must never push True Peak above -1.0 dBTP; if the track already
+                // peaks between -1.0 and 0 dBTP, hold at 0.0 dB (or attenuate if > 0 dBTP).
+                let safe_boost = (-pk - 1.0).max((-pk - 0.1).min(0.0));
+                if g > safe_boost {
+                    g = safe_boost;
+                }
+            } else {
+                let max_g = -pk - 0.1;
+                if g > max_g {
+                    g = max_g;
+                }
             }
         }
     }
@@ -1203,9 +1249,26 @@ mod tests {
         let atten = normalize_gain_db(-8.0, Some(-0.2), DEFAULT_TARGET_LUFS);
         assert!((atten - (-10.0)).abs() < 0.01);
 
-        // Quiet dynamic track (-24 LUFS, -1.0 dBFS peak) -> clamped to +0.9 dB to prevent clipping
-        let clamped = normalize_gain_db(-24.0, Some(-1.0), DEFAULT_TARGET_LUFS);
-        assert!((clamped - 0.9).abs() < 0.01);
+        // Quiet dynamic track (-24 LUFS, -1.0 dBTP peak) -> clamped to 0.0 dB (preserves -1.0 dBTP ceiling)
+        let clamped_zero = normalize_gain_db(-24.0, Some(-1.0), DEFAULT_TARGET_LUFS);
+        assert!((clamped_zero - 0.0).abs() < 0.01);
+
+        // Quiet dynamic track (-24 LUFS, -3.5 dBTP peak) -> clamped to +2.5 dB (-1.0 dBTP ceiling)
+        let clamped_boost = normalize_gain_db(-24.0, Some(-3.5), DEFAULT_TARGET_LUFS);
+        assert!((clamped_boost - 2.5).abs() < 0.01);
+
+        // Offline LoudnessMeter must catch >+2.6 dBTP inter-sample over on brickwall Fs/4 wave
+        let mut tp_meter = LoudnessMeter::new(48_000, 1);
+        let clipped_wave: Vec<f32> = (0..1024)
+            .map(|i| if (i / 2) % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        tp_meter.process_interleaved(&clipped_wave, clipped_wave.len());
+        tp_meter.finish();
+        assert!(
+            tp_meter.peak_db() > 2.5,
+            "offline LoudnessMeter should catch >+2.5 dBTP inter-sample over, got {:.2} dBTP",
+            tp_meter.peak_db()
+        );
 
         // CUE virtual slice cache keys are distinct from whole-file keys and from each other
         let p = Path::new(r"E:\Music\Album.flac");

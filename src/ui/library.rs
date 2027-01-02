@@ -393,7 +393,7 @@ impl LinvernoApp {
                                     let ctrl = mods.control || mods.platform;
                                     let shift = mods.shift;
                                     if ev.click_count() >= 2 && !ctrl && !shift {
-                                        this.play_seq(seq, true, win, cx);
+                                        this.play_seq_from_view(seq, true, win, cx);
                                         return;
                                     }
                                     if shift {
@@ -475,7 +475,7 @@ impl LinvernoApp {
                                         PopupMenuItem::new(lang.pick("Play Now", "立即播放"))
                                             .on_click(move |_, win, app| {
                                                 e_play.update(app, |t, cx| {
-                                                    t.play_seq(seq, true, win, cx)
+                                                    t.play_seq_from_view(seq, true, win, cx)
                                                 });
                                             }),
                                     )

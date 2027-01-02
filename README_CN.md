@@ -40,9 +40,9 @@ https://github.com/user-attachments/assets/dcdf6c98-4555-486e-a1ca-52563d72e86d
 
 ### 高解析与独占直通音频引擎
 - **WASAPI 共享 / 独占（事件驱动）**：独占模式下自动 `1:1` 原生采样率零重采样直通；内置**信号链诊断（Signal Path Diagnostics）**浮窗，实时透明呈现源格式、驱动模式、缓冲周期、重采样状态、响度增益与零削波监测。
-- **DSD 播放（`.dsf` / `.dff`）与无缝衔接**：支持 **Native DSD**（`DSD_U32_LE` / `DSD_U16_LE`）、**DoP v1.1**（`24-bit` / `24-in-32`）以及实时 CIC3 流式 DSD → PCM 软解，并支持 DSD→PCM 与同规格 Bit-Perfect DoP / Native DSD 整轨无缝预加载衔接。
+- **DSD 播放（`.dsf` / `.dff`）与无缝衔接**：支持 **Native DSD**（`DSD_U32_LE` / `DSD_U16_LE`）、**DoP v1.1**（`24-bit` / `24-in-32`）以及两级 `CIC4` + 衰减补偿 FIR 实时 DSD → PCM（`88.2 kHz`）软解，并支持 DSD→PCM 与同规格 Bit-Perfect DoP / Native DSD 整轨无缝预加载衔接。
 - **格式支持**：支持 `FLAC`、`WAV`、`ALAC`、`MP3` / `MP2` / `MP1`、`AAC` / `M4A`、`OGG` / `Vorbis`、`Opus`、`MKA` / `WebM`、`CAF`、`AIFF`、`ADPCM`、`PCM`（纯 Rust `Symphonia opt-simd` + `symphonia-opus`）以及 `DSF` / `DFF`。
-- **响度归一化**：支持 EBU R128 / ReplayGain 曲目响度归一化（`-18 LUFS` 目标）与真峰值防削波保护。
+- **响度归一化**：支持 EBU R128 / ReplayGain 曲目响度归一化（`-18 LUFS` 目标），内置 4× 超采样真峰值（`dBTP`）检测与 `-1.0 dBTP` 正增益安全上限。
 
 ### 实时声学分析仪表
 - **SPLIT 视图**：

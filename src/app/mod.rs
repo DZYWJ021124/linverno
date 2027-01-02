@@ -283,6 +283,10 @@ pub(crate) struct LinvernoApp {
     pub(crate) vol_slider: Entity<SliderState>,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) search_query: String,
+    /// Search filter locked when the user explicitly initiated playback from filtered results;
+    /// `None` anchors the active playback pool & ShuffleDeck to the full sorted playlist so typing
+    /// in `Ctrl+F` to browse never hijacks ongoing playback or gapless preloading.
+    pub(super) playback_filter_query: Option<String>,
     pub(crate) playlist_rename_input: Entity<InputState>,
     pub(crate) renaming_playlist_id: Option<String>,
     pub(crate) lib_scroll: UniformListScrollHandle,
@@ -637,6 +641,7 @@ impl LinvernoApp {
             vol_slider,
             search_input,
             search_query: String::new(),
+            playback_filter_query: None,
             playlist_rename_input,
             renaming_playlist_id: None,
             lib_scroll: UniformListScrollHandle::new(),

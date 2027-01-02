@@ -39,8 +39,11 @@ fn sanitize_playlist_filename(name: &str) -> String {
 
 impl LinvernoApp {
     pub(super) fn start_async_availability_check(&self, cx: &mut Context<Self>) {
-        // Deduplicate backing file paths across ALL saved playlists (CUE slices share one file)
-        let mut unique_paths: Vec<(String, PathBuf)> = Vec::new();
+        use std::collections::HashMap;
+        // Deduplicate backing file paths across ALL saved playlists (CUE slices share one file).
+        // Record `(stored_mtime, stored_size, is_cue_slice)` so externally re-tagged non-CUE files
+        // refresh their metadata incrementally without re-scanning untouched files.
+        let mut unique_paths: Vec<(String, PathBuf, u64, u64, bool)> = Vec::new();
         let mut seen = HashSet::new();
         for t in self
             .tracks
@@ -49,7 +52,13 @@ impl LinvernoApp {
         {
             let k = canonical_key(&t.meta.path);
             if seen.insert(k.clone()) {
-                unique_paths.push((k, t.meta.path.clone()));
+                unique_paths.push((
+                    k,
+                    t.meta.path.clone(),
+                    t.meta.mtime_secs,
+                    t.meta.file_size,
+                    t.meta.cue_start_secs.is_some(),
+                ));
             }
         }
         if unique_paths.is_empty() {
@@ -57,35 +66,78 @@ impl LinvernoApp {
         }
         let check_gen = self.library_gen;
         cx.spawn(async move |weak, cx| {
-            let missing_keys: HashSet<String> = cx
+            let (missing_keys, refreshed_metas): (HashSet<String>, HashMap<String, TrackMeta>) = cx
                 .background_executor()
                 .spawn(async move {
-                    unique_paths
-                        .into_iter()
-                        .filter_map(|(k, p)| if p.exists() { None } else { Some(k) })
-                        .collect()
+                    let mut missing = HashSet::new();
+                    let mut refreshed = HashMap::new();
+                    for (k, p, stored_mtime, stored_size, is_cue) in unique_paths {
+                        match crate::storage::file_sig(&p) {
+                            None => {
+                                missing.insert(k);
+                            }
+                            Some((cur_mtime, cur_size)) => {
+                                if !is_cue
+                                    && stored_mtime > 0
+                                    && stored_size > 0
+                                    && (cur_mtime != stored_mtime || cur_size != stored_size)
+                                {
+                                    refreshed.insert(k, crate::tags::read_track_meta(&p));
+                                }
+                            }
+                        }
+                    }
+                    (missing, refreshed)
                 })
                 .await;
-            if missing_keys.is_empty() {
-                return;
-            }
             let _ = weak.update(cx, |this, cx| {
                 if this.library_gen != check_gen {
                     return;
                 }
                 let mut active_changed = false;
-                for t in &mut this.tracks {
-                    if missing_keys.contains(&canonical_key(&t.meta.path)) && !t.offline {
-                        t.offline = true;
-                        active_changed = true;
-                    }
-                }
-                for pl in &mut this.playlists {
-                    for t in &mut pl.tracks {
-                        if missing_keys.contains(&canonical_key(&t.meta.path)) && !t.offline {
-                            t.offline = true;
+                let mut any_meta_refreshed = false;
+                let apply_to = |entries: &mut [TrackEntry],
+                                is_active_list: bool,
+                                active_changed: &mut bool,
+                                any_meta_refreshed: &mut bool| {
+                    for t in entries {
+                        let k = canonical_key(&t.meta.path);
+                        let is_missing = missing_keys.contains(&k);
+                        if t.offline != is_missing {
+                            t.offline = is_missing;
+                            if is_active_list {
+                                *active_changed = true;
+                            }
+                        }
+                        if !is_missing && t.meta.cue_start_secs.is_none() {
+                            if let Some(fresh) = refreshed_metas.get(&k) {
+                                let seq = t.seq;
+                                *t = TrackEntry::new(seq, fresh.clone());
+                                *any_meta_refreshed = true;
+                                if is_active_list {
+                                    *active_changed = true;
+                                }
+                            }
                         }
                     }
+                };
+
+                apply_to(
+                    &mut this.tracks,
+                    true,
+                    &mut active_changed,
+                    &mut any_meta_refreshed,
+                );
+                for pl in &mut this.playlists {
+                    apply_to(
+                        &mut pl.tracks,
+                        false,
+                        &mut active_changed,
+                        &mut any_meta_refreshed,
+                    );
+                }
+                if any_meta_refreshed {
+                    this.persist_library();
                 }
                 if active_changed {
                     this.mark_library_dirty();
@@ -166,6 +218,7 @@ impl LinvernoApp {
         self.preloaded_for_seq = None;
         self.current_seq = None;
         self.playing_playlist_id = None;
+        self.playback_filter_query = None;
         self.spectrum.has_content = false;
         self.spectrum.settled = false;
         self.spec_snapshot_dirty = true;

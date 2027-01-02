@@ -40,9 +40,9 @@ https://github.com/user-attachments/assets/dcdf6c98-4555-486e-a1ca-52563d72e86d
 
 ### Hi-Res & Bit-Perfect Audio Engine
 - **WASAPI Shared & Exclusive (Event-Driven)**: Automatic `1:1` native sample-rate bypass in Exclusive mode, with a live **Signal Path Diagnostics** popover inspecting source format, driver mode, buffer period, resampler state, loudness gain, and clipping events.
-- **DSD Playback (`.dsf` / `.dff`) & Gapless**: Supports **Native DSD** (`DSD_U32_LE` / `DSD_U16_LE`), **DoP v1.1** (`24-bit` and `24-in-32`), and real-time CIC3 DSD-to-PCM software decoding — with seamless gapless preloading for both DSD→PCM and same-spec Bit-Perfect DoP / Native DSD albums.
+- **DSD Playback (`.dsf` / `.dff`) & Gapless**: Supports **Native DSD** (`DSD_U32_LE` / `DSD_U16_LE`), **DoP v1.1** (`24-bit` and `24-in-32`), and real-time two-stage `CIC4` + droop-compensating FIR DSD-to-PCM (`88.2 kHz`) software decoding — with seamless gapless preloading for both DSD→PCM and same-spec Bit-Perfect DoP / Native DSD albums.
 - **Format Support**: `FLAC`, `WAV`, `ALAC`, `MP3` / `MP2` / `MP1`, `AAC` / `M4A`, `OGG` / `Vorbis`, `Opus`, `MKA` / `WebM`, `CAF`, `AIFF`, `ADPCM`, `PCM`, `DSF`, `DFF` (pure-Rust decoding via Symphonia with `opt-simd`, `symphonia-opus`, and native `.dsf`/`.dff` parsing).
-- **Loudness Normalization**: EBU R128 / ReplayGain track gain normalization (`-18 LUFS` target) with live true-peak awareness.
+- **Loudness Normalization**: EBU R128 / ReplayGain track gain normalization (`-18 LUFS` target) with `4×` oversampled true-peak (`dBTP`) protection and a `-1.0 dBTP` boost ceiling.
 
 ### Real-Time Acoustic Analyzers
 - **SPLIT View**:

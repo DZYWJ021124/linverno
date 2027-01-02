@@ -1027,6 +1027,7 @@ mod win {
         is_playing: AtomicBool,
         is_zh: AtomicBool,
         needs_reinit_thumbbar: AtomicBool,
+        taskbar_btn_created_msg: AtomicU32,
         taskbar_created_msg: AtomicU32,
         tray_icon_raw: AtomicIsize,
         tray_tooltip: Mutex<String>,
@@ -1445,8 +1446,9 @@ mod win {
         _dwrefdata: usize,
     ) -> LRESULT {
         if let Some(shared) = active_subclass_shared() {
+            let tb_btn_msg = shared.taskbar_btn_created_msg.load(Ordering::Relaxed);
             let tb_msg = shared.taskbar_created_msg.load(Ordering::Relaxed);
-            if tb_msg != 0 && umsg == tb_msg {
+            if (tb_btn_msg != 0 && umsg == tb_btn_msg) || (tb_msg != 0 && umsg == tb_msg) {
                 shared.needs_reinit_thumbbar.store(true, Ordering::Release);
                 if shared.in_tray.load(Ordering::Acquire) {
                     let _ = add_tray_icon(hwnd, &shared);
@@ -1513,7 +1515,9 @@ mod win {
         pub fn new() -> Self {
             let (tx, rx) = mpsc::channel();
             let wake_flag = Arc::new(AtomicBool::new(false));
-            let tb_msg_w = to_wide_null("TaskbarButtonCreated");
+            let tb_btn_msg_w = to_wide_null("TaskbarButtonCreated");
+            let tb_btn_msg = unsafe { RegisterWindowMessageW(PCWSTR(tb_btn_msg_w.as_ptr())) };
+            let tb_msg_w = to_wide_null("TaskbarCreated");
             let tb_msg = unsafe { RegisterWindowMessageW(PCWSTR(tb_msg_w.as_ptr())) };
             let shared = Arc::new(SubclassShared {
                 tx,
@@ -1523,6 +1527,7 @@ mod win {
                 is_playing: AtomicBool::new(false),
                 is_zh: AtomicBool::new(false),
                 needs_reinit_thumbbar: AtomicBool::new(false),
+                taskbar_btn_created_msg: AtomicU32::new(tb_btn_msg),
                 taskbar_created_msg: AtomicU32::new(tb_msg),
                 tray_icon_raw: AtomicIsize::new(0),
                 tray_tooltip: Mutex::new("L'inverno".to_string()),

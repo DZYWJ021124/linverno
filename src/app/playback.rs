@@ -366,20 +366,47 @@ impl LinvernoApp {
     }
 
     /// Returns the ordered playback pool for the playlist currently owning `current_seq`
-    /// (falling back to the active visible library when browsing the same playlist or idle).
-    fn playback_pool(&mut self) -> Vec<TrackEntry> {
-        if let Some(cur_seq) = self.current_seq {
-            if let Some(pl_idx) = self.playlist_idx_of_seq(cur_seq) {
-                if pl_idx != self.active_playlist_idx {
-                    let pl = &self.playlists[pl_idx];
-                    let mut refs: Vec<&TrackEntry> = pl.tracks.iter().collect();
-                    Self::sort_track_refs_with_mode(pl.sort_mode, &mut refs);
-                    return refs.into_iter().cloned().collect();
+    /// (or the active playlist when idle). Strictly decoupled from live `self.search_query` so
+    /// typing in `Ctrl+F` to look up another track never crops ShuffleDeck or hijacks gapless
+    /// preloading — only a filter explicitly locked via `play_seq_from_view` narrows the pool.
+    fn playback_pool(&self) -> Vec<TrackEntry> {
+        let pl_idx = self
+            .current_seq
+            .and_then(|s| self.playlist_idx_of_seq(s))
+            .unwrap_or(self.active_playlist_idx);
+        let (tracks_slice, sort_mode): (&[TrackEntry], crate::library::SortMode) =
+            if pl_idx == self.active_playlist_idx {
+                (&self.tracks, self.sort_mode)
+            } else if let Some(pl) = self.playlists.get(pl_idx) {
+                (&pl.tracks, pl.sort_mode)
+            } else {
+                (&self.tracks, self.sort_mode)
+            };
+
+        let filter_q = self.playback_filter_query.as_deref().unwrap_or("");
+        let mut refs: Vec<&TrackEntry> = tracks_slice
+            .iter()
+            .filter(|t| {
+                if filter_q.is_empty() {
+                    return true;
                 }
-            }
+                t.title_lc.contains(filter_q)
+                    || t.artist_lc.contains(filter_q)
+                    || t.album_lc.contains(filter_q)
+                    || t.spec_lc.contains(filter_q)
+            })
+            .collect();
+        // If the locked search filter no longer matches anything (or excludes the active track),
+        // fall back seamlessly to the full playlist so playback never stalls.
+        if refs.is_empty()
+            || self
+                .current_seq
+                .is_some_and(|cur| !refs.iter().any(|t| t.seq == cur))
+        {
+            refs = tracks_slice.iter().collect();
         }
-        self.ensure_visible_cache();
-        (*self.visible_entries_cache).clone()
+        Self::sort_track_refs_with_mode(sort_mode, &mut refs);
+        refs.into_iter().cloned().collect()
     }
 
     /// Shared sequential / AlbumOrder / RepeatAll track stepping used by both live track
@@ -495,8 +522,8 @@ impl LinvernoApp {
         self.preloaded_for_seq = None;
         self.engine.clear_preload();
         if self.order == PlayOrder::Shuffle {
-            self.ensure_visible_cache();
-            let visible: Vec<usize> = self.visible_entries_cache.iter().map(|t| t.seq).collect();
+            let pool = self.playback_pool();
+            let visible: Vec<usize> = pool.iter().map(|t| t.seq).collect();
             self.rebuild_shuffle_deck(&visible, self.current_seq, None);
         }
         self.persist_settings();
@@ -635,6 +662,25 @@ impl LinvernoApp {
         .detach();
     }
 
+    /// Starts playback initiated directly from the Library UI (double-click, Enter, Play Now),
+    /// locking the current `Ctrl+F` search filter ONLY if the user explicitly launched playback
+    /// from filtered results.
+    pub(crate) fn play_seq_from_view(
+        &mut self,
+        seq: usize,
+        auto_play: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let q = self.search_query.trim();
+        self.playback_filter_query = if q.is_empty() {
+            None
+        } else {
+            Some(q.to_lowercase())
+        };
+        self.play_seq(seq, auto_play, window, cx);
+    }
+
     pub(crate) fn play_seq(
         &mut self,
         seq: usize,
@@ -668,7 +714,11 @@ impl LinvernoApp {
         };
         self.current_seq = Some(seq);
         if let Some(pl_idx) = self.playlist_idx_of_seq(seq) {
-            self.playing_playlist_id = self.playlists.get(pl_idx).map(|p| p.id.clone());
+            let new_pl_id = self.playlists.get(pl_idx).map(|p| p.id.clone());
+            if self.playing_playlist_id != new_pl_id && pl_idx != self.active_playlist_idx {
+                self.playback_filter_query = None;
+            }
+            self.playing_playlist_id = new_pl_id;
             if pl_idx == self.active_playlist_idx {
                 self.select_single(seq);
             }
@@ -774,7 +824,7 @@ impl LinvernoApp {
                     .filter(|s| visible.contains(s))
                     .unwrap_or(visible[0])
             };
-            self.play_seq(start_seq, true, window, cx);
+            self.play_seq_from_view(start_seq, true, window, cx);
             return;
         }
         // Recover cleanly when the active track previously failed to load (e.g. reconnected drive)

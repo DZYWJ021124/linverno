@@ -183,7 +183,7 @@ impl LinvernoApp {
                     }
                     "enter" => {
                         if let Some(seq) = self.selected_seq {
-                            self.play_seq(seq, true, window, cx);
+                            self.play_seq_from_view(seq, true, window, cx);
                         }
                         return;
                     }

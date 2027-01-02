@@ -6,10 +6,15 @@ use std::sync::Arc;
 use gpui_kit::RenderImage;
 use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::mp4::{Mp4Codec, Mp4File};
 use lofty::picture::PictureType;
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey};
 use serde::{Deserialize, Serialize};
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_FLAC, CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3,
+    CODEC_ID_OPUS, CODEC_ID_VORBIS,
+};
 
 pub const AUDIO_EXTS: &[&str] = &[
     "flac", "wav", "mp3", "mp2", "mp1", "m4a", "alac", "aac", "ogg", "oga", "opus", "mka",
@@ -44,6 +49,8 @@ pub struct TrackMeta {
     pub format: String,
     pub sample_rate: u32,
     pub bit_depth: u32,
+    #[serde(default)]
+    pub bitrate_kbps: u32,
     pub channels: u32,
     pub duration_secs: f32,
     pub is_dsd: bool,
@@ -84,6 +91,8 @@ impl TrackMeta {
             let khz = format_rate_khz(self.sample_rate);
             if self.bit_depth > 0 {
                 format!("{} · {} · {}-bit", self.format, khz, self.bit_depth)
+            } else if self.bitrate_kbps > 0 {
+                format!("{} · {} · {} kbps", self.format, khz, self.bitrate_kbps)
             } else {
                 format!("{} · {}", self.format, khz)
             }
@@ -219,6 +228,7 @@ pub fn read_track_meta(path: &Path) -> TrackMeta {
         format: ext.to_ascii_uppercase(),
         sample_rate: 0,
         bit_depth: 0,
+        bitrate_kbps: 0,
         channels: 2,
         duration_secs: 0.0,
         is_dsd: ext == "dsf" || ext == "dff",
@@ -241,21 +251,29 @@ pub fn read_track_meta(path: &Path) -> TrackMeta {
         }
         if ext == "dsf" {
             read_dsf_id3_meta(path, &mut meta);
+        } else if ext == "dff" {
+            read_dff_text_meta(path, &mut meta);
         }
         return meta;
     }
 
-    // Read metadata via lofty (skipping picture decoding during library scan for instant load)
+    // Read metadata via lofty (skipping picture decoding during library scan for instant load).
+    // For `.m4a` containers, inspect `Mp4Properties::codec()` directly so lossy AAC streams are
+    // never misclassified as lossless ALAC (even when decoders report a 16-bit PCM output depth).
     let opts = ParseOptions::new().read_cover_art(false);
-    if let Ok(probe) = Probe::open(path) {
-        if let Ok(probe) = probe.guess_file_type() {
-            if let Ok(tagged) = probe.options(opts).read() {
-                let props = tagged.properties();
+    let mut codec_confirmed = false;
+    if matches!(ext.as_str(), "m4a" | "alac") {
+        if let Ok(mut f) = File::open(path) {
+            if let Ok(mp4) = Mp4File::read_from(&mut f, opts) {
+                let props = mp4.properties();
                 if let Some(sr) = props.sample_rate() {
                     meta.sample_rate = sr;
                 }
                 if let Some(bd) = props.bit_depth() {
                     meta.bit_depth = bd as u32;
+                }
+                if let Some(br) = props.audio_bitrate().or_else(|| props.overall_bitrate()) {
+                    meta.bitrate_kbps = br;
                 }
                 if let Some(ch) = props.channels() {
                     meta.channels = ch as u32;
@@ -264,15 +282,68 @@ pub fn read_track_meta(path: &Path) -> TrackMeta {
                 if dur > 0.0 {
                     meta.duration_secs = dur;
                 }
-
-                apply_tagged_file_to_meta(&tagged, &mut meta);
+                match props.codec() {
+                    Some(Mp4Codec::ALAC) => {
+                        meta.format = "ALAC".to_string();
+                        codec_confirmed = true;
+                    }
+                    Some(Mp4Codec::AAC) => {
+                        meta.format = "AAC".to_string();
+                        meta.bit_depth = 0;
+                        codec_confirmed = true;
+                    }
+                    Some(Mp4Codec::FLAC) => {
+                        meta.format = "FLAC".to_string();
+                        codec_confirmed = true;
+                    }
+                    Some(Mp4Codec::MP3) => {
+                        meta.format = "MP3".to_string();
+                        meta.bit_depth = 0;
+                        codec_confirmed = true;
+                    }
+                    _ => {}
+                }
+                if let Some(ilst) = mp4.ilst() {
+                    let tag: lofty::tag::Tag = ilst.clone().into();
+                    let mut has_title = false;
+                    apply_tag_to_meta(&tag, &mut meta, &mut has_title);
+                }
             }
         }
     }
 
-    // Fallback audio-property probe via Symphonia for containers Lofty doesn't inspect
-    // (e.g. `.mka`, `.webm`, `.caf`) or Opus streams missing duration/sample-rate metadata.
-    if meta.sample_rate == 0 || meta.duration_secs <= 0.0 {
+    if !codec_confirmed {
+        if let Ok(probe) = Probe::open(path) {
+            if let Ok(probe) = probe.guess_file_type() {
+                if let Ok(tagged) = probe.options(opts).read() {
+                    let props = tagged.properties();
+                    if let Some(sr) = props.sample_rate() {
+                        meta.sample_rate = sr;
+                    }
+                    if let Some(bd) = props.bit_depth() {
+                        meta.bit_depth = bd as u32;
+                    }
+                    if let Some(br) = props.audio_bitrate().or_else(|| props.overall_bitrate()) {
+                        meta.bitrate_kbps = br;
+                    }
+                    if let Some(ch) = props.channels() {
+                        meta.channels = ch as u32;
+                    }
+                    let dur = props.duration().as_secs_f32();
+                    if dur > 0.0 {
+                        meta.duration_secs = dur;
+                    }
+
+                    apply_tagged_file_to_meta(&tagged, &mut meta);
+                }
+            }
+        }
+    }
+
+    // Fallback audio-property & exact codec probe via Symphonia for containers Lofty doesn't
+    // inspect (e.g. `.mka`, `.webm`, `.caf`), Opus streams missing duration/rate, or `.m4a`
+    // files whose codec atom wasn't resolved by Lofty.
+    if meta.sample_rate == 0 || meta.duration_secs <= 0.0 || (ext == "m4a" && !codec_confirmed) {
         if let Ok(file) = File::open(path) {
             let mss = symphonia::core::io::MediaSourceStream::new(Box::new(file), Default::default());
             let mut hint = symphonia::core::formats::probe::Hint::new();
@@ -287,6 +358,47 @@ pub fn read_track_meta(path: &Path) -> TrackMeta {
             ) {
                 if let Some(track) = fmt.default_track(symphonia::core::formats::TrackType::Audio) {
                     if let Some(ap) = track.codec_params.as_ref().and_then(|p| p.audio()) {
+                        if !codec_confirmed {
+                            match ap.codec {
+                                CODEC_ID_ALAC => {
+                                    meta.format = "ALAC".to_string();
+                                    codec_confirmed = true;
+                                }
+                                CODEC_ID_AAC => {
+                                    meta.format = "AAC".to_string();
+                                    meta.bit_depth = 0;
+                                    codec_confirmed = true;
+                                }
+                                CODEC_ID_FLAC if matches!(ext.as_str(), "m4a" | "mka" | "oga") => {
+                                    meta.format = "FLAC".to_string();
+                                    codec_confirmed = true;
+                                }
+                                CODEC_ID_OPUS if matches!(ext.as_str(), "ogg" | "oga" | "mka" | "webm") => {
+                                    meta.format = "OPUS".to_string();
+                                    meta.bit_depth = 0;
+                                    codec_confirmed = true;
+                                }
+                                CODEC_ID_VORBIS if matches!(ext.as_str(), "mka" | "webm" | "oga") => {
+                                    meta.format = "OGG".to_string();
+                                    meta.bit_depth = 0;
+                                    codec_confirmed = true;
+                                }
+                                CODEC_ID_MP3 if ext == "m4a" => {
+                                    meta.format = "MP3".to_string();
+                                    meta.bit_depth = 0;
+                                    codec_confirmed = true;
+                                }
+                                CODEC_ID_MP2 => {
+                                    meta.format = "MP2".to_string();
+                                    meta.bit_depth = 0;
+                                }
+                                CODEC_ID_MP1 => {
+                                    meta.format = "MP1".to_string();
+                                    meta.bit_depth = 0;
+                                }
+                                _ => {}
+                            }
+                        }
                         if meta.sample_rate == 0 {
                             if let Some(sr) = ap.sample_rate.filter(|&r| r > 0) {
                                 meta.sample_rate = sr;
@@ -297,7 +409,12 @@ pub fn read_track_meta(path: &Path) -> TrackMeta {
                                 meta.channels = ch;
                             }
                         }
-                        if meta.bit_depth == 0 {
+                        if meta.bit_depth == 0
+                            && !matches!(
+                                meta.format.as_str(),
+                                "AAC" | "MP3" | "MP2" | "MP1" | "OGG" | "OPUS"
+                            )
+                        {
                             if let Some(bd) = ap.bits_per_sample.filter(|&b| b > 0) {
                                 meta.bit_depth = bd;
                             }
@@ -322,10 +439,20 @@ pub fn read_track_meta(path: &Path) -> TrackMeta {
         }
     }
 
-    // Refine format label for M4A (ALAC vs AAC)
-    if ext == "m4a" && meta.bit_depth >= 16 {
-        meta.format = "ALAC".to_string();
-    } else if ext == "oga" {
+    // Never display misleading bit depth for lossy formats; normalize `.oga` extension
+    if matches!(
+        meta.format.as_str(),
+        "AAC" | "MP3" | "MP2" | "MP1" | "OGG" | "OPUS"
+    ) {
+        meta.bit_depth = 0;
+        if meta.bitrate_kbps == 0 && meta.duration_secs > 1.0 && meta.file_size > 0 {
+            let est = ((meta.file_size as f64 * 8.0) / (meta.duration_secs as f64 * 1000.0)).round()
+                as u32;
+            if est > 0 && est <= 2000 {
+                meta.bitrate_kbps = est;
+            }
+        }
+    } else if ext == "oga" && !codec_confirmed {
         meta.format = "OGG".to_string();
     }
 
@@ -689,6 +816,172 @@ fn read_dsf_id3_meta(path: &Path, meta: &mut TrackMeta) {
     apply_tagged_file_to_meta(&tagged, meta);
 }
 
+fn parse_id3_text_bytes(bytes: Vec<u8>, meta: &mut TrackMeta) -> bool {
+    if bytes.len() < 10 || &bytes[0..3] != b"ID3" {
+        return false;
+    }
+    let Ok(tagged) = Probe::with_file_type(Cursor::new(bytes), lofty::file::FileType::Mpeg)
+        .options(
+            ParseOptions::new()
+                .read_cover_art(false)
+                .read_properties(false),
+        )
+        .read()
+    else {
+        return false;
+    };
+    apply_tagged_file_to_meta(&tagged, meta);
+    true
+}
+
+fn decode_dff_diin_string(raw: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        sanitize_tag_text(s)
+    } else {
+        // DSDIFF spec defines DITI/DIAR as ISO-8859-1 / ASCII bytes
+        let latin: String = raw.iter().map(|&b| b as char).collect();
+        sanitize_tag_text(&latin)
+    }
+}
+
+/// Scans a DSDIFF (`.dff`) `FRM8` container for embedded `ID3 ` (top-level or inside `PROP`) and
+/// `DIIN` (`DITI`/`DIAR`) text metadata chunks, skipping `DSD ` audio payloads via `seek` in
+/// `< 0.2 ms`. Strictly parses text tags & ReplayGain only (`read_cover_art(false)`).
+fn read_dff_text_meta(path: &Path, meta: &mut TrackMeta) {
+    let Ok(mut f) = File::open(path) else { return };
+    let Ok(file_len) = f.metadata().map(|m| m.len()) else {
+        return;
+    };
+    let mut hdr = [0u8; 16];
+    if f.read_exact(&mut hdr).is_err() || &hdr[0..4] != b"FRM8" || &hdr[12..16] != b"DSD " {
+        return;
+    }
+
+    let mut id3_applied = false;
+    let mut diin_title: Option<String> = None;
+    let mut diin_artist: Option<String> = None;
+
+    while f
+        .stream_position()
+        .ok()
+        .and_then(|p| p.checked_add(12))
+        .is_some_and(|p| p <= file_len)
+    {
+        let mut ch = [0u8; 12];
+        if f.read_exact(&mut ch).is_err() {
+            break;
+        }
+        let id = &ch[0..4];
+        let sz = u64::from_be_bytes(ch[4..12].try_into().unwrap());
+        let Ok(pos) = f.stream_position() else { break };
+        let next_top = pos.checked_add(sz).and_then(|p| p.checked_add(sz & 1));
+
+        if id == b"ID3 " && !id3_applied && sz >= 10 && sz <= MAX_DSF_ID3_BYTES {
+            let read_len = sz.min(file_len.saturating_sub(pos));
+            let mut buf = Vec::with_capacity(read_len.min(256 * 1024) as usize);
+            if (&mut f).take(read_len).read_to_end(&mut buf).is_ok() {
+                id3_applied = parse_id3_text_bytes(buf, meta);
+            }
+        } else if id == b"PROP" && sz >= 4 && !id3_applied {
+            let mut ptype = [0u8; 4];
+            if f.read_exact(&mut ptype).is_ok() {
+                let end = pos.saturating_add(sz).min(file_len);
+                while f
+                    .stream_position()
+                    .ok()
+                    .and_then(|p| p.checked_add(12))
+                    .is_some_and(|p| p <= end)
+                {
+                    let mut sub = [0u8; 12];
+                    if f.read_exact(&mut sub).is_err() {
+                        break;
+                    }
+                    let sid = &sub[0..4];
+                    let ssz = u64::from_be_bytes(sub[4..12].try_into().unwrap());
+                    let Ok(spos) = f.stream_position() else { break };
+                    if sid == b"ID3 " && ssz >= 10 && ssz <= MAX_DSF_ID3_BYTES {
+                        let read_len = ssz.min(end.saturating_sub(spos));
+                        let mut buf = Vec::with_capacity(read_len.min(256 * 1024) as usize);
+                        if (&mut f).take(read_len).read_to_end(&mut buf).is_ok() {
+                            id3_applied = parse_id3_text_bytes(buf, meta);
+                            if id3_applied {
+                                break;
+                            }
+                        }
+                    }
+                    let Some(ns) = spos.checked_add(ssz).and_then(|p| p.checked_add(ssz & 1))
+                    else {
+                        break;
+                    };
+                    if ns <= spos || ns > end || f.seek(SeekFrom::Start(ns)).is_err() {
+                        break;
+                    }
+                }
+            }
+        } else if id == b"DIIN" && sz >= 12 {
+            let end = pos.saturating_add(sz).min(file_len);
+            while f
+                .stream_position()
+                .ok()
+                .and_then(|p| p.checked_add(12))
+                .is_some_and(|p| p <= end)
+            {
+                let mut sub = [0u8; 12];
+                if f.read_exact(&mut sub).is_err() {
+                    break;
+                }
+                let sid = &sub[0..4];
+                let ssz = u64::from_be_bytes(sub[4..12].try_into().unwrap());
+                let Ok(spos) = f.stream_position() else { break };
+                if (sid == b"DITI" || sid == b"DIAR") && ssz >= 4 && ssz <= 4096 {
+                    let mut cnt_b = [0u8; 4];
+                    if f.read_exact(&mut cnt_b).is_ok() {
+                        let cnt = (u32::from_be_bytes(cnt_b) as u64)
+                            .min(ssz.saturating_sub(4))
+                            .min(end.saturating_sub(spos + 4))
+                            as usize;
+                        if cnt > 0 {
+                            let mut raw = vec![0u8; cnt];
+                            if f.read_exact(&mut raw).is_ok() {
+                                let text = decode_dff_diin_string(&raw);
+                                if !text.is_empty() {
+                                    if sid == b"DITI" {
+                                        diin_title = Some(text);
+                                    } else {
+                                        diin_artist = Some(text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let Some(ns) = spos.checked_add(ssz).and_then(|p| p.checked_add(ssz & 1)) else {
+                    break;
+                };
+                if ns <= spos || ns > end || f.seek(SeekFrom::Start(ns)).is_err() {
+                    break;
+                }
+            }
+        }
+
+        let Some(nt) = next_top else { break };
+        if nt <= pos || nt > file_len || f.seek(SeekFrom::Start(nt)).is_err() {
+            break;
+        }
+    }
+
+    if !id3_applied {
+        if let Some(t) = diin_title {
+            meta.title = t;
+        }
+    }
+    if meta.artist.is_empty() {
+        if let Some(a) = diin_artist {
+            meta.artist = a;
+        }
+    }
+}
+
 fn extract_dsf_cover_bytes(path: &Path) -> Option<Vec<u8>> {
     let tagged = read_dsf_id3_tagged(path, true)?;
     pick_best_picture(&tagged)
@@ -740,5 +1033,94 @@ mod tests {
         assert_eq!(parse_db_str("  -12.0  "), Some(-12.0));
         assert_eq!(parse_db_str("NaN dB"), None);
         assert_eq!(sanitize_tag_text("  Winter\r\n  Op.8\tNo.4  "), "Winter Op.8 No.4");
+    }
+
+    #[test]
+    fn dff_text_meta_reads_diin_and_id3_without_cover_extraction() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "linverno_dff_meta_test_{}.dff",
+            std::process::id()
+        ));
+
+        // Build minimal DSDIFF (FRM8) with PROP + DIIN (DITI + DIAR) + small DSD chunk
+        let mut diti = Vec::new();
+        let title_bytes = b"L'inverno Op.8 No.4";
+        diti.extend_from_slice(&(title_bytes.len() as u32).to_be_bytes());
+        diti.extend_from_slice(title_bytes);
+
+        let mut diar = Vec::new();
+        let artist_bytes = b"Antonio Vivaldi";
+        diar.extend_from_slice(&(artist_bytes.len() as u32).to_be_bytes());
+        diar.extend_from_slice(artist_bytes);
+
+        let mut diin_body = Vec::new();
+        diin_body.extend_from_slice(b"DITI");
+        diin_body.extend_from_slice(&(diti.len() as u64).to_be_bytes());
+        diin_body.extend_from_slice(&diti);
+        if diti.len() & 1 == 1 {
+            diin_body.push(0);
+        }
+        diin_body.extend_from_slice(b"DIAR");
+        diin_body.extend_from_slice(&(diar.len() as u64).to_be_bytes());
+        diin_body.extend_from_slice(&diar);
+        if diar.len() & 1 == 1 {
+            diin_body.push(0);
+        }
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"DSD ");
+        body.extend_from_slice(b"DIIN");
+        body.extend_from_slice(&(diin_body.len() as u64).to_be_bytes());
+        body.extend_from_slice(&diin_body);
+        body.extend_from_slice(b"DSD ");
+        body.extend_from_slice(&16_u64.to_be_bytes());
+        body.extend_from_slice(&[0x69; 16]);
+
+        let mut f = File::create(&path).unwrap();
+        f.write_all(b"FRM8").unwrap();
+        f.write_all(&(body.len() as u64).to_be_bytes()).unwrap();
+        f.write_all(&body).unwrap();
+        drop(f);
+
+        let meta = read_track_meta(&path);
+        assert!(meta.is_dsd);
+        assert_eq!(meta.title, "L'inverno Op.8 No.4");
+        assert_eq!(meta.artist, "Antonio Vivaldi");
+        // Strictly no embedded DFF cover extraction
+        assert!(read_cover_art_raw(&path).is_none());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn spec_label_shows_bitrate_for_lossy_and_bit_depth_for_lossless() {
+        let mut m = TrackMeta {
+            path: PathBuf::from("test.m4a"),
+            title: "T".into(),
+            artist: String::new(),
+            album: String::new(),
+            disc_number: 0,
+            track_number: 0,
+            format: "AAC".into(),
+            sample_rate: 44_100,
+            bit_depth: 0,
+            bitrate_kbps: 256,
+            channels: 2,
+            duration_secs: 180.0,
+            is_dsd: false,
+            rg_gain_db: None,
+            rg_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
+            mtime_secs: 0,
+            file_size: 0,
+            cue_start_secs: None,
+            cue_end_secs: None,
+        };
+        assert_eq!(m.spec_label(), "AAC · 44.1 kHz · 256 kbps");
+        m.format = "ALAC".into();
+        m.bit_depth = 24;
+        assert_eq!(m.spec_label(), "ALAC · 44.1 kHz · 24-bit");
     }
 }

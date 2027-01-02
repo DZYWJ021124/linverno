@@ -339,8 +339,18 @@ pub(crate) enum MonoAlign {
     Right,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MonoShapeKey {
+    text: SharedString,
+    size_bits: u32,
+    weight: u16,
+    color_rgba: u32,
+    scale_bits: u32,
+}
+
 /// Shapes and paints a single monospace canvas label anchored at `(x, y)` (shared across
-/// `SPEC`, `SPLIT` Polar Stereo Field, and `LUFS` canvas painters).
+/// `SPEC`, `SPLIT` Polar Stereo Field, and `LUFS` canvas painters), reusing cached `ShapedLine`
+/// instances across 60–240+ FPS frames via a bounded thread-local cache.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_mono_text(
     window: &mut Window,
@@ -353,7 +363,45 @@ pub(crate) fn paint_mono_text(
     y: f32,
     align: MonoAlign,
 ) {
-    let shaped = crate::fonts::shape_canvas_line(window, text, size_px, font, color);
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    const CACHE_CAP: usize = 256;
+    thread_local! {
+        static MONO_SHAPE_CACHE: RefCell<HashMap<MonoShapeKey, Rc<ShapedLine>>> =
+            RefCell::new(HashMap::with_capacity(128));
+    }
+
+    let text: SharedString = text.into();
+    let rgba = color.to_rgb();
+    let color_rgba = (((rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32) << 24)
+        | (((rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32) << 16)
+        | (((rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32) << 8)
+        | ((rgba.a.clamp(0.0, 1.0) * 255.0).round() as u32);
+    let key = MonoShapeKey {
+        text: text.clone(),
+        size_bits: size_px.to_bits(),
+        weight: font.weight.0.round() as u16,
+        color_rgba,
+        scale_bits: window.scale_factor().to_bits(),
+    };
+
+    let shaped = MONO_SHAPE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(hit) = map.get(&key) {
+            return Rc::clone(hit);
+        }
+        if map.len() >= CACHE_CAP {
+            map.clear();
+        }
+        let line = Rc::new(crate::fonts::shape_canvas_line(
+            window, text, size_px, font, color,
+        ));
+        map.insert(key, Rc::clone(&line));
+        line
+    });
+
     let tw: f32 = shaped.width.into();
     let draw_x = match align {
         MonoAlign::Left => x,

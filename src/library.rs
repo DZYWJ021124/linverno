@@ -58,6 +58,36 @@ pub fn track_key(meta: &TrackMeta) -> String {
     }
 }
 
+/// Reads `TrackMeta` for `paths` in parallel using scoped standard-library worker threads
+/// whenever `paths.len() >= 8`, preserving exact deterministic input ordering (zero extra crates).
+fn read_track_metas_parallel(paths: &[PathBuf]) -> Vec<TrackMeta> {
+    let n = paths.len();
+    if n < 8 {
+        return paths.iter().map(|p| read_track_meta(p)).collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|c| c.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(n);
+    let chunk_size = n.div_ceil(workers);
+    let mut results: Vec<Option<TrackMeta>> = (0..n).map(|_| None).collect();
+
+    std::thread::scope(|scope| {
+        for (chunk_idx, out_chunk) in results.chunks_mut(chunk_size).enumerate() {
+            let start = chunk_idx * chunk_size;
+            let in_chunk = &paths[start..start + out_chunk.len()];
+            scope.spawn(move || {
+                for (slot, path) in out_chunk.iter_mut().zip(in_chunk.iter()) {
+                    *slot = Some(read_track_meta(path));
+                }
+            });
+        }
+    });
+
+    results.into_iter().flatten().collect()
+}
+
 /// Collects `TrackMeta` entries from arbitrary dropped/picked inputs:
 /// individual audio files, `.m3u` / `.m3u8` playlists, `.cue` cue sheets, and folders (recursively).
 /// Skips entries already present in `seen` (updating `seen` in place) and returns `(added, skipped)`.
@@ -112,7 +142,15 @@ pub fn collect_track_metas(
         }
     }
 
-    // 2. Add `.m3u` / `.m3u8` / `.pls` playlist entries & regular audio files
+    // 2. Collect deduplicated regular audio paths & embedded playlist CUE slices in exact order,
+    //    then batch-parse regular audio tags in parallel.
+    enum PendingItem {
+        CueTrack(TrackMeta),
+        Audio,
+    }
+    let mut pending: Vec<PendingItem> = Vec::new();
+    let mut audio_paths: Vec<PathBuf> = Vec::new();
+
     for p in other_files {
         let ext = p
             .extension()
@@ -138,7 +176,7 @@ pub fn collect_track_metas(
                     for m in parse_cue_file(&target) {
                         let key = track_key(&m);
                         if seen.insert(key) {
-                            added.push(m);
+                            pending.push(PendingItem::CueTrack(m));
                         } else {
                             skipped += 1;
                         }
@@ -149,7 +187,8 @@ pub fn collect_track_metas(
                         continue;
                     }
                     if seen.insert(key) {
-                        added.push(read_track_meta(&target));
+                        audio_paths.push(target);
+                        pending.push(PendingItem::Audio);
                     } else {
                         skipped += 1;
                     }
@@ -161,9 +200,22 @@ pub fn collect_track_metas(
                 continue;
             }
             if seen.insert(key) {
-                added.push(read_track_meta(&p));
+                audio_paths.push(p);
+                pending.push(PendingItem::Audio);
             } else {
                 skipped += 1;
+            }
+        }
+    }
+
+    let mut parsed_audio = read_track_metas_parallel(&audio_paths).into_iter();
+    for item in pending {
+        match item {
+            PendingItem::CueTrack(m) => added.push(m),
+            PendingItem::Audio => {
+                if let Some(m) = parsed_audio.next() {
+                    added.push(m);
+                }
             }
         }
     }
@@ -205,6 +257,13 @@ pub fn load_playlist_tracks(path: &Path) -> PlaylistLoadResult {
         return res;
     };
 
+    enum PlPending {
+        Cue(TrackMeta),
+        Audio,
+    }
+    let mut order = Vec::new();
+    let mut audio_paths = Vec::new();
+
     for target in targets {
         if !target.exists() {
             res.missing_count += 1;
@@ -223,16 +282,29 @@ pub fn load_playlist_tracks(path: &Path) -> PlaylistLoadResult {
             }
             for m in cue_tracks {
                 if seen.insert(track_key(&m)) {
-                    res.metas.push(m);
+                    order.push(PlPending::Cue(m));
                 }
             }
         } else if is_audio_file(&target) {
             let key = canonical_key(&target);
             if seen.insert(key) {
-                res.metas.push(read_track_meta(&target));
+                audio_paths.push(target);
+                order.push(PlPending::Audio);
             }
         } else {
             res.missing_count += 1;
+        }
+    }
+
+    let mut parsed_audio = read_track_metas_parallel(&audio_paths).into_iter();
+    for item in order {
+        match item {
+            PlPending::Cue(m) => res.metas.push(m),
+            PlPending::Audio => {
+                if let Some(m) = parsed_audio.next() {
+                    res.metas.push(m);
+                }
+            }
         }
     }
     res
@@ -1228,6 +1300,7 @@ FILE "FourSeasons.wav" WAVE
             format: "FLAC".to_string(),
             sample_rate: 48_000,
             bit_depth: 24,
+            bitrate_kbps: 0,
             channels: 2,
             duration_secs: dur,
             is_dsd: false,
